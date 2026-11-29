@@ -62,19 +62,19 @@ service-watch/
 
 `[profile.release]`:`lto = "thin"`、`strip = "symbols"`。
 
-### 2.2 关键依赖(workspace.dependencies,核对日期见 Cargo.toml 注释)
+### 2.2 关键依赖（2026-11-29 核对 `workspace.dependencies`）
 
 | 依赖 | 版本 | 用途 |
 |---|---|---|
 | tokio | 1.54.1 | 只启用所需 feature(rt-multi-thread/time/sync/macros/signal/process/net/io-util/fs),禁用 `full` |
-| serde / serde_json / toml | 1.0.229 / 1.0.154 / 1.2.2 | 配置与序列化 |
+| serde / serde_json / toml | 1.0.229 / 1.0.154 / 1.2.3 | 配置与序列化 |
 | thiserror | 2.0.21 | `CoreError` |
 | tracing / tracing-subscriber | 0.1.44 / 0.3.23 | env-filter + json |
 | sysinfo | 0.40.4 | 硬件/进程采集(声明 MSRV 1.95,被解析器强制) |
 | reqwest | 0.13.5 | `default-features = false`,features `json` + `rustls`(禁 default-tls) |
 | axum / axum-server / rustls / rustls-pemfile | 0.8.9 / 0.9.2 / 0.23.46 / 2.2.0 | 控制平面与 TLS |
-| clap | 4.6.9 | derive CLI |
-| hmac / sha2 | 0.13.0 / 0.11.1 | HMAC-SHA256 签名(纯 Rust,不破坏交叉编译线) |
+| clap | 4.6.10 | derive CLI |
+| hmac / sha2 | 0.13.0 / 0.11.2 | HMAC-SHA256 签名(纯 Rust,不破坏交叉编译线) |
 | libc / windows-sys / windows-service | 0.2.191 / 0.61.2 / 0.8.1 | 平台 FFI 与 SCM |
 | rcgen | 0.14.10 | dev-dep,测试自签证书 |
 
