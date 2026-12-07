@@ -62,21 +62,21 @@ service-watch/
 
 `[profile.release]`: `lto = "thin"`, `strip = "symbols"`.
 
-### 2.2 Key Dependencies (`workspace.dependencies`, verified 2026-11-29)
+### 2.2 Key Dependencies (`workspace.dependencies`, verified 2026-12-08)
 
 | Dependency | Version | Purpose |
 |---|---|---|
 | tokio | 1.54.1 | only the needed features (rt-multi-thread/time/sync/macros/signal/process/net/io-util/fs); `full` forbidden |
-| serde / serde_json / toml | 1.0.229 / 1.0.154 / 1.2.3 | config & serialization |
+| serde / serde_json / toml | 1.0.229 / 1.0.157 / 1.2.3 | config & serialization |
 | thiserror | 2.0.21 | `CoreError` |
 | tracing / tracing-subscriber | 0.1.44 / 0.3.23 | env-filter + json |
-| sysinfo | 0.40.4 | hardware/process collection (declares MSRV 1.95, enforced by the resolver) |
+| sysinfo | 0.40.5 | hardware/process collection (declares MSRV 1.95, enforced by the resolver) |
 | reqwest | 0.13.5 | `default-features = false`, features `json` + `rustls` (default-tls disabled) |
-| axum / axum-server / rustls / rustls-pemfile | 0.8.9 / 0.9.2 / 0.23.46 / 2.2.0 | control plane & TLS |
+| axum / axum-server / rustls / rustls-pemfile | 0.8.9 / 0.9.2 / 0.23.48 / 2.2.0 | control plane & TLS |
 | clap | 4.6.10 | derive CLI |
-| hmac / sha2 | 0.13.0 / 0.11.2 | HMAC-SHA256 signing (pure Rust; doesn't break the cross-compile line) |
-| libc / windows-sys / windows-service | 0.2.191 / 0.61.2 / 0.8.1 | platform FFI & SCM |
-| rcgen | 0.14.10 | dev-dependency, self-signed certs in tests |
+| hmac / sha2 | 0.13.0 / 0.11.3 | HMAC-SHA256 signing (pure Rust; doesn't break the cross-compile line) |
+| libc / windows-sys / windows-service | 0.2.191 / 0.101.0 / 0.8.1 | platform FFI & SCM |
+| rcgen | 0.14.12 | dev-dependency, self-signed certs in tests |
 
 **Hard constraints** (AGENT.md; CI fails on violation): every crate uses `edition = "2024"` and `license = "Apache-2.0"`; **no Cargo.toml may contain a `rust-version` field** (self-check: `cargo metadata --format-version 1 | jq -e '[.packages[] | select(.source == null) | select(.rust_version != null)] | length == 0'`); dependency versions cited in docs must carry a verification date.
 
