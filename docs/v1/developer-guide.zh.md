@@ -62,12 +62,12 @@ service-watch/
 
 `[profile.release]`:`lto = "thin"`、`strip = "symbols"`。
 
-### 2.2 关键依赖（2026-12-08 核对 `workspace.dependencies`）
+### 2.2 关键依赖（2026-12-11 核对 `workspace.dependencies`）
 
 | 依赖 | 版本 | 用途 |
 |---|---|---|
 | tokio | 1.54.1 | 只启用所需 feature(rt-multi-thread/time/sync/macros/signal/process/net/io-util/fs),禁用 `full` |
-| serde / serde_json / toml | 1.0.229 / 1.0.157 / 1.2.3 | 配置与序列化 |
+| serde / serde_json / toml | 1.0.230 / 1.0.157 / 1.2.3 | 配置与序列化 |
 | thiserror | 2.0.21 | `CoreError` |
 | tracing / tracing-subscriber | 0.1.44 / 0.3.23 | env-filter + json |
 | sysinfo | 0.40.5 | 硬件/进程采集(声明 MSRV 1.95,被解析器强制) |

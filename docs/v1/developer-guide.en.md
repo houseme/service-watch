@@ -62,12 +62,12 @@ service-watch/
 
 `[profile.release]`: `lto = "thin"`, `strip = "symbols"`.
 
-### 2.2 Key Dependencies (`workspace.dependencies`, verified 2026-12-08)
+### 2.2 Key Dependencies (`workspace.dependencies`, verified 2026-12-11)
 
 | Dependency | Version | Purpose |
 |---|---|---|
 | tokio | 1.54.1 | only the needed features (rt-multi-thread/time/sync/macros/signal/process/net/io-util/fs); `full` forbidden |
-| serde / serde_json / toml | 1.0.229 / 1.0.157 / 1.2.3 | config & serialization |
+| serde / serde_json / toml | 1.0.230 / 1.0.157 / 1.2.3 | config & serialization |
 | thiserror | 2.0.21 | `CoreError` |
 | tracing / tracing-subscriber | 0.1.44 / 0.3.23 | env-filter + json |
 | sysinfo | 0.40.5 | hardware/process collection (declares MSRV 1.95, enforced by the resolver) |
