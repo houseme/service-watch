@@ -18,7 +18,7 @@ categories = ["development-tools", "command-line-utilities", "os", "network-prog
 
 [workspace.dependencies]
 monitor-core = { path = "crates/monitor-core", version = "0.3.0" }
-tokio = { version = "1.54.1", features = [
+tokio = { version = "1.54.2", features = [
     "rt-multi-thread",
     "time",
     "sync",
@@ -33,7 +33,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = "1.2.3"
 thiserror = "2.0.21"
-tracing = "0.1.44"
+tracing = "0.1.45"
 url = { version = "2.5.9", features = ["serde"] }
 async-trait = "0.1.92"
 sysinfo = "0.40.5"
@@ -50,10 +50,10 @@ rustls-pemfile = "2.2.0"
 # 公开 re-export)。default-features = false + [std, tls12]:provider 经
 # builder_with_provider 显式传入 (不 install_default),aws-lc-rs 由 axum-server
 # tls-rustls / reqwest rustls feature 合并提供 —— 本声明不新增任何编译单元。
-# 版本核对 2026-12-08 (Cargo.lock rustls 0.23.48，与 axum-server/reqwest 同线)。
-rustls = { version = "0.23.48", default-features = false, features = ["std", "tls12"] }
+# 版本核对 2026-12-19 (Cargo.lock rustls 0.23.49，与 axum-server/reqwest 同线)。
+rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12"] }
 clap = { version = "4.6.10", features = ["derive"] }
-tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 libc = "0.2.191"
 # F29 webhook HMAC 签名 (notify-webhook feature 门控;纯 Rust，无 C 依赖)。
 # 版本核对 2026-12-08 (hmac 0.13.0 / sha2 0.11.3)。

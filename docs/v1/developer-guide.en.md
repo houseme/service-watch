@@ -62,17 +62,17 @@ service-watch/
 
 `[profile.release]`: `lto = "thin"`, `strip = "symbols"`.
 
-### 2.2 Key Dependencies (`workspace.dependencies`, verified 2026-12-11)
+### 2.2 Key Dependencies (`workspace.dependencies`, verified 2026-12-19)
 
 | Dependency | Version | Purpose |
 |---|---|---|
-| tokio | 1.54.1 | only the needed features (rt-multi-thread/time/sync/macros/signal/process/net/io-util/fs); `full` forbidden |
+| tokio | 1.54.2 | only the needed features (rt-multi-thread/time/sync/macros/signal/process/net/io-util/fs); `full` forbidden |
 | serde / serde_json / toml | 1.0.230 / 1.0.157 / 1.2.3 | config & serialization |
 | thiserror | 2.0.21 | `CoreError` |
-| tracing / tracing-subscriber | 0.1.44 / 0.3.23 | env-filter + json |
+| tracing / tracing-subscriber | 0.1.45 / 0.3.24 | env-filter + json |
 | sysinfo | 0.40.5 | hardware/process collection (declares MSRV 1.95, enforced by the resolver) |
 | reqwest | 0.13.5 | `default-features = false`, features `json` + `rustls` (default-tls disabled) |
-| axum / axum-server / rustls / rustls-pemfile | 0.8.9 / 0.9.2 / 0.23.48 / 2.2.0 | control plane & TLS |
+| axum / axum-server / rustls / rustls-pemfile | 0.8.9 / 0.9.2 / 0.23.49 / 2.2.0 | control plane & TLS |
 | clap | 4.6.10 | derive CLI |
 | hmac / sha2 | 0.13.0 / 0.11.3 | HMAC-SHA256 signing (pure Rust; doesn't break the cross-compile line) |
 | libc / windows-sys / windows-service | 0.2.191 / 0.101.0 / 0.8.1 | platform FFI & SCM |
