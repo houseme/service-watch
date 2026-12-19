@@ -324,7 +324,7 @@ impl Default for CollectCfg {
     }
 }
 
-/// Webhook payload 格式 (DESIGN §7.3:Slack 兼容与通用 JSON 双格式)。
+/// Webhook payload 格式 (DESIGN §7.3)。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WebhookFormat {
@@ -333,6 +333,8 @@ pub enum WebhookFormat {
     Json,
     /// `{"text": "<摘要>"}` — Slack/Discord webhook 兼容。
     Slack,
+    /// 飞书自定义机器人的文本消息，配置密钥时在请求体内签名。
+    Feishu,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -359,7 +361,7 @@ pub struct AlertCfg {
     #[serde(default, deserialize_with = "opt_url_from_str")]
     pub deadman_url: Option<url::Url>,
     /// F29:可选 HMAC-SHA256 签名密钥 —— 配置后每次投递附
-    /// `X-Service-Watch-Signature: sha256=<hex>` 头 (接收方恒定时间验签)。
+    /// `X-Service-Watch-Signature: sha256=<hex>` 头，飞书格式使用请求体内签名。
     #[serde(default)]
     pub webhook_secret: Option<String>,
     /// F37:全局自定义投递头 (接收方 auth token 等);路由级同名键覆盖。
@@ -603,10 +605,14 @@ pub struct ServiceCfg {
 pub struct RestartCfg {
     #[serde(with = "dur", default = "dur::default_min_uptime")]
     pub min_uptime: Duration,
+    /// 首次确认进程已退出时跳过退避。连续失败仍使用指数退避。
+    #[serde(default)]
+    pub immediate_restart: bool,
     #[serde(with = "dur", default = "dur::default_backoff_initial")]
     pub backoff_initial: Duration,
     #[serde(with = "dur", default = "dur::default_backoff_max")]
     pub backoff_max: Duration,
+    /// 0 = 不因重启次数耗尽停止恢复。
     #[serde(default = "dur::default_max_restarts")]
     pub max_restarts: u32,
     #[serde(with = "dur", default = "dur::default_restart_window")]
@@ -625,6 +631,7 @@ impl Default for RestartCfg {
     fn default() -> Self {
         Self {
             min_uptime: dur::default_min_uptime(),
+            immediate_restart: false,
             backoff_initial: dur::default_backoff_initial(),
             backoff_max: dur::default_backoff_max(),
             max_restarts: dur::default_max_restarts(),
@@ -687,7 +694,7 @@ impl Config {
     }
 
     /// F33:生效配置视图 —— 敏感字段 (control.token / webhook_secret / 路由级
-    /// secret) 以 `***redacted***` 占位，其余字段原样。供 `GET /v1/config` 与
+    /// secret / 飞书 webhook URL) 脱敏。供 `GET /v1/config` 与
     /// monitorctl 使用;序列化输出结构与 TOML schema 一致，占位值不会通过
     /// 二次校验 (仅供展示，不可回灌)。
     pub fn redacted(&self) -> Config {
@@ -699,6 +706,10 @@ impl Config {
         if cfg.alert.webhook_secret.is_some() {
             cfg.alert.webhook_secret = Some(REDACTED.into());
         }
+        let redacted_url = || url::Url::parse("https://redacted.invalid/").expect("valid URL");
+        if cfg.alert.webhook_format == WebhookFormat::Feishu && cfg.alert.webhook_url.is_some() {
+            cfg.alert.webhook_url = Some(redacted_url());
+        }
         // F37: delivery headers are the documented credential injection point
         // ("receiver auth token etc.") — same redaction discipline as secrets:
         // header names stay visible for structure, values are placeholdered.
@@ -706,6 +717,9 @@ impl Config {
             *value = REDACTED.into();
         }
         for route in &mut cfg.alert.routes {
+            if route.format == WebhookFormat::Feishu {
+                route.url = redacted_url();
+            }
             if route.secret.is_some() {
                 route.secret = Some(REDACTED.into());
             }
@@ -914,12 +928,6 @@ impl Config {
                 say(
                     &mut errs,
                     format!("service {:?}: confirmations must be >= 1", s.name),
-                );
-            }
-            if r.max_restarts == 0 {
-                say(
-                    &mut errs,
-                    format!("service {:?}: max_restarts must be >= 1", s.name),
                 );
             }
             if r.hung_action == HungAction::Activate && s.activate.is_none() {
@@ -1480,6 +1488,32 @@ mod tests {
         assert_eq!(cfg.alert.routes.len(), 1);
         assert_eq!(cfg.alert.routes[0].r#match, "edge-*");
         assert!(matches!(cfg.alert.routes[0].format, WebhookFormat::Slack));
+    }
+
+    #[test]
+    fn feishu_config_view_hides_default_and_route_credentials() {
+        let source = r#"
+            [alert]
+            webhook_format = 'feishu'
+            webhook_url = 'https://open.feishu.cn/open-apis/bot/v2/hook/default-token'
+            webhook_secret = 'default-secret'
+            [[alert.routes]]
+            match = 'edge'
+            format = 'feishu'
+            url = 'https://open.feishu.cn/open-apis/bot/v2/hook/route-token'
+            secret = 'route-secret'
+        "#;
+        let cfg = Config::from_toml_str(source).unwrap();
+        assert_eq!(cfg.alert.webhook_format, WebhookFormat::Feishu);
+        assert_eq!(cfg.alert.routes[0].format, WebhookFormat::Feishu);
+        let view = serde_json::to_value(cfg.redacted()).unwrap();
+        assert_eq!(view["alert"]["webhook_url"], "https://redacted.invalid/");
+        assert_eq!(
+            view["alert"]["routes"][0]["url"],
+            "https://redacted.invalid/"
+        );
+        assert_eq!(view["alert"]["webhook_secret"], "***redacted***");
+        assert_eq!(view["alert"]["routes"][0]["secret"], "***redacted***");
     }
 
     /// v0.6 基座:F31 维护窗口解析 / F32 TLS 成对字段 / F33 redaction。

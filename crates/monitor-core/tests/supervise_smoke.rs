@@ -47,6 +47,7 @@ fn service_cfg(name: &str, command: &str, args: &[&str], max_restarts: u32) -> S
         depends_on: Vec::new(),
         restart: RestartCfg {
             min_uptime: Duration::from_secs(1),
+            immediate_restart: false,
             backoff_initial: Duration::from_millis(100),
             backoff_max: Duration::from_millis(500),
             max_restarts,
@@ -184,10 +185,15 @@ async fn cold_start_spawns_and_reports_identity() {
     h.task.abort();
 }
 
-/// ② kill -9 → 确定性死亡 → backoff 后自动拉活 (新 pid)+ RESTARTS=1。
+/// ② kill -9 → 确认退出后首次拉起跳过退避，获得新 PID 且 RESTARTS=1。
 #[tokio::test(flavor = "multi_thread")]
 async fn kill9_child_is_restarted() {
-    let mut h = spawn_agent(vec![service_cfg("sleeper", "/bin/sleep", &["30"], 5)]).await;
+    let mut service = service_cfg("sleeper", "/bin/sleep", &["30"], 0);
+    service.restart.immediate_restart = true;
+    // The first confirmed exit must bypass backoff, which exceeds the test's wait.
+    service.restart.backoff_initial = Duration::from_secs(30);
+    service.restart.backoff_max = Duration::from_secs(30);
+    let mut h = spawn_agent(vec![service]).await;
     wait_for(&mut h.status_rx, Duration::from_secs(10), |r| {
         r.targets
             .iter()

@@ -1,0 +1,162 @@
+# Windows C:\server 部署。先复制到 windows.server.local.toml，再填入飞书凭据。
+# 启动 agent 会拉起和监管以下进程。请在切换前停止原启动器和现有实例。
+# 接管前请按现有部署核对启动参数和进程权限。
+
+[agent]
+data_dir = 'C:\service-watch\data'
+journal_max_size = 10485760
+
+[log]
+json = true
+
+[control]
+enabled = true
+listen = '127.0.0.1:9170'
+
+[collect]
+interval = '5s'
+
+[alert]
+webhook_format = 'feishu'
+webhook_url = 'https://open.feishu.cn/open-apis/bot/v2/hook/REPLACE_WITH_BOT_TOKEN'
+webhook_secret = 'REPLACE_WITH_SIGNING_SECRET'
+timeout = '10s'
+retries = 3
+renotify_interval = '15m'
+failure_threshold = 3
+success_threshold = 2
+flap_window = '30m'
+flap_threshold = 5
+
+[metrics]
+enabled = false # 本机控制面仍可查看状态及指标。
+
+# 本机监听端口的 TCP 告警。进程退出由下方的 service 独立恢复。
+
+[[check]]
+name = 'acc-gw-tcp'
+kind = 'tcp'
+addr = '127.0.0.1:25550'
+interval = '5s'
+timeout = '1s'
+
+[[check]]
+name = 'acc-gs-tcp'
+kind = 'tcp'
+addr = '127.0.0.1:25560'
+interval = '5s'
+timeout = '1s'
+
+[[check]]
+name = 'center-gs-tcp'
+kind = 'tcp'
+addr = '127.0.0.1:25593'
+interval = '5s'
+timeout = '1s'
+
+[[check]]
+name = 'dba-tcp'
+kind = 'tcp'
+addr = '127.0.0.1:25525'
+interval = '5s'
+timeout = '1s'
+
+[[check]]
+name = 'gs-tcp'
+kind = 'tcp'
+addr = '127.0.0.1:25582'
+interval = '5s'
+timeout = '1s'
+
+[[check]]
+name = 'gw-tcp'
+kind = 'tcp'
+addr = '127.0.0.1:25510'
+interval = '5s'
+timeout = '1s'
+
+[[check]]
+name = 'ls-tcp'
+kind = 'tcp'
+addr = '127.0.0.1:25520'
+interval = '5s'
+timeout = '1s'
+
+[[check]]
+name = 'sns-tcp'
+kind = 'tcp'
+addr = '127.0.0.1:25580'
+interval = '5s'
+timeout = '1s'
+
+# 确认首次退出后立即拉起。连续失败继续重试，退避上限为 10 秒。
+
+[[service]]
+name = 'acc'
+command = 'C:\server\acc\AccountServerD.exe'
+workdir = 'C:\server\acc'
+
+[service.restart]
+immediate_restart = true
+backoff_max = '10s'
+max_restarts = 0
+
+[[service]]
+name = 'center'
+command = 'C:\server\center\CenterServerD.exe'
+workdir = 'C:\server\center'
+
+[service.restart]
+immediate_restart = true
+backoff_max = '10s'
+max_restarts = 0
+
+[[service]]
+name = 'dba'
+command = 'C:\server\dba\DBAgentD.exe'
+workdir = 'C:\server\dba'
+
+[service.restart]
+immediate_restart = true
+backoff_max = '10s'
+max_restarts = 0
+
+[[service]]
+name = 'gs'
+command = 'C:\server\gs\GameServerD.exe'
+workdir = 'C:\server\gs'
+
+[service.restart]
+immediate_restart = true
+backoff_max = '10s'
+max_restarts = 0
+
+[[service]]
+name = 'gw'
+command = 'C:\server\gw\GatewayD.exe'
+workdir = 'C:\server\gw'
+
+[service.restart]
+immediate_restart = true
+backoff_max = '10s'
+max_restarts = 0
+
+[[service]]
+name = 'ls'
+command = 'C:\server\ls\LoginServerD.exe'
+workdir = 'C:\server\ls'
+
+[service.restart]
+immediate_restart = true
+backoff_max = '10s'
+max_restarts = 0
+
+[[service]]
+name = 'sns'
+command = 'C:\server\sns\GameServerD.exe'
+workdir = 'C:\server\sns'
+
+[service.restart]
+immediate_restart = true
+backoff_max = '10s'
+max_restarts = 0

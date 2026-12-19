@@ -1,11 +1,12 @@
-//! Webhook 通知器 (feature `notify-webhook`)。Slack 兼容与通用 JSON 双格式。
+//! Webhook 通知器 (feature `notify-webhook`)。支持 JSON、Slack 和飞书。
 //! 格式枚举统一定义在 [`crate::config::WebhookFormat`](配置层的单一事实源)。
 //!
-//! F29:HMAC-SHA256 签名 (可选)。密钥配置后每次投递附
+//! F29:JSON 和 Slack 配置 HMAC-SHA256 密钥后，每次投递附
 //! `X-Service-Watch-Signature: sha256=<hex 小写>` 头，签名对象为**实际发送的
 //! body 字节**(slack/json 两格式与 spool 重放同走 [`crate::alert::Notifier::notify`]
 //! 路径，天然覆盖)。签名随 `notify-webhook` feature 门控，无独立降级路径;
 //! 密钥与签名值都不进日志/审计。
+//! 飞书在 JSON 内携带 `timestamp` 和 `sign`，投递成功还须校验响应 `code`。
 //! F34:签名实现 (头名/`signature_hex`) 已下沉 [`super::signature`] 共享层
 //! (门控放宽为 http-client，指标推送复用同一口径) —— 本文件只引用，行为零变化。
 //!
@@ -27,8 +28,21 @@ use async_trait::async_trait;
 use std::time::Duration;
 
 use crate::config::WebhookFormat;
-use crate::error::Result;
-use crate::model::alert::AlertEvent;
+use crate::error::{CoreError, Result};
+use crate::model::alert::{AlertEvent, Category, RECOVER_CHECK, Severity};
+
+#[derive(serde::Deserialize)]
+struct FeishuResponse {
+    code: i64,
+}
+
+#[cfg(feature = "notify-webhook")]
+fn feishu_signature(timestamp: &str, secret: &str) -> String {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let key = format!("{timestamp}\n{secret}");
+    STANDARD.encode(super::signature::hmac_sha256(key.as_bytes(), b""))
+}
 
 pub struct WebhookNotifier {
     url: url::Url,
@@ -50,6 +64,9 @@ impl WebhookNotifier {
         secret: Option<String>,
         headers: std::collections::BTreeMap<String, String>,
     ) -> Result<Self> {
+        if format == WebhookFormat::Feishu && !cfg!(feature = "notify-webhook") {
+            return Err(CoreError::Alert("Feishu requires notify-webhook".into()));
+        }
         let client = reqwest::Client::builder()
             .timeout(timeout)
             // 禁用重定向 (评审 P2):reqwest 默认跟随 10 跳，301/303 会把告警
@@ -106,6 +123,28 @@ impl WebhookNotifier {
             }),
             WebhookFormat::Json => serde_json::to_value(event)
                 .unwrap_or_else(|_| serde_json::json!({"error": "serialize"})),
+            WebhookFormat::Feishu => {
+                let title = match event.category {
+                    Category::Alert if event.check == RECOVER_CHECK => "自动恢复停止",
+                    Category::Alert => "服务告警",
+                    Category::Escalate => "告警升级",
+                    Category::Resolve => "服务恢复",
+                    Category::Flap => "告警抖动",
+                };
+                let severity = match event.severity {
+                    Severity::Warning => "警告",
+                    Severity::Critical => "严重",
+                };
+                let mut message = format!(
+                    "【service-watch】{title}\n目标：{}\n检查：{}\n级别：{severity}\n详情：{}\n累计次数：{}\n事件编号：{}",
+                    event.target, event.check, event.reason, event.occurrences, event.incident
+                );
+                if let Some(observed) = &event.observed {
+                    use std::fmt::Write as _;
+                    let _ = write!(message, "\n观测值：{observed}");
+                }
+                serde_json::json!({ "msg_type": "text", "content": { "text": message } })
+            }
         }
     }
 }
@@ -114,9 +153,23 @@ impl WebhookNotifier {
 impl crate::alert::Notifier for WebhookNotifier {
     async fn notify(&self, event: &AlertEvent) -> Result<()> {
         let body = self.render(event);
-        // F29:先序列化出**最终发送字节** —— 签名与请求体用同一份字节 (等价于
-        // reqwest `.json()` 内部的 serde_json::to_vec),接收方按收到的原始 body
-        // 重算 HMAC 验签必然一致。
+        #[cfg(feature = "notify-webhook")]
+        let body = if self.format == WebhookFormat::Feishu
+            && let Some(secret) = &self.secret
+        {
+            let timestamp = std::time::SystemTime::UNIX_EPOCH
+                .elapsed()
+                .map_err(|_| CoreError::Alert("Feishu timestamp before Unix epoch".into()))?
+                .as_secs()
+                .to_string();
+            let mut body = body;
+            body["sign"] = feishu_signature(&timestamp, secret).into();
+            body["timestamp"] = timestamp.into();
+            body
+        } else {
+            body
+        };
+        // JSON 和 Slack 的签名覆盖实际发送的字节。
         let body_bytes = serde_json::to_vec(&body)?;
         let mut request = self
             .client
@@ -133,19 +186,25 @@ impl crate::alert::Notifier for WebhookNotifier {
         // 签名值与密钥都只进请求头，不进任何 tracing 字段;签名随 notify-webhook
         // feature 门控，关闭组合下本段整体不参与编译 (request 无需 mut)。
         #[cfg(feature = "notify-webhook")]
-        let request = if let Some((name, value)) =
-            super::signature::signature_header(self.secret.as_deref(), &body_bytes)
+        let request = if self.format != WebhookFormat::Feishu
+            && let Some((name, value)) =
+                super::signature::signature_header(self.secret.as_deref(), &body_bytes)
         {
             request.header(name, value)
         } else {
             request
         };
-        let resp = request.send().await?;
+        // 请求失败时 reqwest 的错误默认含 URL，其中飞书的 hook 路径即凭据。
+        let resp = request.send().await.map_err(reqwest::Error::without_url)?;
         let status = resp.status();
         if !status.is_success() {
-            return Err(crate::error::CoreError::Alert(format!(
-                "webhook status {status}"
-            )));
+            return Err(CoreError::Alert(format!("webhook status {status}")));
+        }
+        if self.format == WebhookFormat::Feishu {
+            let FeishuResponse { code } = resp.json().await.map_err(reqwest::Error::without_url)?;
+            if code != 0 {
+                return Err(CoreError::Alert(format!("Feishu webhook code {code}")));
+            }
         }
         Ok(())
     }
@@ -236,6 +295,67 @@ mod tests {
         assert_eq!(body["severity"].as_str(), Some("critical"));
         assert_eq!(body["occurrences"].as_u64(), Some(3));
         assert_eq!(body["reason"].as_str(), Some("connection refused"));
+    }
+
+    #[cfg(feature = "notify-webhook")]
+    #[test]
+    fn feishu_signature_matches_known_vector() {
+        assert_eq!(
+            feishu_signature("1599360473", "feishu-test"),
+            "AQTVX8Pc3jjU1euSJY/X+HMkJqCdWBWWLF55Zc26Nzo="
+        );
+    }
+
+    #[cfg(feature = "notify-webhook")]
+    #[tokio::test]
+    async fn feishu_posts_signed_text_and_requires_business_success() {
+        use axum::{Json, Router, extract::Path, http::HeaderMap, routing::post};
+        use serde_json::{Value, json};
+
+        let app = Router::new().route(
+            "/{outcome}",
+            post(|Path(outcome): Path<String>, headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert!(headers.get("X-Service-Watch-Signature").is_none());
+                assert_eq!(body["msg_type"], "text");
+                let text = body["content"]["text"].as_str().unwrap();
+                assert!(text.contains("服务恢复"));
+                assert!(text.contains("web-1"));
+                let timestamp = body["timestamp"].as_str().unwrap();
+                let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
+                assert!(now.abs_diff(timestamp.parse().unwrap()) < 60);
+                assert_eq!(body["sign"], feishu_signature(timestamp, "feishu-test"));
+                Json(match outcome.as_str() {
+                    "accept" => json!({"code": 0, "msg": "success"}),
+                    "reject" => json!({"code": 19021, "msg": "sign match fail"}),
+                    _ => json!({}),
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let event = AlertEvent {
+            category: Category::Resolve,
+            ..sample()
+        };
+        for outcome in ["accept", "reject", "missing-code"] {
+            let notifier = WebhookNotifier::new(
+                format!("http://{addr}/{outcome}").parse().unwrap(),
+                WebhookFormat::Feishu,
+                Duration::from_secs(2),
+                Some("feishu-test".into()),
+                Default::default(),
+            )
+            .unwrap();
+            use crate::alert::Notifier as _;
+            let result = notifier.notify(&event).await;
+            match outcome {
+                "accept" => result.unwrap(),
+                "reject" => assert!(result.unwrap_err().to_string().contains("19021")),
+                _ => assert!(result.is_err()),
+            }
+        }
     }
 
     // ---- F29:HMAC-SHA256 签名:实现与 RFC 4231 向量测试均在 super::signature

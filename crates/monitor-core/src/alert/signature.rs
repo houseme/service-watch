@@ -23,19 +23,22 @@ pub fn signature_header(secret: Option<&str>, body: &[u8]) -> Option<(&'static s
 /// F29/F34:HMAC-SHA256 → `sha256=<hex 小写>`(纯函数，便于单测对照 RFC 4231 向量)。
 /// HMAC 接受任意长度密钥 (超块长先哈希再填充),`new_from_slice` 对 HMAC 不会失败。
 pub fn signature_hex(secret: &str, body: &[u8]) -> String {
-    // hmac 0.13 (digest 0.11):`new_from_slice` 随 `KeyInit` trait 提供，
-    // 不再经 `Mac` supertrait 可达 —— 显式导入 (2026-11-18 依赖核对随 bump)。
-    use hmac::{KeyInit, Mac};
     use std::fmt::Write as _;
-    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes())
-        .expect("HMAC accepts any key length");
-    mac.update(body);
-    let digest = mac.finalize().into_bytes();
+    let digest = hmac_sha256(secret.as_bytes(), body);
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest.iter() {
         let _ = write!(hex, "{byte:02x}");
     }
     format!("sha256={hex}")
+}
+
+pub(super) fn hmac_sha256(key: &[u8], body: &[u8]) -> [u8; 32] {
+    use hmac::{KeyInit, Mac};
+
+    let mut mac =
+        hmac::Hmac::<sha2::Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(body);
+    mac.finalize().into_bytes().into()
 }
 
 #[cfg(test)]

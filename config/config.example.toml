@@ -21,7 +21,7 @@ interval = "5s"                           # global collection interval (hardware
 
 [alert]
 webhook_url = ""                          # empty = no delivery (events still go to journal/logs)
-webhook_format = "json"                   # json = AlertEvent as-is; slack = {"text": summary}
+webhook_format = "json"                   # json = AlertEvent; slack = summary; feishu = Feishu bot text
 timeout = "10s"                           # per-delivery timeout
 retries = 3                               # exponential-backoff retries (start 1s, x2, capped at 10s)
 renotify_interval = "15m"                 # re-notify interval while the same incident stays open
@@ -30,7 +30,7 @@ success_threshold = 2                     # consecutive successes -> recovery (R
 flap_window = "30m"                       # flap detection window
 flap_threshold = 5                        # open/close count within the window that triggers suppression
 deadman_url = ""                          # optional heartbeat POST; failures are logged only
-# webhook_secret = "change-me"            # optional HMAC-SHA256 signing key (F29): deliveries carry X-Service-Watch-Signature: sha256=<hex>; route-level `secret` overrides this per route
+# webhook_secret = "change-me"            # optional HMAC-SHA256 key; Feishu uses its bot signing secret; route-level `secret` overrides this
 # headers = { Authorization = "Bearer token-for-acceptor" }  # optional custom delivery headers (F37, RFC 7230 token names; visible-ASCII values only; names are lowercased on the wire — do not override reserved headers like content-type/host)
 
 # Per-target alert routing (F26): sequential first-prefix match on target names
@@ -38,7 +38,7 @@ deadman_url = ""                          # optional heartbeat POST; failures ar
 # [[alert.routes]]
 # match = "edge-"
 # url = "https://hooks.example.com/edge"
-# format = "slack"                        # json | slack
+# format = "slack"                        # json | slack | feishu
 # secret = "edge-only"                    # optional route-level signing key (F29); falls back to webhook_secret
 # headers = { X-Team = "edge" }           # optional route-level headers (F37): same-name keys override global headers
 
@@ -103,9 +103,10 @@ env = { RUST_LOG = "info" }
 
 [service.restart]                         # every field has a default; the whole section may be omitted
 min_uptime = "10s"                        # uptime below this counts as a crash-loop suspect
+immediate_restart = false                # true = skip backoff after the first confirmed exit
 backoff_initial = "1s"
 backoff_max = "60s"
-max_restarts = 5                          # max automatic restarts within the sliding window
+max_restarts = 5                          # automatic restart budget in the window; 0 = unlimited retries
 restart_window = "10m"
 stop_grace = "15s"                        # graceful -> force-kill escalation deadline
 startup_grace = "30s"                     # grace period: failures during it do not enter the state machine

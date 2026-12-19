@@ -1,7 +1,7 @@
 //! 恢复策略原语：退避、滑动窗口重启预算 (DESIGN.md §8.2)。
 //!
 //! 预算语义:**所有自动重启均计数**(含 spawn 失败重试);窗口为滑动窗口;
-//! 耗尽 → Fatal 闩锁，窗口滑过**不**自动恢复，仅控制平面 reset 解除。
+//! 配置非零上限时耗尽 → Fatal 闩锁，仅控制平面 reset 解除。
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant, SystemTime};
@@ -12,6 +12,7 @@ use crate::config::RestartCfg;
 #[derive(Debug, Clone)]
 pub struct RestartPolicy {
     pub min_uptime: Duration,
+    pub immediate_restart: bool,
     pub backoff_initial: Duration,
     pub backoff_max: Duration,
     pub max_restarts: u32,
@@ -26,6 +27,7 @@ impl From<&RestartCfg> for RestartPolicy {
     fn from(c: &RestartCfg) -> Self {
         Self {
             min_uptime: c.min_uptime,
+            immediate_restart: c.immediate_restart,
             backoff_initial: c.backoff_initial,
             backoff_max: c.backoff_max,
             max_restarts: c.max_restarts,
@@ -72,6 +74,17 @@ impl Backoff {
         self.initial.saturating_mul(mult).min(self.max)
     }
 
+    /// 首次确认退出可立即拉起，同时推进退避档位，避免连续崩溃时无间隔重试。
+    pub(super) fn next_exit_delay(&mut self, immediate: bool) -> Duration {
+        let first_attempt = self.attempt == 0;
+        let delay = self.next_delay();
+        if immediate && first_attempt {
+            Duration::ZERO
+        } else {
+            delay
+        }
+    }
+
     pub fn reset(&mut self) {
         self.attempt = 0;
     }
@@ -88,7 +101,7 @@ pub struct BudgetWindow {
 impl BudgetWindow {
     pub fn new(max_restarts: u32, window: Duration) -> Self {
         Self {
-            max_restarts: max_restarts.max(1),
+            max_restarts,
             window,
             stamps: VecDeque::new(),
         }
@@ -100,7 +113,7 @@ impl BudgetWindow {
 
     /// 热更新预算边界，保留现有时间戳，不解除 Fatal 或清空预算。
     pub fn update_limits(&mut self, max_restarts: u32, window: Duration) {
-        self.max_restarts = max_restarts.max(1);
+        self.max_restarts = max_restarts;
         self.window = window;
     }
 
@@ -131,7 +144,7 @@ impl BudgetWindow {
 
     /// 记录后是否已耗尽。
     pub fn would_exceed(&self, now: Instant) -> bool {
-        self.count(now) >= self.max_restarts
+        self.max_restarts != 0 && self.count(now) >= self.max_restarts
     }
 
     /// 清空 (reset 命令)。

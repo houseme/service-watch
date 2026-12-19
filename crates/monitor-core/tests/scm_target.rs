@@ -307,6 +307,7 @@ async fn scm_shutdown_stops_only_session_started_services() {
 fn test_policy() -> RestartPolicy {
     let cfg = RestartCfg {
         min_uptime: Duration::from_secs(10),
+        immediate_restart: false,
         startup_grace: Duration::from_secs(30),
         stop_grace: Duration::from_secs(15),
         backoff_initial: Duration::from_secs(1),

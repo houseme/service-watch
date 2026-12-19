@@ -1059,6 +1059,7 @@ dependencies = [
  "async-trait",
  "axum",
  "axum-server",
+ "base64",
  "hmac",
  "libc",
  "rcgen",

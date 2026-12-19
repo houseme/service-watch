@@ -59,6 +59,8 @@ libc = "0.2.191"
 # 版本核对 2026-12-08 (hmac 0.13.0 / sha2 0.11.3)。
 hmac = "0.13.0"
 sha2 = "0.11.3"
+# Feishu webhook signing uses Base64 (Cargo.lock verified 2026-12-11).
+base64 = "0.23.1"
 # F32 测试：自签 TLS 证书生成 (纯 Rust;Windows CI 无 openssl CLI，测试内生成)。
 # 版本核对 2026-12-08 (Cargo.lock rcgen 0.14.12)。
 rcgen = "0.14.12"

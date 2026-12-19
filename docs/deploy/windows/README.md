@@ -73,6 +73,22 @@ Set-ExecutionPolicy -Scope Process Bypass -Force
   入站过滤;将来 listen 改非回环时的参考命令见脚本注释 (远程暴露时应叠加 [control] token 与 TLS/mTLS,见 RUNBOOK §1.2d/§1.2e);
 - 启动后轮询 `GET /ready` 至多 30s 并汇报。
 
+### `C:\server` 七进程配置与飞书告警
+
+[Windows 配置模板](../../../config/windows.server.example.toml) 为 `acc`、`center`、`dba`、`gs`、`gw`、`ls` 和 `sns` 分别设置了 EXE 绝对路径和工作目录。`gs` 与 `sns` 分别运行各自目录下的 `GameServerD.exe`。
+
+将填好飞书 URL 和签名密钥的 `windows.server.local.toml` 放到 Windows 的 `C:\service-watch\config.toml`，并限制该文件的读取权限。保留构建默认 feature 以启用 `notify-webhook`。用以下命令校验配置格式，然后检查 EXE 文件、启动参数、依赖和服务账号。配置未声明依赖，各目标会独立拉起。接管时先停原启动器和现有实例，避免重复启动。
+
+```powershell
+C:\service-watch\monitor-agent.exe --check-config C:\service-watch\config.toml
+```
+
+校验通过且具备接管条件后，按上一节注册为 Windows 服务。该配置每 5 秒对 8 个本机监听端口做一次 TCP 探测，单次超时为 1 秒。端口异常和恢复通过飞书通知，进程退出由 agent 独立处理。
+
+这 7 个进程均启用了 `immediate_restart`。agent 确认首次退出后，当轮尝试拉起，默认调度最长每 1 秒检查一次是否退出。连续崩溃或启动失败会退避重试，最长退避 10 秒，`max_restarts = 0` 允许持续尝试。新策略需要使用更新后的 `monitor-agent.exe`。目标若已锁定为 Fatal，先确认现场进程状态，再用 `monitorctl reset <target>` 解除闩锁。
+
+配置 `webhook_secret` 时，每次投递按当前时间戳计算签名。飞书需返回 HTTP 2xx 且 JSON `code` 为 `0` 才确认成功。投递失败沿用重试与失败暂存机制。机器人若启用了关键词校验，请确保允许消息自带的 `service-watch` 关键词。[飞书自定义机器人指南](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot?lang=zh-CN)
+
 ## 3. 失败恢复动作 (sc failure)
 
 安装脚本已执行等价命令：

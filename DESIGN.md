@@ -127,7 +127,7 @@ interval = "5s"                         # 全局采集间隔
 
 [alert]
 webhook_url = ""                        # 空 = 不投递，事件仍入 journal/日志
-webhook_format = "json"                 # json | slack(Slack/Discord 兼容 {"text": ...})
+webhook_format = "json"                 # json | slack(Slack/Discord 兼容) | feishu(飞书文本)
 timeout = "10s"                         # 单次投递超时
 retries = 3                             # 指数退避重试次数 (1s 起步，×2，封顶 10s)
 renotify_interval = "15m"               # 同 incident 持续期重复通知间隔
@@ -145,7 +145,7 @@ deadman_url = ""                        # 可选心跳 POST;失败仅记日志
 # [[alert.routes]]
 # match = "edge"                         # 前缀或 * 通配 (非空白)
 # url = "https://hooks.example.com/edge" # http/https
-# format = "slack"                       # json | slack(缺省 json)
+# format = "slack"                       # json | slack | feishu (缺省 json)
 # secret = "edge-only"                   # 路由级签名密钥 (F29),缺省回落 webhook_secret
 
 # ---- 定期维护窗口 (F31，可多个) ----
@@ -191,9 +191,10 @@ depends_on = []                         # F20 启动编排：依赖全部 Runnin
 
 [service.restart]                       # 默认值如下，可整体省略
 min_uptime = "10s"
+immediate_restart = false               # 启用后首轮确定性退出立即拉起
 backoff_initial = "1s"
 backoff_max = "60s"
-max_restarts = 5                        # restart_window 内最大自动重启次数
+max_restarts = 5                        # 滑动窗口重启预算，0 = 持续自动重试
 restart_window = "10m"                  # 滑动窗口
 stop_grace = "15s"
 startup_grace = "30s"                   # 重启后预热期：失败不计入状态机
@@ -398,10 +399,11 @@ journal 重放维护 open incident 集合 (Alert/Escalate 开门并刷新 severi
   - **无持久状态，自然重入**:判定为纯函数注入 epoch 秒 (时间注入纪律，不在判定内读钟),每 tick(MAX_TICK=1s 粒度，配置校验 duration ≥ 60s 保证边沿不丢) 重算;agent 重启后按 UTC 时钟自动恢复生效 —— 与 F27 静默「重启即失忆」刻意不同：维护窗口由**配置**定义，属于长期意图而非临时操作。**如实限定**(P3 第十一轮验证):判定吃 UTC 墙钟 —— NTP 正向大步进可让一个完整窗口在两次 tick 之间被跳过 (开/关 Audit 成对丢失，抑制判定与当时钟自洽);回拨则同一窗口可能出现重复边沿对;进程级长停顿 (≥60s) 同理。无 panic/误抑制路径,仅审计边沿的墙钟自洽性受限。
   - **审计边沿**:窗口开启/关闭各写**恰好一条** journal Audit(每 tick 边沿判定 + per-window 状态位;有 name 报 name，无 name 报 targets;agent 启动即处于窗口内时首轮 tick 写一条 opened)。抑制命中**不逐条**写 Audit —— 开启 Audit 即可见性边沿，长窗口内不刷屏 (与 F27「首次抑制命中一条可见性 Audit」的粒度差异如实记录:F27 静默无开启审计，需要命中边沿;F31 有开启审计，命中边沿冗余)。
   - **热应用范围**:维护窗口表为构建时快照 (`cfg.maintenance`),不在拓扑热重载范围 —— 变更要求重启 (与 alert 段同口径，reload diff 的「要求重启」审计照常报)。
-- **webhook HMAC 签名 (F29，可选)**:`webhook_secret`(全局) 或路由级 `secret` 配置后，每次投递附 `X-Service-Watch-Signature: sha256=<hex hmac-sha256(body)>` 头。语义与边界：
+- **JSON/Slack webhook HMAC 签名 (F29，可选)**:`webhook_secret`(全局) 或路由级 `secret` 配置后，每次投递附 `X-Service-Watch-Signature: sha256=<hex hmac-sha256(body)>` 头。语义与边界：
   - **签名对象 = 实际发送的 body 字节**:notify 内先 `serde_json::to_vec` 出最终字节再签名发送 (slack/json 两格式与 spool 重放同走 notify 路径，天然覆盖);接收方按收到的原始 body 重算 HMAC 即可验签。
   - **覆盖规则**:每条 route 用 `route.secret.or(webhook_secret)`(路由级覆盖全局),默认通道用 `webhook_secret`;两者皆 None 不签名 (裸投递，行为与 v0.4 一致，默认向后兼容)。
   - **feature 门控**:签名实现随 `http-client` feature 门控 (F34 下沉 `alert::signature` 共享层，webhook 与指标推送复用同一实现;hmac/sha2 纯 Rust 无 C 依赖，不破坏 §6.5 交叉编译线) —— webhook 本身仍随 `notify-webhook` 装配，产品装配在 feature 关闭时本就不构建 webhook，无独立降级路径。
+- **飞书 webhook**：默认通道或路由选择 `feishu` 时发送飞书文本消息。配置密钥后，在 JSON 请求体内加入秒级 Unix `timestamp` 和 `sign`。签名使用 `timestamp + "\n" + secret` 作为 HMAC-SHA256 密钥，对空消息签名后进行 Base64 编码。HTTP 2xx 且返回 `code = 0` 才确认成功。配置视图隐藏飞书 Webhook URL 的凭据。[飞书自定义机器人指南](https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot?lang=zh-CN)
   - **密钥纪律**:密钥值与签名值都不进任何 tracing 字段/审计;装配日志只报 `signed = true/false` 布尔。
   - **接收方验签提示**:应使用**恒定时间比较**(`hmac.verify()` 或等价),不要用普通 `==` 逐字节短路比较;见 RUNBOOK §3.4 示例。
 - **指标推送 HMAC 签名 (F34，可选)**:`[metrics] secret` 配置后，每次推送附 `X-Service-Watch-Signature: sha256=<hex hmac-sha256(body)>` 头。与 F29 同口径，实现复用 [`alert::signature`] 共享 helper:
@@ -454,9 +456,11 @@ Fatal        --仅 monitorctl reset(审计)---------▶ Running(重新计数)
 ```
 
 - backoff:指数 `backoff_initial × 2^n`,封顶 `backoff_max`,每次 spawn 尝试递增，Running 持续 `min_uptime` 后重置。
+- `immediate_restart = true` 时，确认退出后的第一档退避为零。连续退出和启动失败使用后续退避档位，直到进程稳定运行后重置。
 - **启动编排 (F20)**:`depends_on` 中的依赖全部满足 (FSM Running **且确有运行中进程**) 后服务才被冷启动拉起;依赖 Fatal → 依赖方永不自动启动 (失败不级联，人工介入);reload 新增有依赖服务同样走门控。
 - **停止顺序 (F20)**:控制面 restart X 时先停 X 的 (传递) 被依赖方 (逆拓扑序，叶子先停，journal 审计);X 回 Running 后按登记**级联拉回**(Fatal 闩锁的被依赖方跳过)。
 - `restart_budget`:滑动窗口 ring buffer 记录重启时间戳，**所有自动重启 (含 spawn 失败重试) 均计数**;Fatal 是终态闩锁，窗口滑过**不**自动恢复。
+- `max_restarts = 0` 时继续记录窗口内重启次数，跳过预算耗尽导致的 Fatal 闩锁。已有 Fatal 仍需人工解除。
 
 ### 8.3 进程身份与 PID 复用防护 (强制)
 

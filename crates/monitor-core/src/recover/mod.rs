@@ -584,7 +584,7 @@ impl RecoveryFsm {
             return self.enter_fatal(now, actions, "重启预算耗尽 (确定性死亡)");
         }
         self.enter(RecoveryState::Recovering, now);
-        let delay = self.backoff.next_delay();
+        let delay = self.backoff.next_exit_delay(self.policy.immediate_restart);
         self.spawn_due = Some(now + delay);
         actions.push(RecoverAction::ScheduleSpawn { delay });
         actions
@@ -607,7 +607,7 @@ impl RecoveryFsm {
             return self.enter_fatal(now, actions, "重启预算耗尽 (快速退出循环)");
         }
         self.enter(RecoveryState::CrashLoop, now);
-        let delay = self.backoff.next_delay();
+        let delay = self.backoff.next_exit_delay(self.policy.immediate_restart);
         self.spawn_due = Some(now + delay);
         actions.push(RecoverAction::ScheduleSpawn { delay });
         actions
@@ -828,6 +828,7 @@ mod tests {
     fn policy_with(confirmations: u32, max_restarts: u32, hung: HungAction) -> RestartPolicy {
         let c = RestartCfg {
             min_uptime: MIN_UPTIME,
+            immediate_restart: false,
             startup_grace: STARTUP_GRACE,
             stop_grace: Duration::from_secs(15),
             backoff_initial: Duration::from_secs(1),
@@ -1080,6 +1081,32 @@ mod tests {
         assert!(!fsm.is_fatal());
         assert_eq!(find_schedule(&actions), Some(Duration::from_secs(1))); // backoff 首档
         assert_audit(&actions);
+    }
+
+    #[test]
+    fn immediate_restart_continues_through_repeated_exits_with_bounded_backoff() {
+        let t0 = Instant::now();
+        let mut policy = policy_with(2, 0, HungAction::Restart);
+        policy.immediate_restart = true;
+        let mut fsm = RecoveryFsm::new("svc", policy);
+        running(&mut fsm, t0, 100);
+
+        let mut now = t_at(t0, 1 + MIN_UPTIME.as_secs());
+        for (pid, delay) in (100..).zip([0, 2, 4, 8, 8, 8].map(Duration::from_secs)) {
+            now += Duration::from_secs(1);
+            let exit = fsm.on_child_exit(now, ident(pid));
+            assert!(!fsm.is_fatal());
+            assert_eq!(find_schedule(&exit), Some(delay));
+            now += delay;
+            assert_eq!(find_schedule(&fsm.on_tick(now)), Some(Duration::ZERO));
+            fsm.on_spawn_result(now, Some(ident(pid + 1)));
+        }
+        assert_eq!(fsm.restarts_in_window(now), 6);
+
+        now += MIN_UPTIME;
+        fsm.on_liveness_ok(now);
+        let exit = fsm.on_child_exit(now, ident(106));
+        assert_eq!(find_schedule(&exit), Some(Duration::ZERO));
     }
 
     // ---- §8.2 边:Starting --退出且 uptime<min_uptime--> CrashLoop(计入 budget) ----
