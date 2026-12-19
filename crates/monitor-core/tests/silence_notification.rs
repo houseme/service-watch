@@ -281,12 +281,6 @@ async fn silence_suppresses_webhook_resolve_penetrates_and_unsilence_restores() 
         hits[2]["category"], "escalate",
         "解除后新 Critical 正常投递"
     );
-    assert_eq!(
-        counters.sent.load(Ordering::Relaxed),
-        3,
-        "三笔全部经 AlertQueue → 分发确认成功"
-    );
-
     // ---- journal 审计与历史完整性 ----
     let evs = journal_events.lock().unwrap().clone();
     let audits: Vec<&String> = evs
@@ -334,7 +328,12 @@ async fn silence_suppresses_webhook_resolve_penetrates_and_unsilence_restores() 
 
     // ---- 收尾 ----
     shutdown_tx.send(true).ok();
-    let _ = dispatcher.await;
+    dispatcher.await.unwrap();
+    assert_eq!(
+        counters.sent.load(Ordering::Relaxed),
+        3,
+        "三笔全部经 AlertQueue → 分发确认成功"
+    );
     eval_task.abort();
     let _ = eval_task.await;
 }

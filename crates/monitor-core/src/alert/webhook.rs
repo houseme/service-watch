@@ -31,6 +31,9 @@ use crate::config::WebhookFormat;
 use crate::error::{CoreError, Result};
 use crate::model::alert::{AlertEvent, Category, RECOVER_CHECK, Severity};
 
+// Only the status code from the bot's JSON acknowledgement is needed.
+const MAX_FEISHU_RESPONSE_BYTES: usize = 64 * 1024;
+
 #[derive(serde::Deserialize)]
 struct FeishuResponse {
     code: i64,
@@ -175,7 +178,6 @@ impl crate::alert::Notifier for WebhookNotifier {
             .client
             .post(self.url.clone())
             .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body_bytes.clone())
             .timeout(self.timeout);
         // F37:自定义头全部叠加（在签名头之外；同名冲突时 reqwest 侧 append，
         // 两类头共存 —— 签名头总是附加，不因同名自定义头而丢弃；保留头警示见
@@ -195,13 +197,24 @@ impl crate::alert::Notifier for WebhookNotifier {
             request
         };
         // 请求失败时 reqwest 的错误默认含 URL，其中飞书的 hook 路径即凭据。
-        let resp = request.send().await.map_err(reqwest::Error::without_url)?;
+        let mut resp = request
+            .body(body_bytes)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
         let status = resp.status();
         if !status.is_success() {
             return Err(CoreError::Alert(format!("webhook status {status}")));
         }
         if self.format == WebhookFormat::Feishu {
-            let FeishuResponse { code } = resp.json().await.map_err(reqwest::Error::without_url)?;
+            let mut response_body = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(reqwest::Error::without_url)? {
+                if chunk.len() > MAX_FEISHU_RESPONSE_BYTES - response_body.len() {
+                    return Err(CoreError::Alert("Feishu webhook response too large".into()));
+                }
+                response_body.extend_from_slice(&chunk);
+            }
+            let FeishuResponse { code } = serde_json::from_slice(&response_body)?;
             if code != 0 {
                 return Err(CoreError::Alert(format!("Feishu webhook code {code}")));
             }
@@ -327,6 +340,7 @@ mod tests {
                 Json(match outcome.as_str() {
                     "accept" => json!({"code": 0, "msg": "success"}),
                     "reject" => json!({"code": 19021, "msg": "sign match fail"}),
+                    "oversized" => json!({"code": 0, "padding": "x".repeat(MAX_FEISHU_RESPONSE_BYTES)}),
                     _ => json!({}),
                 })
             }),
@@ -339,7 +353,7 @@ mod tests {
             category: Category::Resolve,
             ..sample()
         };
-        for outcome in ["accept", "reject", "missing-code"] {
+        for outcome in ["accept", "reject", "missing-code", "oversized"] {
             let notifier = WebhookNotifier::new(
                 format!("http://{addr}/{outcome}").parse().unwrap(),
                 WebhookFormat::Feishu,
@@ -353,6 +367,7 @@ mod tests {
             match outcome {
                 "accept" => result.unwrap(),
                 "reject" => assert!(result.unwrap_err().to_string().contains("19021")),
+                "oversized" => assert!(result.unwrap_err().to_string().contains("too large")),
                 _ => assert!(result.is_err()),
             }
         }

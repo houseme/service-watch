@@ -13,6 +13,7 @@
 //!   [`Degradation::TemperatureImplausible`];`tdev`/`als-temp` 等已知噪声源整条跳过;
 //!   同类 Degradation 每轮最多一条。
 
+use std::collections::HashSet;
 use std::time::SystemTime;
 
 use sysinfo::{
@@ -226,10 +227,11 @@ impl Collector for SysCollector {
         let temperatures = self.collect_temperatures(&mut degradations);
 
         // 进程部分刷新 (DESIGN §6.2):本轮全部 watched PID 一次性传入，漏传者停留旧数据。
-        let mut pids: Vec<Pid> = Vec::with_capacity(watched.len());
+        let mut seen = HashSet::with_capacity(watched.len());
+        let mut pids = Vec::with_capacity(watched.len());
         for identity in watched {
             let pid = Pid::from_u32(identity.pid.0);
-            if !pids.contains(&pid) {
+            if seen.insert(pid) {
                 pids.push(pid);
             }
         }
@@ -242,26 +244,18 @@ impl Collector for SysCollector {
         // start_time)。PID 复用判定在消费端 (eval):预期身份与观测身份不符
         // → 原进程已死/被复用，由 eval 采纳或判死 (DESIGN §8.3;±2s 容差吸收
         // spawn 侧本地钟与内核记账的跨秒失配)。本层是事实观察者，不做裁决。
-        let processes: Vec<ProcessSnapshot> = {
-            let mut seen: Vec<u32> = Vec::with_capacity(watched.len());
-            watched
-                .iter()
-                .filter_map(|identity| {
-                    let pid = identity.pid.0;
-                    if seen.contains(&pid) {
-                        return None; // 去重：同一 pid 多个身份条目只产出一个快照
-                    }
-                    let process = self.system.processes().get(&Pid::from_u32(pid))?;
-                    seen.push(pid);
-                    Some(ProcessSnapshot {
-                        identity: ProcessIdentity::new(pid, process.start_time()),
-                        cpu_usage_percent: Some(process.cpu_usage()),
-                        memory_bytes: Some(process.memory()),
-                        status: Some(process.status().to_string()),
-                    })
+        let processes: Vec<ProcessSnapshot> = pids
+            .iter()
+            .filter_map(|pid| {
+                let process = self.system.processes().get(pid)?;
+                Some(ProcessSnapshot {
+                    identity: ProcessIdentity::new(pid.as_u32(), process.start_time()),
+                    cpu_usage_percent: Some(process.cpu_usage()),
+                    memory_bytes: Some(process.memory()),
+                    status: Some(process.status().to_string()),
                 })
-                .collect()
-        };
+            })
+            .collect();
 
         tracing::debug!(
             watched = watched.len(),
@@ -413,9 +407,13 @@ mod tests {
 
         // 观测身份语义：预期身份的 start_time 与内核不符时，**仍产出观测快照**
         // (消费端 eval 据此做容差匹配/复用裁决/采纳);快照 identity 为内核观测值。
-        let stale = vec![ProcessIdentity::new(my_pid, start_time + 3600)];
+        let stale = [
+            ProcessIdentity::new(my_pid, start_time + 3600),
+            ProcessIdentity::new(my_pid, start_time),
+        ];
         let out2 = collector.collect(&stale);
-        assert_eq!(out2.processes.len(), 1, "观测身份必须如实上报");
+        assert_eq!(out2.requested, stale);
+        assert_eq!(out2.processes.len(), 1, "同一 PID 只产出一个观测快照");
         assert_eq!(
             out2.processes[0].identity.start_time, start_time,
             "快照身份是内核观测值，不是传入的预期值"

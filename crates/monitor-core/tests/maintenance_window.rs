@@ -300,8 +300,6 @@ async fn maintenance_window_suppresses_critical_and_resolve_penetrates() {
         hits[0]["category"], "resolve",
         "第一笔投递必须是恢复通知 (维护窗口内)"
     );
-    assert_eq!(counters.sent.load(Ordering::Relaxed), 1);
-
     // ---- journal:开启 Audit 边沿 + Incident 历史完整性 ----
     let evs = journal_events.lock().unwrap().clone();
     let audits = audit_texts(&evs);
@@ -330,7 +328,9 @@ async fn maintenance_window_suppresses_critical_and_resolve_penetrates() {
 
     // ---- 收尾 ----
     shutdown_tx.send(true).ok();
-    let _ = dispatcher.await;
+    dispatcher.await.unwrap();
+    // The stub records the request before the dispatcher confirms the response.
+    assert_eq!(counters.sent.load(Ordering::Relaxed), 1);
     eval_task.abort();
     let _ = eval_task.await;
 }
@@ -372,12 +372,6 @@ async fn outside_maintenance_window_delivers_alerts_normally() {
     let hits = wait_hits(&hook, 2, "窗口外正常告警投递").await;
     assert_eq!(hits[0]["category"], "alert", "窗口外 Warning 正常投递");
     assert_eq!(hits[1]["category"], "escalate", "窗口外 Critical 正常投递");
-    assert_eq!(
-        counters.sent.load(Ordering::Relaxed),
-        2,
-        "两笔全部经 AlertQueue → 分发确认成功"
-    );
-
     // ---- journal:窗口从未开启，无任何维护窗口审计 ----
     let evs = journal_events.lock().unwrap().clone();
     let audits = audit_texts(&evs);
@@ -388,7 +382,12 @@ async fn outside_maintenance_window_delivers_alerts_normally() {
 
     // ---- 收尾 ----
     shutdown_tx.send(true).ok();
-    let _ = dispatcher.await;
+    dispatcher.await.unwrap();
+    assert_eq!(
+        counters.sent.load(Ordering::Relaxed),
+        2,
+        "两笔全部经 AlertQueue → 分发确认成功"
+    );
     eval_task.abort();
     let _ = eval_task.await;
 }

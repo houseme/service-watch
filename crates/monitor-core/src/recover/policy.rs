@@ -95,6 +95,7 @@ impl Backoff {
 pub struct BudgetWindow {
     max_restarts: u32,
     window: Duration,
+    // Oldest first, including after replay across a wall-clock adjustment.
     stamps: VecDeque<Instant>,
 }
 
@@ -130,16 +131,23 @@ impl BudgetWindow {
     /// 记录一次自动重启。
     pub fn record(&mut self, now: Instant) {
         self.evict(now);
-        self.stamps.push_back(now);
+        if self.stamps.back().is_some_and(|&last| now < last) {
+            let index = self.stamps.partition_point(|&stamp| stamp <= now);
+            self.stamps.insert(index, now);
+        } else {
+            self.stamps.push_back(now);
+        }
     }
 
     /// 窗口内计数。
     pub fn count(&self, now: Instant) -> u32 {
-        // evict 是 &mut;这里只读计算
-        self.stamps
-            .iter()
-            .filter(|&&t| now.duration_since(t) <= self.window)
-            .count() as u32
+        let expired = |stamp: &Instant| now.duration_since(*stamp) > self.window;
+        let expired_count = if self.stamps.front().is_some_and(expired) {
+            self.stamps.partition_point(expired)
+        } else {
+            0
+        };
+        u32::try_from(self.stamps.len() - expired_count).unwrap_or(u32::MAX)
     }
 
     /// 记录后是否已耗尽。
@@ -171,6 +179,7 @@ impl BudgetWindow {
                 Err(_) => self.stamps.push_back(now_mono), // 未来时间戳 (墙钟回拨):夹到 now
             }
         }
+        self.stamps.make_contiguous().sort_unstable();
     }
 }
 
@@ -205,6 +214,19 @@ mod tests {
     }
 
     #[test]
+    fn budget_counts_out_of_order_records_at_the_window_boundary() {
+        let mut budget = BudgetWindow::new(0, Duration::from_secs(10));
+        let start = Instant::now();
+        budget.record(start + Duration::from_secs(2));
+        budget.record(start);
+        budget.record(start + Duration::from_secs(1));
+        assert_eq!(budget.count(start + Duration::from_secs(10)), 3);
+        assert_eq!(budget.count(start + Duration::from_secs(11)), 2);
+        assert_eq!(budget.count(start + Duration::from_secs(12)), 1);
+        assert_eq!(budget.count(start + Duration::from_secs(13)), 0);
+    }
+
+    #[test]
     fn budget_restore_roundtrip() {
         // journal 持久化的是 Restart 事件 (墙钟时间戳);restore 直接消费墙钟窗口。
         let t0 = Instant::now();
@@ -216,6 +238,25 @@ mod tests {
         let mut restored = BudgetWindow::new(5, Duration::from_secs(60));
         restored.restore(&wall, w0, t0);
         assert_eq!(restored.count(t0), 2);
+    }
+
+    #[test]
+    fn budget_restore_evicts_expired_stamps_after_clock_rollback() {
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let window = Duration::from_secs(10);
+        let mut budget = BudgetWindow::new(0, window);
+        // The clock moved back between the two journal entries.
+        budget.restore(&[wall + Duration::from_secs(1), wall - window], wall, now);
+        assert_eq!(budget.count(now), 2);
+
+        let next = now + Duration::from_secs(1);
+        budget.record(next);
+        assert_eq!(budget.count(next), 2);
+
+        // Increasing the window must not bring back a stamp already evicted by record.
+        budget.update_limits(3, 2 * window);
+        assert!(!budget.would_exceed(next));
     }
 
     /// 跨 reboot/长挂起:窗口外的旧时间戳必须丢弃,不得夹到 now 虚增窗口
