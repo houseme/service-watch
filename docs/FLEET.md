@@ -51,6 +51,37 @@ cargo build --release -p monitor-agent --bin monitor-server --no-default-feature
 
 配置检查只验证结构、地址和环境变量，不探测节点。配置变化后重启 Server。Linux 可单独使用 [systemd unit](deploy/systemd/monitor-server.service)，将二进制放到 /usr/local/bin，配置放到 /etc/service-watch/server.toml 并允许动态服务用户读取。令牌环境变量可放在仅 root 可读的 /etc/service-watch/server.env 中。无需安装 Agent unit。
 
+## GPUI 本地桌面看板
+
+在有图形会话的管理机上，可以用 [GPUI](https://github.com/zed-industries/gpui) 和 [GPUI Kit](https://github.com/longbridge/gpui-kit) 的原生窗口查看数据。Kit 使用官方 GPUI 后端。桌面功能默认关闭，已有 Server、Agent、Web 看板和常规部署包不需要图形环境。
+
+### 已经在运行 Server
+
+在仓库根目录构建独立查看器。它只读取本机 Server 的 HTTP 接口，不启动 Agent，不接管已有 Server。默认地址是 127.0.0.1:9180。
+
+```bash
+cargo build --release --locked -p monitor-agent --bin monitor-desktop --no-default-features --features desktop
+./target/release/monitor-desktop --connect 127.0.0.1:9180
+```
+
+macOS 用户可运行 `./scripts/package-desktop-macos.sh`，再双击 `target/release/Service Watch.app`。该脚本需要 jq 和本机开发工具，生成本地临时签名的应用，未做分发公证。双击使用默认地址。端口不同时通过命令行指定。关闭独立查看器不会停止 Server。
+
+### 同时启动 Server 和桌面窗口
+
+```bash
+cargo build --release --locked -p monitor-agent --bin monitor-server --no-default-features --features desktop,postgres
+./target/release/monitor-server --config config/server.example.toml --desktop
+```
+
+这会启动一个新的 Server 和同一进程中的窗口。关闭窗口会同时停止这次启动的 Server。已有实例占用端口时，请用独立查看器。示例会轮询本机 9170 端口，需先启动 Agent 才有主机数据。不指定配置时初始清单为空。去掉 `--desktop` 仍可运行无窗口模式。
+
+### 查看和排障
+
+- Server 启用用户认证时，在窗口中输入 Server 用户令牌，或在启动前提供 `SERVICE_WATCH_SERVER_TOKEN` 环境变量。建议使用 viewer 角色，不要使用 Agent 的控制令牌。查看器只接受回环 IP，禁用代理和重定向。
+- 每 5 秒自动读取节点、事件、所选节点详情及历史。点击状态卡筛选，输入节点名或分组搜索，点击节点切换右侧详情。右栏可滚动查看最近事件、目标健康和磁盘空间。
+- CPU 或严重检查数趋势展示最近 48 个样本。推送节点只提供运行指标。历史查询失败时仍保留可用的实时数据，断连时提示数据可能过期，认证失效时清空已显示的快照。
+- 原生窗口只读。重启、配置切换和升级等写操作继续在已有 Web 看板或管理 API 中完成。
+
 ## 本机只读联调
 
 在未运行其他实例的测试机上，使用上面的最小 Agent 配置和仓库自带的 [Server 配置](../config/server.example.toml)。以下过程不会启动或重启业务服务。

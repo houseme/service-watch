@@ -15,6 +15,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
+desktop = ["server", "dep:gpui-kit"]
 updater = ["dep:anyhow","dep:semver","dep:tar","dep:flate2","dep:zip","dep:tempfile","dep:axum","dep:reqwest","dep:sha2","dep:sysinfo","dep:windows-service"]
 server = ["dep:semver", "dep:axum", "dep:reqwest", "dep:hmac", "dep:sha2"]
 postgres = ["server", "dep:tokio-postgres"]
@@ -36,6 +37,7 @@ control-http = ["dep:axum", "dep:axum-server", "dep:rustls-pemfile", "dep:rustls
 scm-target = ["dep:windows-service"]
 
 [dependencies]
+gpui-kit = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
 semver = { workspace = true, optional = true }
 tar = { workspace = true, optional = true }

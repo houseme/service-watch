@@ -101,3 +101,14 @@ jobs:
       - run: cargo check --locked --workspace --no-default-features --features collect-sysinfo,control-http
       - run: cargo check --locked -p monitor-core --target aarch64-apple-darwin --no-default-features --features collect-sysinfo,collect-deep-hardware
       - run: cargo check --locked -p monitor-core --target x86_64-apple-darwin --no-default-features --features collect-sysinfo,collect-deep-hardware
+
+  desktop:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build GPUI viewer and desktop-enabled Server
+        run: cargo build --locked -p monitor-agent --no-default-features --features desktop,postgres --bin monitor-server --bin monitor-desktop
+      - name: Test desktop reads against loopback endpoints
+        run: cargo test --locked -p monitor-core --features desktop --lib server::desktop::tests

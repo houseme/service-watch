@@ -19,6 +19,7 @@ categories.workspace = true
 # `--no-default-features` 真正裁掉 reqwest/axum,见 docs/deploy/windows README §1
 # 的降级构建与 DESIGN §6.5 交叉验收线)。
 [features]
+desktop = ["server", "monitor-core/desktop"]
 updater = ["monitor-core/updater"]
 server = ["monitor-core/server"]
 postgres = ["server", "monitor-core/postgres"]
@@ -57,3 +58,8 @@ required-features = ["server"]
 name = "monitor-updater"
 path = "src/bin/monitor-updater.rs"
 required-features = ["updater"]
+
+[[bin]]
+name = "monitor-desktop"
+path = "src/bin/monitor-desktop.rs"
+required-features = ["desktop"]

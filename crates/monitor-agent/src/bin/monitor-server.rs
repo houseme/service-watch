@@ -9,6 +9,10 @@ struct Args {
     config: Option<PathBuf>,
     #[arg(long)]
     check_config: bool,
+    /// Start the local Server and its native read-only dashboard.
+    #[cfg(feature = "desktop")]
+    #[arg(long, conflicts_with = "check_config")]
+    desktop: bool,
 }
 
 #[tokio::main]
@@ -22,6 +26,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.check_config {
         println!("config ok");
         return Ok(());
+    }
+    #[cfg(feature = "desktop")]
+    if args.desktop {
+        return server.run_desktop().await;
     }
     server.run().await?;
     Ok(())

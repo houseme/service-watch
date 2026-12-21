@@ -15,6 +15,8 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 use url::Url;
+#[cfg(feature = "desktop")]
+pub mod desktop;
 mod operations;
 #[cfg(feature = "postgres")]
 mod postgres;
@@ -121,11 +123,11 @@ struct Sample {
     critical: u64,
     fatal: u64,
 }
-#[derive(Serialize)]
-struct Event {
+#[derive(Serialize, Deserialize)]
+struct Event<T = &'static str> {
     node: String,
     at: SystemTime,
-    error: Option<&'static str>,
+    error: Option<T>,
     critical: Option<u64>,
     fatal: Option<u64>,
 }
@@ -144,17 +146,17 @@ impl Reading {
         )
     }
 }
-#[derive(Serialize)]
-struct Summary {
+#[derive(Serialize, Deserialize)]
+struct Summary<T = &'static str> {
     managed: bool,
     builtin_updater: bool,
     push: bool,
     group: String,
     agent_version: Option<String>,
     name: String,
-    state: &'static str,
+    state: T,
     last_success: Option<SystemTime>,
-    error: Option<&'static str>,
+    error: Option<T>,
     ready: Option<bool>,
     targets: Option<usize>,
     critical: Option<u64>,
@@ -289,6 +291,9 @@ impl Server {
     }
     pub async fn run(self) -> std::io::Result<()> {
         let listener = tokio::net::TcpListener::bind(self.listen).await?;
+        self.serve(listener).await
+    }
+    async fn serve(self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
         eprintln!("Fleet dashboard http://{}", listener.local_addr()?);
         let (app, _workers) = self.start();
         axum::serve(listener, app).await

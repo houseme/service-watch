@@ -59,6 +59,8 @@ The optional [monitor-updater](docs/UPDATER.md) installs Agent packages from Git
 
 ## Standalone fleet server
 
+For a native read-only dashboard, build the optional [GPUI desktop viewer](docs/FLEET.md#gpui-本地桌面看板). Run `monitor-desktop` to connect to an existing local Server or start a desktop-enabled `monitor-server --desktop`. The standard headless build is unchanged.
+
 Run only the agent for local supervision, only the server for a fleet dashboard,
 or both on separate hosts. Neither process depends on the other at startup.
 The default server requires no database or local agent. Signed heartbeat enrollment,
