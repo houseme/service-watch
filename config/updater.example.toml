@@ -1,0 +1,24 @@
+# Agent host only. Use an administrator-owned config and binary directory.
+agent = "/usr/local/bin/monitor-agent"
+agent_config = "/etc/service-watch/config.toml"
+control = "http://127.0.0.1:9170"
+# token_env = "SW_AGENT_TOKEN"
+
+# Only needed for the optional 'serve' mode.
+listen = "127.0.0.1:9190"
+updater_token_env = "SW_UPDATER_TOKEN"
+
+[source]
+kind = "github"
+repository = "houseme/service-watch"
+
+# To use a custom mirror, replace the [source] section with ONE of these:
+# [source]
+# kind = "manifest"
+# url = "https://downloads.example.org/latest-x86_64-unknown-linux-gnu.json"
+
+# [source]
+# kind = "direct"
+# version = "1.2.3"
+# url = "https://downloads.example.org/service-watch-1.2.3-x86_64-unknown-linux-gnu.tar.gz"
+# sha256 = "replace-with-64-hex-digits"

@@ -147,6 +147,9 @@ async fn audit(path: PathBuf, record: serde_json::Value) -> Result<(), StatusCod
     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
+fn stable(s: &str) -> bool {
+    semver::Version::parse(s).is_ok_and(|v| v.pre.is_empty() && v.build.is_empty())
+}
 pub(super) async fn batch(
     State(fleet): State<Fleet>,
     Extension(actor): Extension<Actor>,
@@ -176,7 +179,22 @@ pub(super) async fn batch(
     let target = batch.target.as_deref().unwrap_or_default();
     let ok = match batch.action {
         Action::Deploy => batch.target.is_none() && policy.configs.contains_key(version),
-        Action::Upgrade => batch.target.is_none() && policy.upgrades.contains_key(version),
+        Action::Upgrade => {
+            batch.target.is_none()
+                && (if batch
+                    .nodes
+                    .iter()
+                    .all(|n| fleet.sources[n].updater.is_some())
+                {
+                    version == "latest" || stable(version)
+                } else {
+                    batch
+                        .nodes
+                        .iter()
+                        .all(|n| fleet.sources[n].updater.is_none())
+                        && policy.upgrades.contains_key(version)
+                })
+        }
         _ => batch.version.is_none() && valid(target),
     };
     if !ok {
@@ -191,11 +209,34 @@ pub(super) async fn batch(
 async fn execute_batch(
     fleet: Fleet,
     actor: Actor,
-    batch: Batch,
+    mut batch: Batch,
     audit_path: PathBuf,
 ) -> Result<Json<BTreeMap<String, String>>, StatusCode> {
     let policy = &fleet.access;
     let _permit = policy.busy.try_lock().map_err(|_| StatusCode::CONFLICT)?;
+    // Resolve once per batch. A later release must not split the fleet.
+    if batch.action == Action::Upgrade
+        && batch.version.as_deref() == Some("latest")
+        && let Some((base, key)) = &fleet.sources[&batch.nodes[0]].updater
+    {
+        let version = fleet
+            .client
+            .get(base.join("v1/release").unwrap())
+            .bearer_auth(key)
+            .timeout(Duration::from_secs(260))
+            .send()
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?
+            .error_for_status()
+            .map_err(|_| StatusCode::BAD_GATEWAY)?
+            .text()
+            .await
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        if !stable(&version) {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        batch.version = Some(version);
+    }
     let started = SystemTime::now();
     audit(
         audit_path.clone(),
@@ -277,21 +318,37 @@ async fn upgrade(
         Ok(data) if data.status.ready && data.agent_version.is_some() => {}
         _ => return "preflight_failed".into(),
     }
-    let Some(adapter) = adapter else {
-        return "preflight_failed".into();
-    };
-    let mut cmd = tokio::process::Command::new(adapter);
-    cmd.arg(name)
-        .arg(version)
-        .env_clear()
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    match tokio::time::timeout(Duration::from_secs(120), cmd.status()).await {
-        Ok(Ok(s)) if s.success() => {}
-        Ok(_) => return "adapter_failed".into(),
-        Err(_) => return "adapter_timeout".into(),
+    if let Some((base, key)) = &source.updater {
+        let response = fleet
+            .client
+            .post(base.join("v1/upgrade").unwrap())
+            .bearer_auth(key)
+            .timeout(Duration::from_secs(900))
+            .json(&serde_json::json!({"version":version}))
+            .send()
+            .await;
+        match response {
+            Ok(r) if r.status() == StatusCode::OK => {}
+            Ok(r) => return format!("updater_http_{}", r.status().as_u16()),
+            Err(_) => return "unknown".into(),
+        }
+    } else {
+        let Some(adapter) = adapter else {
+            return "preflight_failed".into();
+        };
+        let mut cmd = tokio::process::Command::new(adapter);
+        cmd.arg(name)
+            .arg(version)
+            .env_clear()
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match tokio::time::timeout(Duration::from_secs(120), cmd.status()).await {
+            Ok(Ok(s)) if s.success() => {}
+            Ok(_) => return "adapter_failed".into(),
+            Err(_) => return "adapter_timeout".into(),
+        }
     }
     let verify = async {
         loop {
@@ -308,6 +365,78 @@ async fn upgrade(
 }
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn latest_is_pinned_once_and_failed_node_stops_the_batch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let lookup_count = lookups.clone();
+        let (sent, mut received) = tokio::sync::mpsc::channel(3);
+        let app=Router::new()
+            .route("/v1/release",get(async move |headers:axum::http::HeaderMap|{
+                assert_eq!(headers["authorization"],"Bearer key-one");
+                lookup_count.fetch_add(1,Ordering::SeqCst);
+                "2.0.0"
+            }))
+            .route("/v1/overview",get(async ||Json(serde_json::json!({
+                "agent_version":"1.0.0","status":{"started_at":SystemTime::now(),"ready":true,"targets":[]},"metrics":{},
+                "sampled_at":SystemTime::now(),"disks":[],"networks":[],"temperatures":[],
+                "fans":[],"voltages":[],"processes":[],"degradations":[]
+            }))))
+            .route("/v1/upgrade",post(async move |headers:axum::http::HeaderMap,Json(body):Json<serde_json::Value>|{
+                sent.send((headers["authorization"].clone(),body)).await.unwrap();
+                StatusCode::CONFLICT
+            }));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut server = Server::from_toml(&format!(
+            "[[nodes]]\nname='one'\nurl='http://{addr}'\n[[nodes]]\nname='two'\nurl='http://{addr}'"
+        ))
+        .unwrap();
+        for (name, node) in &mut server.sources {
+            node.managed = true;
+            node.token = Some("agent-key".into());
+            node.updater = Some((
+                format!("http://{addr}").parse().unwrap(),
+                format!("key-{name}"),
+            ));
+        }
+        let audit = std::env::temp_dir().join(format!(
+            "sw-updater-test-{}-{}.jsonl",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        server.access.audit = Some(audit.clone());
+        let request = Batch {
+            nodes: vec!["one".into(), "two".into()],
+            action: Action::Upgrade,
+            version: Some("latest".into()),
+            target: None,
+        };
+        let Json(results) = batch(
+            State(Arc::new(server)),
+            Extension(Actor {
+                name: "owner".into(),
+                role: Role::Admin,
+            }),
+            Json(request),
+        )
+        .await
+        .unwrap();
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+        assert_eq!(results["one"], "updater_http_409");
+        assert_eq!(results["two"], "not_attempted");
+        let (auth, body) = received.try_recv().unwrap();
+        assert_eq!(auth, "Bearer key-one");
+        assert_eq!(body, serde_json::json!({"version":"2.0.0"}));
+        assert!(received.try_recv().is_err());
+        let log = std::fs::read_to_string(&audit).unwrap();
+        assert!(log.contains("2.0.0") && !log.contains("key-one"));
+        std::fs::remove_file(audit).unwrap();
+    }
     #[cfg(unix)]
     #[tokio::test]
     async fn upgrade_stops_on_failure_and_requires_ready_version() {

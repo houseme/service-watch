@@ -44,6 +44,29 @@ struct Node {
     push_secret_env: Option<String>,
     #[serde(default)]
     managed: bool,
+    updater: Option<UpdateEndpoint>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateEndpoint {
+    url: Url,
+    token_env: String,
+}
+
+fn allowed_origin(url: &Url, authenticated: bool) -> bool {
+    let local = match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    };
+    (local || authenticated)
+        && (url.scheme() == "https" || local && url.scheme() == "http")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.path() == "/"
 }
 
 fn valid(s: &str) -> bool {
@@ -60,6 +83,7 @@ fn secret(key: &str) -> Result<String, String> {
         .ok_or_else(|| "missing or invalid credential environment variable".into())
 }
 struct Source {
+    updater: Option<(Url, String)>,
     group: String,
     url: Option<Url>,
     token: Option<String>,
@@ -166,6 +190,7 @@ impl Server {
                     token_env: None,
                     push_secret_env: Some(key.into()),
                     managed: false,
+                    updater: None,
                 });
             }
         }
@@ -192,6 +217,7 @@ impl Server {
             token_env,
             push_secret_env,
             managed,
+            updater,
         } in cfg.nodes
         {
             if !valid(&name) || (!group.is_empty() && !valid(&group)) || sources.contains_key(&name)
@@ -201,21 +227,7 @@ impl Server {
             let token = token_env.as_deref().map(secret).transpose()?;
             let push = push_secret_env.as_deref().map(secret).transpose()?;
             if let Some(url) = &mut url {
-                let local = match url.host() {
-                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-                    _ => false,
-                };
-                if push.is_some()
-                    || !(url.scheme() == "https" || local && url.scheme() == "http")
-                    || url.host().is_none()
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                    || url.query().is_some()
-                    || url.fragment().is_some()
-                    || url.path() != "/"
-                    || (!local && token.is_none())
-                {
+                if push.is_some() || !allowed_origin(url, token.is_some()) {
                     return Err(format!(
                         "{name}: expected HTTPS origin with token or loopback HTTP origin"
                     ));
@@ -230,6 +242,20 @@ impl Server {
             if managed && (name.starts_with('-') || token.is_none() || access.audit.is_none()) {
                 return Err("managed nodes require token_env and audited users".into());
             }
+            let updater = if let Some(endpoint) = updater {
+                if !managed || !allowed_origin(&endpoint.url, true) {
+                    return Err(format!(
+                        "{name}: updater requires managed node and HTTPS or loopback origin"
+                    ));
+                }
+                let key = secret(&endpoint.token_env)?;
+                if Some(&key) == token.as_ref() {
+                    return Err("updater requires a distinct credential".into());
+                }
+                Some((endpoint.url, key))
+            } else {
+                None
+            };
             sources.insert(
                 name,
                 Source {
@@ -238,6 +264,7 @@ impl Server {
                     token,
                     push,
                     managed,
+                    updater,
                     reading: Mutex::default(),
                 },
             );
@@ -594,6 +621,7 @@ mod heartbeat_tests {
             Source {
                 group: "east".into(),
                 managed: false,
+                updater: None,
                 url: None,
                 token: None,
                 push: Some("edge-key".into()),

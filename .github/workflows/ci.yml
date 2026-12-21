@@ -20,7 +20,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --check --all
-      - run: cargo clippy --workspace --features monitor-agent/postgres --all-targets -- -D warnings
+      - run: cargo clippy --workspace --features monitor-agent/postgres,monitor-agent/updater --all-targets -- -D warnings
 
   constraints:
     runs-on: ubuntu-latest
@@ -50,7 +50,7 @@ jobs:
         run: choco install -y nasm cmake
       - if: runner.os == 'Windows'
         run: echo "CMAKE_POLICY_VERSION_MINIMUM=3.5" >> $env:GITHUB_ENV
-      - run: cargo test --workspace --features collect-deep-hardware,monitor-agent/postgres
+      - run: cargo test --workspace --features collect-deep-hardware,monitor-agent/postgres,monitor-agent/updater
       - if: runner.os == 'Windows'
         # windows-service = agent 自身 SCM 形态 (F15);monitor-core/scm-target
         # = 原生 Windows Service 目标恢复 (RealScmOps 高层 API)。

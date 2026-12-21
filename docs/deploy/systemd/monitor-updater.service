@@ -1,0 +1,19 @@
+[Unit]
+Description=Service Watch local Agent updater
+After=network.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/service-watch/updater.env
+ExecStart=/usr/local/bin/monitor-updater --config /etc/service-watch/updater.toml serve
+Restart=on-failure
+RestartSec=10
+PrivateTmp=yes
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/usr/local/bin
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

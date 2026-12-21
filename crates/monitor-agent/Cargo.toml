@@ -19,6 +19,7 @@ categories.workspace = true
 # `--no-default-features` 真正裁掉 reqwest/axum,见 docs/deploy/windows README §1
 # 的降级构建与 DESIGN §6.5 交叉验收线)。
 [features]
+updater = ["monitor-core/updater"]
 server = ["monitor-core/server"]
 postgres = ["server", "monitor-core/postgres"]
 default = ["collect-sysinfo", "probe-http", "notify-webhook", "control-http"]
@@ -51,3 +52,8 @@ constraints = "edition 2024 / no rust-version / Apache-2.0 (AGENT.md)"
 name = "monitor-server"
 path = "src/bin/monitor-server.rs"
 required-features = ["server"]
+
+[[bin]]
+name = "monitor-updater"
+path = "src/bin/monitor-updater.rs"
+required-features = ["updater"]

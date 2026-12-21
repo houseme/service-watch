@@ -85,6 +85,7 @@ jobs:
         run: |
           cargo build --release -p monitor-agent --target ${{ matrix.target }} --features "${{ matrix.agent_features }}"
           cargo build --release -p monitor-agent --bin monitor-server --target ${{ matrix.target }} --no-default-features --features postgres
+          cargo build --release -p monitor-agent --bin monitor-updater --target ${{ matrix.target }} --no-default-features --features updater
           cargo build --release -p monitorctl --target ${{ matrix.target }} --features collect-deep-hardware
       - name: stage
         shell: bash
@@ -94,19 +95,19 @@ jobs:
           mkdir -p "dist/${pkg}"
           bin="target/${{ matrix.target }}/release"
           if [ "${{ runner.os }}" = "Windows" ]; then
-            cp "${bin}/monitor-agent.exe" "${bin}/monitorctl.exe" "${bin}/monitor-server.exe" "dist/${pkg}/"
+            cp "${bin}/monitor-agent.exe" "${bin}/monitorctl.exe" "${bin}/monitor-server.exe" "${bin}/monitor-updater.exe" "dist/${pkg}/"
             cp docs/deploy/windows/install-service.ps1 "dist/${pkg}/"
           else
-            cp "${bin}/monitor-agent" "${bin}/monitorctl" "${bin}/monitor-server" "dist/${pkg}/"
+            cp "${bin}/monitor-agent" "${bin}/monitorctl" "${bin}/monitor-server" "${bin}/monitor-updater" "dist/${pkg}/"
             mkdir -p "dist/${pkg}/deploy"
-            cp docs/deploy/systemd/service-watch.service docs/deploy/systemd/monitor-server.service "dist/${pkg}/deploy/"
+            cp docs/deploy/systemd/service-watch.service docs/deploy/systemd/monitor-server.service docs/deploy/systemd/monitor-updater.service "dist/${pkg}/deploy/"
             # launchd plist 仅随 apple-darwin 产物分发 (darwin 双目标矩阵已恢复,
             # 见 e358a5c)。
             if [[ "${{ matrix.target }}" == *apple-darwin* ]]; then
               cp docs/deploy/launchd/com.houseme.service-watch.plist "dist/${pkg}/deploy/"
             fi
           fi
-          cp config/config.example.toml config/server.example.toml "dist/${pkg}/"
+          cp config/config.example.toml config/server.example.toml config/updater.example.toml docs/UPDATER.md "dist/${pkg}/"
           echo "pkg=${pkg}" >> "$GITHUB_ENV"
       - name: package (tar.gz)
         if: runner.os != 'Windows'
@@ -139,6 +140,16 @@ jobs:
         run: |
           cd dist
           sha256sum ./*.tar.gz ./*.zip > SHA256SUMS
+          version="${GITHUB_REF_NAME#v}"
+          for file in *.tar.gz *.zip; do
+            target="${file#service-watch-${version}-}"
+            target="${target%.zip}"
+            target="${target%.tar.gz}"
+            jq -n --arg version "$version" --arg target "$target" \
+              --arg url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${file}" \
+              --arg sha256 "$(sha256sum "$file" | cut -d ' ' -f1)" \
+              '{version:$version,target:$target,url:$url,sha256:$sha256}' > "latest-${target}.json"
+          done
       # 重跑工作流时 tag 已存在:改走 upload --clobber 覆盖产物
       - name: create or update release
         run: |

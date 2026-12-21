@@ -20,3 +20,5 @@ url = "http://127.0.0.1:9170"
 # name = "orders-01"
 # url = "https://orders-01.example.org:9170"
 # token_env = "ORDERS_01_AGENT_TOKEN"
+# managed = true
+# updater = { url = "https://updates-01.example.org", token_env = "ORDERS_01_UPDATER_TOKEN" }

@@ -441,7 +441,7 @@ fn router(shared: Arc<ControlShared>) -> Router {
 /// (`a.len() ^ b.len()` 非零即判负;比较轮数只取决于较长切片，不因前缀命中
 /// 提前返回)。用于 token 全等判定，防时序侧信道 —— 拒绝耗时不随「错了几个
 /// 字节 / 错在第几个字节」变化。
-#[cfg(any(feature = "control-http", feature = "server"))]
+#[cfg(any(feature = "control-http", feature = "server", feature = "updater"))]
 pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = (a.len() ^ b.len()) as u64;
     for i in 0..a.len().max(b.len()) {
@@ -460,7 +460,7 @@ pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 ///   缺失 / 格式错误 / 值不匹配 → 拒绝。
 ///
 /// 返回 `true` = 放行。
-#[cfg(any(feature = "control-http", feature = "server"))]
+#[cfg(any(feature = "control-http", feature = "server", feature = "updater"))]
 pub(crate) fn authorize(expected: Option<&str>, header: Option<&str>) -> bool {
     let Some(expected) = expected else {
         return true;

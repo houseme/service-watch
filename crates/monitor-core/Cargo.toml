@@ -15,7 +15,8 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-server = ["dep:axum", "dep:reqwest", "dep:hmac", "dep:sha2"]
+updater = ["dep:anyhow","dep:semver","dep:tar","dep:flate2","dep:zip","dep:tempfile","dep:axum","dep:reqwest","dep:sha2","dep:sysinfo","dep:windows-service"]
+server = ["dep:semver", "dep:axum", "dep:reqwest", "dep:hmac", "dep:sha2"]
 postgres = ["server", "dep:tokio-postgres"]
 default = ["collect-sysinfo", "probe-http", "notify-webhook", "control-http"]
 collect-sysinfo = ["dep:sysinfo"]
@@ -35,6 +36,12 @@ control-http = ["dep:axum", "dep:axum-server", "dep:rustls-pemfile", "dep:rustls
 scm-target = ["dep:windows-service"]
 
 [dependencies]
+anyhow = { workspace = true, optional = true }
+semver = { workspace = true, optional = true }
+tar = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+zip = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 tokio.workspace = true
 tokio-postgres = { workspace = true, optional = true }
 serde.workspace = true

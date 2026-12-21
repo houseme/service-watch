@@ -109,7 +109,7 @@ token_env = "ORDERS_01_AGENT_TOKEN"
 | GET /v1/nodes/{name} | 最近一次成功的 overview 或 pushed、最近成功时间及当前错误。未知节点返回 404 |
 | GET /v1/nodes/{name}/history | 按时间顺序读取样本，数据库模式支持 before_id 翻页 |
 | GET /v1/events | 最近的节点连接和告警计数变化 |
-| GET /v1/versions | 已登记的配置版本名和升级版本名，不返回本机路径 |
+| GET /v1/versions | 已登记的配置版本名和外部适配器版本名，不返回本机路径 |
 | POST /v1/heartbeat/{name} | 接收 Agent 签名指标，成功返回 204 |
 | POST /v1/actions | 按角色和节点授权执行批次，逐项检查结果 |
 
@@ -192,7 +192,7 @@ managed = true
 
 未配置用户时禁止所有管理动作。管理员和操作员需要 audit_path。目标必须显式配置 managed 和 token_env。管理节点名及升级版本不能以连字符开头。请在首次操作前准备好可写审计目录。systemd 示例通过 StateDirectory 提供 /var/lib/monitor-server。按实际容量安排外部归档。
 
-`GET /v1/versions` 返回已登记的配置及升级版本名。向 `POST /v1/actions` 提交 JSON，例如在管理机上触发立即检查。
+`GET /v1/versions` 返回已登记的配置及外部适配器版本名。向 `POST /v1/actions` 提交 JSON，例如在管理机上触发立即检查。
 
 ```bash
 curl --fail-with-body -H "Authorization: Bearer $SW_OPERATOR_TOKEN" \
@@ -203,8 +203,9 @@ curl --fail-with-body -H "Authorization: Bearer $SW_OPERATOR_TOKEN" \
 
 - check、restart、reset 使用 target。目标名使用 1 到 64 个字母、数字、点、连字符或下划线，不能单独使用点或双点。执行前确认业务影响。Agent 保留自身的恢复策略和 attach 边界。
 - deploy 使用 `{"nodes":["orders-01"],"action":"deploy","version":"green"}`。管理员预先把对应的文件部署到每台 Agent，Server 仅下发已登记的版本选择。Agent 按已有 reload 契约校验并热更新检查、服务和 watch 拓扑。切回 blue 可重新加载既有版本。不会改写启动配置，需另行管理重启后的默认版本。
-- upgrade 使用 `{"nodes":["orders-01"],"action":"upgrade","version":"1.0.0"}`。管理员在 Server 预装部署程序，固定绝对路径，参数依次为节点名、版本名。程序以 Server 用户运行，清空环境，关闭标准输入输出，不经过 shell。请使用受信任且不允许服务用户修改的可执行文件，由它完成制品验证、安装、重启和必要的回滚。项目不附带特定部署系统的安装器。
-- 升级前确认节点就绪及现有版本，版本一致则跳过。部署程序限时 120 秒，退出成功后最多再等 60 秒，直接回查就绪状态和版本。失败、超时或未验证会停止后续升级，剩余节点返回 not_attempted。超时后应核查外部部署任务是否仍在执行。
+- 使用[内置升级器](UPDATER.md)时，节点配置 updater，支持 GitHub 最新正式版、指定清单或固定下载链接。Server 可指定 latest 或具体版本，同一批次只解析一次 latest。
+- 使用外部适配器时，upgrade 请求示例为 `{"nodes":["orders-01"],"action":"upgrade","version":"1.0.0"}`。管理员在 Server 预装部署程序，固定绝对路径，参数依次为节点名、版本名。程序以 Server 用户运行，清空环境，关闭标准输入输出，不经过 shell。请使用受信任且不允许服务用户修改的可执行文件，由它完成制品验证、安装、重启和必要的回滚。
+- 升级前确认节点就绪及现有版本，版本一致则跳过。外部部署程序限时 120 秒，退出成功后最多再等 60 秒，直接回查就绪状态和版本。失败、超时或未验证会停止后续升级，剩余节点返回 not_attempted。超时后应核查外部部署任务是否仍在执行。
 - 每批 1 至 32 个不同节点，整批先校验再串行执行。并发批次返回 409。审计先写意图并同步落盘，再按节点写结果。审计写失败返回 503，已执行的动作不会撤销。客户端断开后已接收的任务仍可继续。queued 只表示 Agent 已入队，unknown 表示请求结果未知。请核对状态和 Agent 日志后再决定是否重试。
 
 ## 事件与历史存储
