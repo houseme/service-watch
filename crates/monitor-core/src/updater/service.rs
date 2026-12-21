@@ -132,7 +132,7 @@ impl Service for Local<'_> {
             "systemd stop failed"
         );
         #[cfg(windows)]
-        {
+        tokio::task::spawn_blocking(|| -> Result<()> {
             use windows_service::service::ServiceState;
             let service = scm()?;
             if !matches!(
@@ -145,13 +145,15 @@ impl Service for Local<'_> {
                 if service.query_status()?.current_state == ServiceState::Stopped {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(500)).await;
+                std::thread::sleep(Duration::from_millis(500));
             }
             ensure!(
                 service.query_status()?.current_state == ServiceState::Stopped,
                 "SCM stop timed out"
             );
-        }
+            Ok(())
+        })
+        .await??;
         ensure!(pid().await?.is_none(), "service has not stopped");
         Ok(())
     }
