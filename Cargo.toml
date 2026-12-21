@@ -18,7 +18,7 @@ categories = ["development-tools", "command-line-utilities", "os", "network-prog
 
 [workspace.dependencies]
 monitor-core = { path = "crates/monitor-core", version = "0.3.0" }
-tokio = { version = "1.54.2", features = [
+tokio = { version = "1.55.0", features = [
     "rt-multi-thread",
     "time",
     "sync",
@@ -54,7 +54,7 @@ rustls-pemfile = "2.2.0"
 rustls = { version = "0.23.49", default-features = false, features = ["std", "tls12"] }
 clap = { version = "4.6.10", features = ["derive"] }
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
-libc = "0.2.191"
+libc = "0.2.192"
 # F29 webhook HMAC 签名 (notify-webhook feature 门控;纯 Rust，无 C 依赖)。
 # 版本核对 2026-12-08 (hmac 0.13.0 / sha2 0.11.3)。
 hmac = "0.13.0"
