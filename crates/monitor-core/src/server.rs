@@ -146,6 +146,9 @@ impl Reading {
 }
 #[derive(Serialize)]
 struct Summary {
+    managed: bool,
+    builtin_updater: bool,
+    push: bool,
     group: String,
     agent_version: Option<String>,
     name: String,
@@ -337,6 +340,7 @@ impl Server {
             });
         }
         let protected = Router::new()
+            .route("/v1/session", get(operations::session))
             .route("/v1/nodes", get(nodes))
             .route("/v1/nodes/{name}", get(detail))
             .route("/v1/nodes/{name}/history", get(history))
@@ -349,6 +353,24 @@ impl Server {
             ));
         let app = protected
             .route("/", get(async || Html(include_str!("fleet.html"))))
+            .route(
+                "/fleet.css",
+                get(async || {
+                    (
+                        [("content-type", "text/css; charset=utf-8")],
+                        include_str!("fleet.css"),
+                    )
+                }),
+            )
+            .route(
+                "/fleet.js",
+                get(async || {
+                    (
+                        [("content-type", "text/javascript; charset=utf-8")],
+                        include_str!("fleet.js"),
+                    )
+                }),
+            )
             .route("/health", get(async || StatusCode::OK))
             .route(
                 "/v1/heartbeat/{name}",
@@ -514,6 +536,9 @@ async fn nodes(State(fleet): State<Fleet>) -> Json<Vec<Summary>> {
                 let r = rx.reading.lock().unwrap();
                 let data = r.data.as_ref();
                 Summary {
+                    managed: rx.managed,
+                    builtin_updater: rx.updater.is_some(),
+                    push: rx.push.is_some(),
                     name: name.clone(),
                     group: rx.group.clone(),
                     agent_version: data.and_then(|d| d.agent_version.clone()),
@@ -567,6 +592,45 @@ async fn detail(State(fleet): State<Fleet>, Path(name): Path<String>) -> axum::r
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn dashboard_assets_and_anonymous_read_only_session() {
+        let (app, _workers) = Server::from_toml("").unwrap().start();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        for (path, mime, marker) in [
+            ("/", "text/html", "/fleet.js"),
+            ("/fleet.js", "text/javascript", "/v1/"),
+            ("/fleet.css", "text/css", "@media"),
+        ] {
+            let response = client.get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(response.status(), 200);
+            assert!(
+                response.headers()["content-type"]
+                    .to_str()
+                    .unwrap()
+                    .starts_with(mime)
+            );
+            assert!(response.text().await.unwrap().contains(marker));
+        }
+        let session = client
+            .get(format!("{base}/v1/session"))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(session, serde_json::json!({"name":null,"role":"viewer"}));
+        let response = client
+            .post(format!("{base}/v1/actions"))
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+    }
     use super::*;
 
     #[test]

@@ -3,7 +3,7 @@ use super::*;
 use axum::{Extension, extract::Request, middleware::Next, response::Response};
 use std::{collections::BTreeSet, path::PathBuf};
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum Role {
     Viewer,
@@ -106,6 +106,13 @@ pub(super) async fn authenticate(
     );
     resp
 }
+pub(super) async fn session(actor: Option<Extension<Actor>>) -> Json<serde_json::Value> {
+    match actor {
+        Some(Extension(user)) => Json(serde_json::json!({"name":user.name, "role":user.role})),
+        None => Json(serde_json::json!({"name":null,"role":"viewer"})),
+    }
+}
+
 pub(super) async fn versions(State(fleet): State<Fleet>) -> Json<serde_json::Value> {
     Json(
         serde_json::json!({"config":fleet.access.configs.keys().collect::<Vec<_>>(),"agent":fleet.access.upgrades.keys().collect::<Vec<_>>() }),
@@ -540,6 +547,21 @@ mod tests {
         let url = format!("http://{}/v1/actions", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = reqwest::Client::new();
+        let session = url.replace("/actions", "/session");
+        assert_eq!(client.get(&session).send().await.unwrap().status(), 401);
+        let actor = client
+            .get(&session)
+            .bearer_auth("operator-key")
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(
+            actor,
+            serde_json::json!({"name":"operator","role":"operator"})
+        );
         let check = serde_json::json!({"nodes":["one"],"action":"check","target":"web"});
         let deploy = serde_json::json!({"nodes":["one"],"action":"deploy","version":"v2"});
         for (user, payload, code) in [

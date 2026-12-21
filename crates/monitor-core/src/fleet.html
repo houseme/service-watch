@@ -1,112 +1,145 @@
 <!doctype html>
-<html lang="zh-CN"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>节点总览 · Service Watch</title>
-<style>
-*{box-sizing:border-box}body{background:#f3f6fa;color:#192f45;margin:0;font:15px/1.6 system-ui,sans-serif;font-variant-numeric:tabular-nums}
-main{max-width:1160px;margin:auto;padding:5vw 4vw}header,nav{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
-b{color:#006858;letter-spacing:.12em}h1{margin:5px 0;font-size:30px}p,th,small{color:#54677c}
-section{background:white;border:1px solid #dae3ed;border-radius:14px;overflow:auto;margin-top:20px}
-table{border-collapse:collapse;width:100%;text-align:left;white-space:nowrap}th,td{padding:15px 18px;border-bottom:1px solid #edf0f5}th{font-size:13px;background:#fafbfd}
-select,input,button{cursor:pointer;border:1px solid #bacbd7;border-radius:8px;padding:8px 14px;background:white;color:#153d61;font-weight:600}
-button:hover{background:#edf7ff}.online{color:#00755c}.offline,.bad{color:#b32e21}nav{padding:20px}
-pre{margin:0;padding:18px;background:#112739;color:#d2eeeb;max-height:55vh;overflow:auto}#empty{padding:12px 20px}
-</style>
-<main>
-<header><div><b>SERVICE WATCH</b><h1>节点总览</h1></div><button id="refresh">刷新数据</button></header>
-<nav><label>分组 <select id="group"><option value="">全部</option></select></label>
-<form id="login"><input type="password" id="token" placeholder="访问令牌（可选）" autocomplete="off">
-<button>连接</button> <button type="button" id="logout">退出</button></form></nav>
-<p id="info" role="status">正在读取节点…</p>
-<section><table><thead><tr><th>节点</th><th>分组</th><th>版本</th><th>连接</th><th>就绪</th><th>监控目标</th><th>严重检查 / Fatal</th><th>CPU</th><th>内存</th><th>最近成功</th></tr></thead><tbody></tbody></table>
-<p id="empty" hidden>尚未配置节点。请在 Server 配置中添加 [[nodes]] 并重启。</p></section>
-<p><small>连接状态表示最近一次拉取结果。离线时请在详情中查看上次成功的快照。</small></p>
-<section><nav><strong>最近状态变化</strong><small>按节点记录连接、严重检查和 Fatal 变化</small></nav><ol id="events"></ol></section>
-<section id="detail" hidden><nav><strong id="name"></strong><button id="close">关闭</button></nav><p style="padding:0 18px"><span id="range"></span> · <b>CPU 0–100%</b> · <span class="bad">严重检查数（相对峰值）</span></p><canvas width="1000" height="125" style="width:100%" id="chart"></canvas><pre></pre></section>
-</main>
-<script>
-const $ = s => document.querySelector(s);
-let token = "", selected = '', busy = false;
-async function read(path) {
-  const response = await fetch(path,{headers:token?{Authorization:"Bearer "+token}:{},cache:'no-store',signal:AbortSignal.timeout(8000)});
-  if (!response.ok) throw Error(response.status);
-  return response.json();
-}
-function row(n) {
-  const tr = document.createElement('tr');
-  const cell = text => {const td = tr.insertCell(); td.textContent = text ?? '—'; return td};
-  const button = document.createElement('button');
-  button.textContent = n.name;
-  button.onclick = () => {selected = n.name; refresh()};
-  cell('').append(button);
-  cell(n.group || "—"); cell(n.agent_version);
-  const online = n.state === 'online';
-  cell(n.error || (online ? '在线' : '等待采集')).className = n.state;
-  cell(online && n.ready != null ? (n.ready ? '是' : '否') : null);
-  cell(online ? n.targets : null);
-  if (online) {
-    const alerts = cell(n.critical + ' / ' + n.fatal);
-    if (n.critical || n.fatal) alerts.className = 'bad';
-  } else cell();
-  cell(online && n.cpu_percent != null ? n.cpu_percent.toFixed(1)+'%' : null);
-  cell(online && n.memory_total_bytes ? (100*n.memory_used_bytes/n.memory_total_bytes).toFixed(1)+'%' : null);
-  cell(n.last_success ? new Date(n.last_success.secs_since_epoch*1000).toLocaleString() : null);
-  return tr;
-}
-function plot(samples) {
-  const canvas = $('#chart'), ctx = canvas.getContext('2d');
-  ctx.clearRect(0,0,canvas.width,canvas.height);
-  if (!samples.length) {$('#range').textContent='暂无样本';return}
-  const time = s => new Date(s.at.secs_since_epoch*1000).toLocaleString();
-  $('#range').textContent = time(samples[0])+' — '+time(samples.at(-1))+' · '+samples.length+' 次采样';
-  const start=samples[0].at.secs_since_epoch, span=Math.max(1,samples.at(-1).at.secs_since_epoch-start);
-  for (const [field,color,max] of [['cpu_percent','#00755c',100],['critical','#b32e21',Math.max(1,...samples.map(s=>s.critical))]]) {
-    ctx.strokeStyle=color;ctx.fillStyle=color;ctx.lineWidth=2;ctx.beginPath();
-    for (const s of samples) {
-      if (s[field]==null) continue;
-      const x=5+990*(s.at.secs_since_epoch-start)/span, y=118-110*s[field]/max;
-      ctx.lineTo(x,y);ctx.fillRect(x-1,y-1,3,3);
-    }
-    ctx.stroke();
-  }
-}
-$('#login').onsubmit = e => {e.preventDefault();token=$('#token').value;$('#token').value='';refresh()};
-$('#logout').onclick = () => location.reload();
-$('#group').onchange = () => {$('#close').click();refresh()};
-async function refresh() {
-  if (busy) return;
-  busy = true;
-  try {
-    const all = await read("/v1/nodes");
-    const groups = $("#group"), last = groups.value;
-    groups.replaceChildren(new Option("全部",""),...Array.from(new Set(all.map(n=>n.group).filter(Boolean)),g=>new Option(g,g)));
-    groups.value=last;
-    const nodes=all.filter(n=>!last||last===n.group);
-    $('tbody').replaceChildren(...nodes.map(row));
-    $('#empty').hidden = nodes.length !== 0;
-    const count = state => nodes.filter(n => n.state === state).length;
-    $('#info').textContent = nodes.length+' 台节点  ·  '+count('online')+' 在线  ·  '+count('offline')+' 离线  ·  页面更新于 '+new Date().toLocaleTimeString();
-    const events=await read("/v1/events");
-    const recent=events.filter(e=>nodes.some(n=>n.name===e.node)).slice(-8).reverse();
-    $("#events").replaceChildren(...recent.map(e=>{const li=document.createElement("li");li.textContent=new Date(e.at.secs_since_epoch*1000).toLocaleString()+" · "+e.node+" · "+(e.error || ("严重 "+e.critical+" · Fatal "+e.fatal));return li}));
-    const name = selected;
-    if (name) {
-      const data = await read('/v1/nodes/'+encodeURIComponent(name));
-      const samples=await read("/v1/nodes/"+encodeURIComponent(name)+"/history").catch(()=>null);
-      if (selected === name) {
-        plot(samples||[]); if(!samples) $("#range").textContent="历史存储暂不可用";
-        $("#name").textContent = name+' · '+(data.error || '节点详情');
-        $('pre').textContent = JSON.stringify(data,null,2);
-        $('#detail').hidden = false;
-      }
-    }
-  } catch (error) {
-    if (error.message==="401") { $("#info").textContent="需要有效的访问令牌"; $("tbody").replaceChildren(); $("#events").replaceChildren(); $("#detail").hidden=true; return; }
-    $('#info').textContent = '无法刷新，页面可能显示旧数据。';
-  } finally {busy = false}
-}
-$('#close').onclick = () => {selected = ''; $('#detail').hidden = true};
-$('#refresh').onclick = refresh;
-refresh();
-setInterval(refresh,5000);
-</script></html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>节点总览 · Service Watch</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/fleet.css" />
+    <script src="/fleet.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap bar">
+        <div class="brand">
+          <svg width="34" height="34" viewBox="0 0 36 36" aria-hidden="true">
+            <rect width="36" height="36" rx="10" fill="#087b71" />
+            <path
+              d="M5 19h6l4-10 6 18 4-11 2 3h4"
+              fill="none"
+              stroke="white"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2.6"
+            /></svg
+          >Service Watch
+        </div>
+        <nav>
+          <button id="overview" aria-pressed="true"><i data-icon="grid"></i>节点总览</button
+          ><button id="log" aria-pressed="false"><i data-icon="pulse"></i>事件记录</button>
+        </nav>
+        <div class="account"><span id="identity">连接中</span><button id="logout" hidden>退出</button></div>
+      </div>
+    </header>
+    <main class="wrap">
+      <div class="heading">
+        <div>
+          <h1>节点总览</h1>
+          <div id="info" role="status">正在连接管理服务…</div>
+        </div>
+        <div class="tools">
+          <select id="interval" aria-label="自动刷新">
+            <option value="5">每 5 秒刷新</option>
+            <option value="15">每 15 秒刷新</option>
+            <option value="60">每分钟刷新</option>
+            <option value="0">暂停刷新</option>
+          </select>
+          <button class="primary" id="refresh"><i data-icon="refresh"></i>刷新</button>
+        </div>
+      </div>
+      <p id="notice" role="alert" hidden></p>
+      <div id="app" hidden>
+        <div id="stats" aria-label="按节点状态筛选"></div>
+        <div class="filters">
+          <label class="search"
+            ><i data-icon="search"></i
+            ><input type="search" id="search" aria-label="搜索节点" placeholder="搜索节点名称或分组"
+          /></label>
+          <select id="group" aria-label="分组">
+            <option value="">全部分组</option>
+          </select>
+          <select id="state" aria-label="节点状态">
+            <option value="">全部状态</option>
+            <option value="online">在线</option>
+            <option value="offline">离线</option>
+            <option value="pending">等待采集</option>
+            <option value="risk">需关注</option>
+          </select>
+          <select id="eventFilter" aria-label="事件类型" hidden>
+            <option value="">全部事件</option>
+            <option value="bad">异常事件</option>
+            <option value="good">正常事件</option>
+          </select>
+          <button id="clear" class="link" hidden>重置筛选</button>
+          <button id="batch" class="primary" hidden disabled>批量操作</button>
+        </div>
+        <div class="layout">
+          <section id="inventory">
+            <div class="panelhead">
+              <h2>节点列表 <span id="count"></span></h2>
+              <select id="sort" aria-label="排序">
+                <option value="risk">异常优先</option>
+                <option value="name">名称排序</option>
+                <option value="cpu">CPU 从高到低</option>
+                <option value="memory">内存从高到低</option>
+                <option value="last">最近上报</option>
+              </select>
+            </div>
+            <div class="line columns">
+              <span>节点 / 分组</span><span>连接</span><span>健康状态</span><span>目标</span><span>CPU</span
+              ><span>内存</span><span>最近成功</span><span></span>
+            </div>
+            <div id="rows"></div>
+            <footer id="pages"></footer>
+          </section>
+          <section id="activity">
+            <div class="panelhead">
+              <h2>最近事件</h2>
+              <button class="link" id="more">查看全部 <i data-icon="next"></i></button>
+            </div>
+            <div id="events"></div>
+            <footer id="eventPages" hidden></footer>
+          </section>
+        </div>
+      </div>
+    </main>
+    <dialog id="login" aria-labelledby="loginTitle">
+      <form id="access">
+        <h2 id="loginTitle">连接 Service Watch</h2>
+        <label>访问令牌<input id="token" type="password" required autocomplete="off" /></label>
+        <p id="authError" role="alert"></p>
+        <button class="primary">连接</button>
+      </form>
+    </dialog>
+    <dialog id="detail" aria-labelledby="name">
+      <div class="panelhead">
+        <h2 id="name"></h2>
+        <button class="close" aria-label="关闭详情"><i data-icon="close"></i></button>
+      </div>
+      <div id="context"></div>
+      <nav id="tabs">
+        <button data-view="summary">概况</button><button data-view="targets">监控目标</button
+        ><button data-view="hardware">资源</button><button data-view="raw">原始数据</button>
+      </nav>
+      <div id="content"></div>
+    </dialog>
+    <dialog id="actions" aria-labelledby="actionTitle">
+      <div class="panelhead">
+        <h2 id="actionTitle">批量操作</h2>
+        <button class="close" aria-label="关闭操作"><i data-icon="close"></i></button>
+      </div>
+      <form id="command">
+        <div id="scope"></div>
+        <div id="fields">
+          <label>操作<select id="operation"></select></label><label id="parameter"></label>
+        </div>
+        <p id="feedback" role="status"></p>
+        <div id="results"></div>
+        <div class="tools">
+          <button type="button" id="back">取消</button><button class="primary" id="submit">核对操作</button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+</html>
