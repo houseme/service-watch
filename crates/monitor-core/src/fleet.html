@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>节点总览 · Service Watch</title>
+<style>
+*{box-sizing:border-box}body{background:#f3f6fa;color:#192f45;margin:0;font:15px/1.6 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1160px;margin:auto;padding:5vw 4vw}header,nav{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+b{color:#006858;letter-spacing:.12em}h1{margin:5px 0;font-size:30px}p,th,small{color:#54677c}
+section{background:white;border:1px solid #dae3ed;border-radius:14px;overflow:auto;margin-top:20px}
+table{border-collapse:collapse;width:100%;text-align:left;white-space:nowrap}th,td{padding:15px 18px;border-bottom:1px solid #edf0f5}th{font-size:13px;background:#fafbfd}
+button{cursor:pointer;border:1px solid #bacbd7;border-radius:8px;padding:8px 14px;background:white;color:#153d61;font-weight:600}
+button:hover{background:#edf7ff}.online{color:#00755c}.offline,.bad{color:#b32e21}nav{padding:20px}
+pre{margin:0;padding:18px;background:#112739;color:#d2eeeb;max-height:55vh;overflow:auto}#empty{padding:12px 20px}
+</style>
+<main>
+<header><div><b>SERVICE WATCH</b><h1>节点总览</h1></div><button id="refresh">刷新数据</button></header>
+<p id="info" role="status">正在读取节点…</p>
+<section><table><thead><tr><th>节点</th><th>连接</th><th>就绪</th><th>监控目标</th><th>严重检查 / Fatal</th><th>CPU</th><th>内存</th><th>最近成功</th></tr></thead><tbody></tbody></table>
+<p id="empty" hidden>尚未配置节点。请在 Server 配置中添加 [[nodes]] 并重启。</p></section>
+<p><small>连接状态表示最近一次拉取结果。离线时请在详情中查看上次成功的快照。</small></p>
+<section id="detail" hidden><nav><strong></strong><button id="close">关闭</button></nav><pre></pre></section>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+let selected = '', busy = false;
+async function read(path) {
+  const response = await fetch(path,{cache:'no-store',signal:AbortSignal.timeout(8000)});
+  if (!response.ok) throw Error();
+  return response.json();
+}
+function row(n) {
+  const tr = document.createElement('tr');
+  const cell = text => {const td = tr.insertCell(); td.textContent = text ?? '—'; return td};
+  const button = document.createElement('button');
+  button.textContent = n.name;
+  button.onclick = () => {selected = n.name; refresh()};
+  cell('').append(button);
+  const online = n.state === 'online';
+  cell(n.error || (online ? '在线' : '等待采集')).className = n.state;
+  cell(online ? (n.ready ? '是' : '否') : null);
+  cell(online ? n.targets : null);
+  if (online) {
+    const alerts = cell(n.critical + ' / ' + n.fatal);
+    if (n.critical || n.fatal) alerts.className = 'bad';
+  } else cell();
+  cell(online && n.cpu_percent != null ? n.cpu_percent.toFixed(1)+'%' : null);
+  cell(online && n.memory_total_bytes ? (100*n.memory_used_bytes/n.memory_total_bytes).toFixed(1)+'%' : null);
+  cell(n.last_success ? new Date(n.last_success.secs_since_epoch*1000).toLocaleString() : null);
+  return tr;
+}
+async function refresh() {
+  if (busy) return;
+  busy = true;
+  try {
+    const nodes = await read('/v1/nodes');
+    $('tbody').replaceChildren(...nodes.map(row));
+    $('#empty').hidden = nodes.length !== 0;
+    const count = state => nodes.filter(n => n.state === state).length;
+    $('#info').textContent = nodes.length+' 台节点  ·  '+count('online')+' 在线  ·  '+count('offline')+' 离线  ·  页面更新于 '+new Date().toLocaleTimeString();
+    const name = selected;
+    if (name) {
+      const data = await read('/v1/nodes/'+encodeURIComponent(name));
+      if (selected === name) {
+        $('strong').textContent = name+' · '+(data.error || '节点详情');
+        $('pre').textContent = JSON.stringify(data,null,2);
+        $('#detail').hidden = false;
+      }
+    }
+  } catch {
+    $('#info').textContent = '无法刷新，页面可能显示旧数据。';
+  } finally {busy = false}
+}
+$('#close').onclick = () => {selected = ''; $('#detail').hidden = true};
+$('#refresh').onclick = refresh;
+refresh();
+setInterval(refresh,5000);
+</script></html>

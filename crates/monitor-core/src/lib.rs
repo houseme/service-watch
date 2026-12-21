@@ -14,3 +14,5 @@ pub mod metrics_history;
 pub mod model;
 pub mod recover;
 pub mod runtime;
+#[cfg(feature = "server")]
+pub mod server;

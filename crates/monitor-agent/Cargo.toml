@@ -1,5 +1,6 @@
 [package]
 name = "monitor-agent"
+default-run = "monitor-agent"
 description = "service-watch monitoring agent"
 version.workspace = true
 edition.workspace = true
@@ -18,6 +19,7 @@ categories.workspace = true
 # `--no-default-features` 真正裁掉 reqwest/axum,见 docs/deploy/windows README §1
 # 的降级构建与 DESIGN §6.5 交叉验收线)。
 [features]
+server = ["monitor-core/server"]
 default = ["collect-sysinfo", "probe-http", "notify-webhook", "control-http"]
 collect-sysinfo = ["monitor-core/collect-sysinfo"]
 collect-deep-hardware = ["monitor-core/collect-deep-hardware"]
@@ -43,3 +45,8 @@ windows-service = { workspace = true, optional = true }
 
 [package.metadata.notes]
 constraints = "edition 2024 / no rust-version / Apache-2.0 (AGENT.md)"
+
+[[bin]]
+name = "monitor-server"
+path = "src/bin/monitor-server.rs"
+required-features = ["server"]

@@ -26,14 +26,14 @@ pub struct HardwareSnapshot {
 }
 
 /// 风扇传感器。停止转动的实测 0 RPM 是有效读数，读取失败为 None。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct FanSpeed {
     pub label: String,
     pub rpm: Option<f32>,
 }
 
 /// 电压传感器，以伏为单位，不推断主板电阻分压比例。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct Voltage {
     pub label: String,
     pub volts: Option<f32>,
@@ -58,14 +58,14 @@ pub enum SensorUnavailableReason {
     Fault,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct DiskUsage {
     pub name: String,
     pub total_bytes: u64,
     pub available_bytes: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct NetIo {
     pub name: String,
     pub received_bytes: u64,
@@ -73,14 +73,14 @@ pub struct NetIo {
 }
 
 /// 单个温度传感器读数;`None` = 该传感器本次不可用 (不伪造)。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct Temperature {
     pub label: String,
     pub celsius: Option<f32>,
 }
 
 /// 进程级快照 (部分刷新协议产出，DESIGN.md §6.2)。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct ProcessSnapshot {
     pub identity: ProcessIdentity,
     /// `None` = 本轮未刷新到该进程 (可能已死亡，死亡判定见 §6.2)。

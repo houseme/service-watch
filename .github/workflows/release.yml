@@ -84,6 +84,7 @@ jobs:
         shell: bash
         run: |
           cargo build --release -p monitor-agent --target ${{ matrix.target }} --features "${{ matrix.agent_features }}"
+          cargo build --release -p monitor-agent --bin monitor-server --target ${{ matrix.target }} --no-default-features --features server
           cargo build --release -p monitorctl --target ${{ matrix.target }} --features collect-deep-hardware
       - name: stage
         shell: bash
@@ -93,19 +94,19 @@ jobs:
           mkdir -p "dist/${pkg}"
           bin="target/${{ matrix.target }}/release"
           if [ "${{ runner.os }}" = "Windows" ]; then
-            cp "${bin}/monitor-agent.exe" "${bin}/monitorctl.exe" "dist/${pkg}/"
+            cp "${bin}/monitor-agent.exe" "${bin}/monitorctl.exe" "${bin}/monitor-server.exe" "dist/${pkg}/"
             cp docs/deploy/windows/install-service.ps1 "dist/${pkg}/"
           else
-            cp "${bin}/monitor-agent" "${bin}/monitorctl" "dist/${pkg}/"
+            cp "${bin}/monitor-agent" "${bin}/monitorctl" "${bin}/monitor-server" "dist/${pkg}/"
             mkdir -p "dist/${pkg}/deploy"
-            cp docs/deploy/systemd/service-watch.service "dist/${pkg}/deploy/"
+            cp docs/deploy/systemd/service-watch.service docs/deploy/systemd/monitor-server.service "dist/${pkg}/deploy/"
             # launchd plist 仅随 apple-darwin 产物分发 (darwin 双目标矩阵已恢复,
             # 见 e358a5c)。
             if [[ "${{ matrix.target }}" == *apple-darwin* ]]; then
               cp docs/deploy/launchd/com.houseme.service-watch.plist "dist/${pkg}/deploy/"
             fi
           fi
-          cp config/config.example.toml "dist/${pkg}/"
+          cp config/config.example.toml config/server.example.toml "dist/${pkg}/"
           echo "pkg=${pkg}" >> "$GITHUB_ENV"
       - name: package (tar.gz)
         if: runner.os != 'Windows'

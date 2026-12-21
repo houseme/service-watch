@@ -206,3 +206,22 @@ pub struct MetricsReport {
     #[serde(skip)]
     pub history: MetricsHistoryRing,
 }
+
+/// Independent latest values from the control and collection watches.
+/// Never includes configuration, environment, or raw collector error strings.
+#[derive(Serialize, Deserialize)]
+pub struct Overview {
+    pub status: StatusReport,
+    pub metrics: MetricsReport,
+    pub sampled_at: SystemTime,
+    pub cpu_percent: Option<f32>,
+    pub memory_total_bytes: Option<u64>,
+    pub memory_used_bytes: Option<u64>,
+    pub disks: Vec<super::snapshot::DiskUsage>,
+    pub networks: Vec<super::snapshot::NetIo>,
+    pub temperatures: Vec<super::snapshot::Temperature>,
+    pub fans: Vec<super::snapshot::FanSpeed>,
+    pub voltages: Vec<super::snapshot::Voltage>,
+    pub processes: Vec<super::snapshot::ProcessSnapshot>,
+    pub degradations: Vec<String>,
+}

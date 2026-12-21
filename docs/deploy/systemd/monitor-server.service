@@ -1,0 +1,17 @@
+[Unit]
+Description=Service Watch fleet dashboard
+After=network.target
+
+[Service]
+DynamicUser=yes
+EnvironmentFile=-/etc/service-watch/server.env
+ExecStart=/usr/local/bin/monitor-server --config /etc/service-watch/server.toml
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,13 @@
+# monitor-server only. Remove all [[nodes]] sections for an empty dashboard.
+listen = "127.0.0.1:9180"
+interval_secs = 10
+
+[[nodes]]
+name = "local"
+url = "http://127.0.0.1:9170"
+# token_env = "LOCAL_AGENT_TOKEN"
+
+# [[nodes]]
+# name = "orders-01"
+# url = "https://orders-01.example.org:9170"
+# token_env = "ORDERS_01_AGENT_TOKEN"

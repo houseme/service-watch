@@ -7,6 +7,7 @@
 //! - `GET /ready`   配置加载成功 + 调度循环已启动 (**降级采集不影响 ready**):
 //!   ready → 200，否则 503;响应体 `{"ready":bool}`
 //! - `GET /status`  StatusReport(经 watch 读 eval 最新汇报)
+//! - `GET /v1/overview` 最新状态、指标、硬件及进程快照，沿用控制面鉴权。
 //! - `GET /metrics` 运行指标:**内容协商** —— `?format=prometheus` 或
 //!   `Accept: text/plain` 返回 Prometheus 文本 (DESIGN F13);默认 JSON。
 //!   告警计数器来自 alert counters，探测/恢复/运行概览来自 eval 每轮发布
@@ -414,6 +415,7 @@ fn router(shared: Arc<ControlShared>) -> Router {
         .route("/", get(status_page))
         .route("/ready", get(ready))
         .route("/status", get(status))
+        .route("/v1/overview", get(overview))
         .route("/metrics", get(metrics))
         .route("/metrics/history", get(metrics_history))
         .route("/v1/restart/{target}", post(restart))
@@ -550,6 +552,132 @@ async fn status(State(shared): State<Arc<ControlShared>>) -> Json<StatusReport> 
     // 克隆解 Arc(单次 HTTP 响应，开销可忽略)。
     let report = shared.status_rx.borrow().clone();
     Json((*report).clone())
+}
+
+#[cfg(feature = "control-http")]
+async fn overview(
+    State(shared): State<Arc<ControlShared>>,
+) -> Json<crate::model::control::Overview> {
+    let snap = shared.snapshot_rx.borrow().clone();
+    let hw = &snap.hardware;
+    let memory = hw.memory_total_bytes > 0;
+    let status = shared.status_rx.borrow().clone();
+    Json(crate::model::control::Overview {
+        status: (*status).clone(),
+        metrics: merged_metrics(&shared),
+        sampled_at: hw.timestamp,
+        cpu_percent: hw.cpu_usage_percent,
+        memory_total_bytes: memory.then_some(hw.memory_total_bytes),
+        memory_used_bytes: memory.then_some(hw.memory_used_bytes),
+        disks: hw.disks.clone(),
+        networks: hw.networks.clone(),
+        temperatures: hw.temperatures.clone(),
+        fans: hw.fans.clone(),
+        voltages: hw.voltages.clone(),
+        processes: snap.processes.clone(),
+        degradations: hw
+            .degradations
+            .iter()
+            .map(|d| d.kind().to_owned())
+            .collect(),
+    })
+}
+
+#[cfg(feature = "control-http")]
+fn append_snapshot(out: &mut String, snap: &CollectOutput) {
+    use std::fmt::Write;
+    let hw = &snap.hardware;
+    if let Some(cpu) = hw.cpu_usage_percent {
+        let _ = writeln!(out, "service_watch_host_cpu_percent {cpu}");
+    }
+    if hw.memory_total_bytes > 0 {
+        let _ = writeln!(
+            out,
+            "service_watch_host_memory_total_bytes {}",
+            hw.memory_total_bytes
+        );
+        let _ = writeln!(
+            out,
+            "service_watch_host_memory_used_bytes {}",
+            hw.memory_used_bytes
+        );
+    }
+    // Device names need not be unique (e.g. repeated sensor labels).
+    fn labels(index: usize, name: &str) -> String {
+        let name = name
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\n', "\\n");
+        format!("index=\"{index}\",name=\"{name}\"")
+    }
+    for (i, d) in hw.disks.iter().enumerate() {
+        let tag = labels(i, &d.name);
+        let _ = writeln!(
+            out,
+            "service_watch_disk_total_bytes{{{tag}}} {}",
+            d.total_bytes
+        );
+        let _ = writeln!(
+            out,
+            "service_watch_disk_available_bytes{{{tag}}} {}",
+            d.available_bytes
+        );
+    }
+    for (i, n) in hw.networks.iter().enumerate() {
+        let tag = labels(i, &n.name);
+        let _ = writeln!(
+            out,
+            "service_watch_network_received_interval_bytes{{{tag}}} {}",
+            n.received_bytes
+        );
+        let _ = writeln!(
+            out,
+            "service_watch_network_transmitted_interval_bytes{{{tag}}} {}",
+            n.transmitted_bytes
+        );
+    }
+    for (i, t) in hw.temperatures.iter().enumerate() {
+        if let Some(c) = t.celsius {
+            let _ = writeln!(
+                out,
+                "service_watch_temperature_celsius{{{}}} {c}",
+                labels(i, &t.label)
+            );
+        }
+    }
+    for (i, f) in hw.fans.iter().enumerate() {
+        if let Some(rpm) = f.rpm {
+            let _ = writeln!(
+                out,
+                "service_watch_fan_rpm{{{}}} {rpm}",
+                labels(i, &f.label)
+            );
+        }
+    }
+    for (i, v) in hw.voltages.iter().enumerate() {
+        if let Some(volts) = v.volts {
+            let _ = writeln!(
+                out,
+                "service_watch_voltage_volts{{{}}} {volts}",
+                labels(i, &v.label)
+            );
+        }
+    }
+    for p in &snap.processes {
+        let pid = p.identity.pid.0;
+        if let Some(cpu) = p.cpu_usage_percent {
+            let _ = writeln!(
+                out,
+                "service_watch_process_cpu_percent{{pid=\"{pid}\"}} {cpu}"
+            );
+        }
+        if let Some(bytes) = p.memory_bytes {
+            let _ = writeln!(
+                out,
+                "service_watch_process_memory_bytes{{pid=\"{pid}\"}} {bytes}"
+            );
+        }
+    }
 }
 
 /// 合并两路指标来源:eval watch 报告为基座,仅覆盖 alert 管道三字段。
@@ -777,12 +905,15 @@ async fn metrics(
             .unwrap_or(false),
     };
     if wants_prom {
+        let mut output = render_prometheus(&merged);
+        let snap = shared.snapshot_rx.borrow().clone();
+        append_snapshot(&mut output, &snap);
         (
             [(
                 axum::http::header::CONTENT_TYPE,
                 "text/plain; version=0.0.4; charset=utf-8",
             )],
-            render_prometheus(&merged),
+            output,
         )
             .into_response()
     } else {
@@ -2317,6 +2448,122 @@ mod tests {
         assert!(authorize(Some("t0k"), Some("Bearer   t0k  ")));
     }
 
+    #[tokio::test]
+    async fn overview_omits_unavailable_memory_and_raw_errors() {
+        let (shared, ..) = shared_with(16);
+        let base = spawn_server(shared).await;
+        let report = reqwest::get(format!("{base}/v1/overview"))
+            .await
+            .unwrap()
+            .json::<crate::model::control::Overview>()
+            .await
+            .unwrap();
+        assert!(report.memory_used_bytes.is_none());
+        assert!(report.memory_total_bytes.is_none());
+        assert!(!report.degradations.is_empty());
+        assert!(!serde_json::to_string(&report).unwrap().contains("test"));
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn fleet_polls_real_agent_and_isolates_unauthorized_peer() {
+        let (shared, ..) = shared_with(16);
+        let first = spawn_server(shared).await;
+        let (locked, ..) = shared_with_token(16, Some("private"));
+        let second = spawn_server(locked).await;
+        let cfg = format!(
+            r#"
+            [[nodes]]
+            name="a"
+            url="{first}"
+            [[nodes]]
+            name="b"
+            url="{second}"
+        "#
+        );
+        let (app, _workers) = crate::server::Server::from_toml(&cfg).unwrap().start();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1/nodes", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let nodes = client
+                    .get(&base)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<serde_json::Value>()
+                    .await
+                    .unwrap();
+                if nodes[0]["state"] == "online" && nodes[1]["error"] == "unauthorized" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let data = client
+            .get(format!("{base}/a"))
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert!(data["overview"]["status"]["targets"].is_array());
+        assert!(data["last_success"].is_object());
+        assert_eq!(
+            client
+                .get(format!("{base}/missing"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/a"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            405
+        );
+    }
+
+    #[test]
+    fn prometheus_snapshot_skips_missing_values() {
+        let mut snap = StubCollector::failed("test".into()).collect(&[]);
+        let mut out = String::new();
+        append_snapshot(&mut out, &snap);
+        assert!(out.is_empty());
+        snap.hardware.memory_total_bytes = 1024;
+        snap.hardware.memory_used_bytes = 0;
+        snap.hardware.cpu_usage_percent = Some(12.5);
+        snap.hardware
+            .temperatures
+            .push(crate::model::snapshot::Temperature {
+                label: "cpu\"\n".into(),
+                celsius: Some(40.0),
+            });
+        snap.processes
+            .push(crate::model::snapshot::ProcessSnapshot {
+                identity: crate::model::ids::ProcessIdentity::new(42, 1),
+                cpu_usage_percent: None,
+                memory_bytes: Some(128),
+                status: None,
+            });
+        append_snapshot(&mut out, &snap);
+        assert!(out.contains("service_watch_host_cpu_percent 12.5\n"));
+        assert!(out.contains("service_watch_host_memory_used_bytes 0\n"));
+        assert!(out.contains("service_watch_process_memory_bytes{pid=\"42\"} 128\n"));
+        assert!(!out.contains("process_cpu_percent"));
+        assert!(out.contains(r#"name="cpu\"\n"} 40"#));
+    }
+
     /// 端到端 (router 层):未配置 token —— 带/不带 Authorization 头全部 200
     /// (携带的头被忽略，行为与 v0.3 完全一致)。
     #[tokio::test]
@@ -2356,6 +2603,7 @@ mod tests {
             "/metrics",
             "/metrics/history",
             "/v1/config",
+            "/v1/overview",
         ] {
             let resp = client.get(format!("{base}{path}")).send().await.unwrap();
             assert_eq!(resp.status().as_u16(), 401, "GET {path} 无头应 401");
@@ -2392,6 +2640,7 @@ mod tests {
             "/metrics",
             "/metrics/history",
             "/v1/config",
+            "/v1/overview",
         ] {
             let resp = client
                 .get(format!("{base}{path}"))

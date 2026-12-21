@@ -49,6 +49,22 @@ When a check shares a name with a service, its health verdict feeds that service
 
 Open the [local status page](http://127.0.0.1:9170/) in a browser. A Fatal target requires handling the fault first and then a `reset`. `restart`, `check` and `reset` returning 202 means the command was queued; verify the outcome via `status` and the journal.
 
+## Standalone fleet server
+
+Run only the agent for local supervision, only the server for a fleet dashboard,
+or both on separate hosts. Neither process depends on the other at startup.
+The server requires no database, local agent, or process-management privileges.
+
+```bash
+cargo build --release -p monitor-agent --bin monitor-server --no-default-features --features server
+./target/release/monitor-server --config config/server.example.toml --check-config
+./target/release/monitor-server --config config/server.example.toml
+```
+
+Open [the dashboard](http://127.0.0.1:9180/). Without `--config` it starts
+with an empty inventory. See the [deployment guide](docs/FLEET.md) for remote
+agents, authentication, metrics and failure behavior.
+
 ## Scope & boundaries
 
 - Attach targets are monitored only. Supervised child processes survive agent exit; after a restart the agent reconciles orphans from journal identities plus fresh collection evidence.
