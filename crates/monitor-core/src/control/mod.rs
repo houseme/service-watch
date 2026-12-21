@@ -817,26 +817,24 @@ fn parse_range_secs(raw: Option<&str>) -> Option<u64> {
     }
 }
 
-/// 窗口过滤 (纯函数):保留 `at ≥ now - range` 的样本 (时间升序入环，过滤
-/// 保序)。cutoff 下溢 (墙钟早于 epoch) 时退化为全保留 —— 时钟异常时宁多勿缺。
+/// 窗口过滤与等距降采样，保留窗口内首尾点，max <= 1 时只取最新点。
+/// 窗口包含 cutoff 时刻，保留原始入环顺序。
 #[cfg(feature = "control-http")]
-fn window_samples(ring: &[MetricsSample], now: SystemTime, range: Duration) -> Vec<MetricsSample> {
+fn window_samples(
+    ring: &std::collections::VecDeque<MetricsSample>,
+    now: SystemTime,
+    range: Duration,
+    max: usize,
+) -> Vec<MetricsSample> {
     let cutoff = now.checked_sub(range).unwrap_or(SystemTime::UNIX_EPOCH);
-    ring.iter().filter(|s| s.at >= cutoff).cloned().collect()
-}
-
-/// 等距降采样 (纯函数):`len > max` 时按整数四舍五入等距抽取恰好 `max` 点，
-/// **保留首尾**(最新样本必须在内 —— 运维视角最后一点即当前状态);否则
-/// 原样克隆返回。`max <= 1` 且非空 → 仅保留最新一点。len > max 保证相邻
-/// 抽取索引严格递增 (round 单调 + 步距 > 1),无需去重。
-#[cfg(feature = "control-http")]
-fn downsample(samples: &[MetricsSample], max: usize) -> Vec<MetricsSample> {
+    // 墙钟可回拨，按入环顺序筛选引用，最后只克隆响应需要的样本。
+    let samples: Vec<_> = ring.iter().filter(|s| s.at >= cutoff).collect();
     let len = samples.len();
     if len <= max {
-        return samples.to_vec();
+        return samples.into_iter().cloned().collect();
     }
     if max <= 1 {
-        return samples.last().cloned().into_iter().collect();
+        return vec![samples[len - 1].clone()];
     }
     let last = len - 1;
     let span = max - 1;
@@ -850,7 +848,7 @@ fn downsample(samples: &[MetricsSample], max: usize) -> Vec<MetricsSample> {
 
 /// `GET /metrics/history?range=<secs>`(F18):环形缓冲窗口快照,响应
 /// `{"samples":[{at, report}...], "count": N}`。数据源为 eval 每轮发布、随
-/// metrics watch 分发的环形缓冲句柄 (单写者;此处只读，锁内仅做克隆)。
+/// metrics watch 分发的环形缓冲句柄 (单写者;此处只读，锁内筛选，锁外序列化)。
 #[cfg(feature = "control-http")]
 async fn metrics_history(
     State(shared): State<Arc<ControlShared>>,
@@ -867,12 +865,10 @@ async fn metrics_history(
     let range = Duration::from_secs(range_secs);
     let latest = shared.metrics_rx.borrow().clone();
     // 快照 (eval 单写者，毒化恢复与 eval 侧一致：历史可丢、不 panic)。
-    let ring: Vec<MetricsSample> = match latest.history.lock() {
-        Ok(guard) => guard.iter().cloned().collect(),
-        Err(poisoned) => poisoned.into_inner().iter().cloned().collect(),
+    let kept = {
+        let ring = latest.history.lock().unwrap_or_else(|e| e.into_inner());
+        window_samples(&ring, SystemTime::now(), range, METRICS_HISTORY_MAX_POINTS)
     };
-    let windowed = window_samples(&ring, SystemTime::now(), range);
-    let kept = downsample(&windowed, METRICS_HISTORY_MAX_POINTS);
     Json(MetricsHistory::new(kept)).into_response()
 }
 
@@ -2241,9 +2237,9 @@ mod tests {
     /// 窗口过滤:cutoff 之后的样本按序保留，更早的丢弃。
     #[test]
     fn window_samples_keeps_only_in_range() {
-        let ring = vec![sample_at(0), sample_at(100), sample_at(200), sample_at(399)];
+        let ring = [100, 0, 200, 399].map(sample_at).into();
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(400);
-        let kept = window_samples(&ring, now, Duration::from_secs(300));
+        let kept = window_samples(&ring, now, Duration::from_secs(300), 600);
         let ats: Vec<u64> = kept
             .iter()
             .map(|s| {
@@ -2258,14 +2254,17 @@ mod tests {
     /// 降采样:<600 全保留;>600 恰抽 600 且首尾保留;max<=1 保留最新。
     #[test]
     fn downsample_keeps_all_below_limit_and_evens_above() {
-        assert!(downsample(&[], 600).is_empty());
+        let downsample = |samples: &std::collections::VecDeque<_>, max| {
+            window_samples(samples, SystemTime::UNIX_EPOCH, Duration::ZERO, max)
+        };
+        assert!(downsample(&Default::default(), 600).is_empty());
 
-        let below: Vec<MetricsSample> = (0..600).map(sample_at).collect();
+        let below: std::collections::VecDeque<_> = (0..600).map(sample_at).collect();
         let kept = downsample(&below, 600);
         assert_eq!(kept.len(), 600, "恰 600 点全保留");
         assert_eq!(kept[599].at, sample_at(599).at);
 
-        let above: Vec<MetricsSample> = (0..1000).map(sample_at).collect();
+        let above: std::collections::VecDeque<_> = (0..1000).map(sample_at).collect();
         let kept = downsample(&above, 600);
         assert_eq!(kept.len(), 600, "超限等距抽取 600 点");
         assert_eq!(kept[0].at, sample_at(0).at, "首点保留");

@@ -1064,8 +1064,10 @@ impl Scheduler {
         // 5) 运行指标发布 (监控运行情况;/metrics 的 eval 侧数据源)。
         //    F18:发布前先入环形缓冲 —— 发布出去的报告携带的即是含本轮样本的
         //    缓冲句柄 (control 侧拿到的快照不缺最新一轮)。
-        let metrics = self.build_metrics(h, &snap, now_mono);
+        let mut metrics = self.build_metrics(h, &snap, now_mono);
         self.record_metrics_sample(now_wall, &metrics);
+        // 只让发布的报告持有历史环，避免环内样本反向持有自身。
+        metrics.history = self.metrics_history.clone();
         if h.metrics_tx.send(Arc::new(metrics)).is_err() {
             tracing::trace!("metrics channel has no receiver; report dropped");
         }
@@ -1133,8 +1135,6 @@ impl Scheduler {
             alerts_sent: alert_counters.alerts_sent,
             alert_delivery_failures: alert_counters.alert_delivery_failures,
             alerts_dropped: alert_counters.alerts_dropped,
-            // F18:发布出去的报告携带环形缓冲句柄 (control 侧只读快照入口)。
-            history: self.metrics_history.clone(),
             ..Default::default()
         };
 
@@ -5676,6 +5676,17 @@ mod tests {
             SystemTime::UNIX_EPOCH + Duration::from_secs((METRICS_HISTORY_CAP + 4) as u64),
             "最新样本保留"
         );
+    }
+
+    #[tokio::test]
+    async fn metrics_history_released_after_last_subscriber_drops() {
+        let history = {
+            let (mut h, _jr, _status_rx, _metrics_rx) = reload_handles();
+            let mut sched = Scheduler::build(&reload_test_cfg());
+            sched.tick(&mut h).await;
+            Arc::downgrade(&sched.metrics_history)
+        };
+        assert!(history.upgrade().is_none());
     }
 
     /// tick 发布即入环：发布的 metrics 报告携带同一缓冲句柄，且含本轮样本。
