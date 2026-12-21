@@ -8,6 +8,10 @@ Cross-platform service and hardware monitoring tool built with Rust 2024. Core l
 - Control plane hardened for remote use: optional Bearer token, HTTPS and mTLS client certificates. Target-level alert silencing, recurring maintenance windows, journal tail query, effective-config view, webhook HMAC signing, custom delivery headers, JSONL metrics-history persistence, read-only web status page with history sparklines, Prometheus exposition, terminal watch, and hot reload of the target topology.
 - Optional `collect-deep-hardware` deep collection providing Linux hwmon and macOS AppleSMC fan and voltage readings.
 
+## Docker
+
+Run `./docker-deploy.sh server` for the standalone dashboard, `./docker-deploy.sh agent` for the standalone Agent or `./docker-deploy.sh both` for a local pair. The first run creates separate credentials in `.env`. See the [Docker guide](docs/DOCKER.md).
+
 ## Quick start
 
 ```bash

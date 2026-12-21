@@ -1,0 +1,11 @@
+[agent]
+data_dir = "/var/lib/service-watch"
+
+[control]
+enabled = true
+listen = "0.0.0.0:9170"
+# The Compose entrypoint replaces this placeholder in a private tmpfs file.
+token = "__SW_AGENT_TOKEN__"
+
+[collect]
+interval = "5s"

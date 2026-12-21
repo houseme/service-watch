@@ -1,0 +1,34 @@
+name: service-watch-server
+services:
+  server:
+    image: service-watch-server:local
+    build:
+      context: .
+      args:
+        COMPONENT: server
+        BUILD_SOURCE: ${SW_BUILD_SOURCE:-build}
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:mode=1777"]
+    ports:
+      - "127.0.0.1:${SW_SERVER_PORT:-9180}:9180"
+    environment:
+      SW_VIEW_TOKEN: "${SW_VIEW_TOKEN:?Run ./docker-deploy.sh server first}"
+    env_file:
+      - path: ./docker-server.local.env
+        required: false
+    volumes:
+      - ./docker-server.toml:/etc/service-watch/config.toml:ro
+      - server-data:/var/lib/service-watch
+    healthcheck:
+      test: ["CMD", "curl", "--noproxy", "*", "-fsS", "http://127.0.0.1:9180/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    stop_grace_period: 30s
+volumes:
+  server-data:

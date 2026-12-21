@@ -25,6 +25,7 @@ mod postgres;
 #[serde(default, deny_unknown_fields)]
 struct Config {
     listen: Option<SocketAddr>,
+    allow_non_loopback: bool,
     interval_secs: Option<u64>,
     nodes: Vec<Node>,
     enroll_from_env: bool,
@@ -170,8 +171,10 @@ impl Server {
         let mut cfg: Config =
             toml::from_str(text).map_err(|e| format!("invalid server config: {}", e.message()))?;
         let listen = cfg.listen.unwrap_or_else(|| ([127, 0, 0, 1], 9180).into());
-        if !listen.ip().is_loopback() {
-            return Err("server requires a loopback listener".into());
+        if !listen.ip().is_loopback() && (!cfg.allow_non_loopback || cfg.users.is_empty()) {
+            return Err(
+                "non-loopback listener requires allow_non_loopback and authenticated users".into(),
+            );
         }
         let interval = cfg.interval_secs.unwrap_or(10);
         // Names and signing keys are provisioned outside the inventory. A node
@@ -643,6 +646,7 @@ mod tests {
         assert!(Server::from_toml("").unwrap().sources.is_empty());
         for invalid in [
             "listen='0.0.0.0:9180'",
+            "listen='0.0.0.0:9180'\nallow_non_loopback=true",
             "interval_secs=0",
             "node=[]",
             "[[nodes]]\nname='a'\nurl='http://example.org'",

@@ -1,0 +1,14 @@
+**
+!Cargo.toml
+!Cargo.lock
+!LICENSE
+!README.md
+!crates/
+!crates/**
+!config/
+!config/config.example.toml
+!docker-bin/
+!docker-bin/monitor-agent
+!docker-bin/monitor-server
+crates/**/.env*
+crates/**/*.local.toml

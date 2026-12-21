@@ -1,0 +1,16 @@
+# Container only. Compose publishes this port on host loopback.
+listen = "0.0.0.0:9180"
+allow_non_loopback = true
+interval_secs = 10
+enroll_from_env = true
+
+[[users]]
+name = "viewer"
+role = "viewer"
+token_env = "SW_VIEW_TOKEN"
+
+# [[nodes]]
+# name = "orders-01"
+# group = "production"
+# url = "https://orders.example.org:9170"
+# token_env = "ORDERS_AGENT_TOKEN"

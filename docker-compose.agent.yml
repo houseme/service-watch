@@ -1,0 +1,33 @@
+name: service-watch-agent
+services:
+  agent:
+    image: service-watch-agent:local
+    build:
+      context: .
+      args:
+        COMPONENT: agent
+        BUILD_SOURCE: ${SW_BUILD_SOURCE:-build}
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp:mode=1777"]
+    ports:
+      - "127.0.0.1:${SW_AGENT_PORT:-9170}:9170"
+    environment:
+      SW_AGENT_TOKEN: "${SW_AGENT_TOKEN:?Run ./docker-deploy.sh agent first}"
+    entrypoint: ["/bin/sh", "/etc/service-watch/agent-entrypoint.sh"]
+    volumes:
+      - ./docker-agent.toml:/etc/service-watch/config.toml:ro
+      - ./docker-agent-entrypoint.sh:/etc/service-watch/agent-entrypoint.sh:ro
+      - agent-data:/var/lib/service-watch
+    healthcheck:
+      test: ["CMD", "curl", "--noproxy", "*", "-fsS", "http://127.0.0.1:9170/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+    stop_grace_period: 60s
+volumes:
+  agent-data:
