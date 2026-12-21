@@ -3,7 +3,7 @@ use clap::Parser;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(version, about = "service-watch fleet dashboard")]
+#[command(name = env!("CARGO_BIN_NAME"), version, about = "service-watch fleet dashboard")]
 struct Args {
     #[arg(long)]
     config: Option<PathBuf>,

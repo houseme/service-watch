@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 
 #[derive(Parser)]
 #[command(
+    name = env!("CARGO_BIN_NAME"),
     version,
     about = "View a running service-watch Server on this computer"
 )]

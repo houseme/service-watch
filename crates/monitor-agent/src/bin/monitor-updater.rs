@@ -12,6 +12,7 @@ enum Action {
 
 #[derive(Parser)]
 #[command(
+    name = env!("CARGO_BIN_NAME"),
     version,
     about = "Verify, install or recover a local service-watch Agent release"
 )]
