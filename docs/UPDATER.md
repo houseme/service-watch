@@ -6,9 +6,9 @@
 
 | 平台 | 发行目标 | 升级器管理的固定服务 |
 | --- | --- | --- |
-| Linux | x86_64-unknown-linux-gnu | systemd 的 service-watch.service，使用 /usr/bin/systemctl |
+| Linux | x86_64-unknown-linux-gnu、aarch64-unknown-linux-gnu | systemd 的 service-watch.service，使用 /usr/bin/systemctl |
 | macOS | aarch64-apple-darwin、x86_64-apple-darwin | system/com.houseme.service-watch，plist 位于 /Library/LaunchDaemons/com.houseme.service-watch.plist |
-| Windows | x86_64-pc-windows-msvc | SCM 的 service-watch |
+| Windows | x86_64-pc-windows-msvc、aarch64-pc-windows-msvc | SCM 的 service-watch |
 
 - 旧版和新版都必须支持 `--version`、`--check-config` 和带 agent_version、status.ready 的 `GET /v1/overview`。先验证旧服务已在运行。自定义服务名、手动启动的进程和仅上报心跳的节点不能直接使用这条升级路径。
 - 升级器需要读取系统服务的 PID、进程启动时间和可执行文件路径，能停止和启动该服务，并在安装目录内创建临时文件、硬链接和执行重命名。该目录应为受信任的本地文件系统。Agent 路径必须为普通文件，文件名为 monitor-agent 或 monitor-agent.exe。请确认服务管理器实际运行该路径。自定义权限、文件所有者、扩展属性和 Linux 文件能力不会从旧程序复制到候选文件。

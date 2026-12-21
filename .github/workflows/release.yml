@@ -1,165 +1,169 @@
-# 发布构建:tag 推送触发，产出二进制压缩包并创建 GitHub Release。
-#
-# 触发方式:
-#   1. 把根 Cargo.toml [workspace.package].version 改为目标版本 (verify-tag 强制一致)
-#   2. git tag vX.Y.Z && git push origin vX.Y.Z
-#
-# 矩阵(与 ci.yml 平台口径一致):
-#   - x86_64-unknown-linux-gnu:默认 feature + collect-deep-hardware
-#     (Linux hwmon 深度采集;发布二进制统一带上，省去用户按需重编)。
-#   - aarch64/x86_64-apple-darwin:macos-15 arm64 runner(x86_64 为交叉目标，
-#     rustup target;AppleSMC 深度采集同启)。曾因 macos-14 镜像 2026-11-02
-#     退役机队暂缓，2026-11-18 换 macos-15 恢复。
-#   - x86_64-pc-windows-msvc:额外启用 windows-service(F15 agent 自身 SCM 形态)
-#     与 monitor-core/scm-target(原生 Windows Service 目标恢复);TLS 栈为
-#     rustls + aws-lc-rs(reqwest 0.13 无 ring 备选),需 NASM + CMake。
-#
-# 扩展位:Linux aarch64 需 cross(ghcr.io/cross-rs)+ 目标侧 gcc/perl,暂未纳入。
 name: release
 
 on:
   push:
-    tags: [ "v*" ]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      package:
+        description: 'Output (both = platform bundle and four standalone packages)'
+        type: choice
+        required: true
+        default: both
+        options: [both, bundle, split, monitor-server, monitor-agent, monitor-updater, monitorctl]
+      target:
+        description: 'Rust target'
+        type: choice
+        required: true
+        default: all
+        options:
+          - all
+          - x86_64-unknown-linux-gnu
+          - aarch64-unknown-linux-gnu
+          - x86_64-apple-darwin
+          - aarch64-apple-darwin
+          - x86_64-pc-windows-msvc
+          - aarch64-pc-windows-msvc
 
 permissions:
-  contents: read # 默认只读;release 作业按需覆写 write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  PACKAGE: ${{ inputs.package || 'both' }}
+  CMAKE_POLICY_VERSION_MINIMUM: '3.5'
 
 jobs:
-  verify-tag:
-    # tag 必须与 workspace 版本一致:产物 --version 取自 Cargo.toml,
-    # 不一致时先改根 Cargo.toml 再打 tag，避免 tag 名与包内版本错位。
+  plan:
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      version: ${{ steps.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - run: |
-          tag="${GITHUB_REF_NAME#v}"
-          ws="$(cargo metadata --format-version 1 | jq -r '.packages[] | select(.source == null and .name == "monitor-agent") | .version')"
-          if [ "$tag" != "$ws" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} 与 workspace 版本 ${ws} 不一致 —— 先把根 Cargo.toml [workspace.package].version 改为 ${tag} 再打 tag"
+      - id: plan
+        shell: bash
+        env:
+          TARGET: ${{ inputs.target || 'all' }}
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == "monitor-agent") | .version')
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Expected tag v$version"
             exit 1
           fi
-          echo "tag 校验通过:${GITHUB_REF_NAME} == ${ws}"
+          matrix=$(jq -cne --arg target "$TARGET" '
+            [
+              {os:"ubuntu-24.04", target:"x86_64-unknown-linux-gnu"},
+              {os:"ubuntu-24.04-arm", target:"aarch64-unknown-linux-gnu"},
+              {os:"macos-15-intel", target:"x86_64-apple-darwin"},
+              {os:"macos-15", target:"aarch64-apple-darwin"},
+              {os:"windows-latest", target:"x86_64-pc-windows-msvc"},
+              {os:"windows-11-arm", target:"aarch64-pc-windows-msvc"}
+            ] | map(select($target == "all" or .target == $target)) | select(length > 0) | {include:.}')
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
   build:
-    needs: verify-tag
-    timeout-minutes: 60
+    needs: plan
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            agent_features: collect-deep-hardware
-          # macOS 恢复(2026-11-18):macos-14 镜像 2026-11-02 从机队退役
-          # ("configuration 'macos-14-arm64-us-default' is not supported"),
-          # 暂缓期间探索的交叉链三方案 (zigbuild/container+SDK) 均不可行且
-          # 脚手架已删 (教训勿取回，含 monitorctl 幽灵 feature 雷);runner
-          # 现役后按 fd25db5 原始口径恢复原生双 darwin 目标 (macos-15 arm64,
-          # x86_64 交叉)。核对 2026-11-18 actions/runner-images。
-          - os: macos-15
-            target: aarch64-apple-darwin
-            agent_features: collect-deep-hardware
-          - os: macos-15
-            target: x86_64-apple-darwin
-            agent_features: collect-deep-hardware
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            agent_features: windows-service,monitor-core/scm-target,collect-deep-hardware
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.plan.outputs.version }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-      # aws-lc-sys 构建链依赖;CMake 4 移除 <3.5 兼容，需显式放行 (与 ci.yml 同口径)
-      - if: runner.os == 'Windows'
+      - if: matrix.target == 'x86_64-pc-windows-msvc'
         run: choco install -y nasm cmake
-      - if: runner.os == 'Windows'
-        run: echo "CMAKE_POLICY_VERSION_MINIMUM=3.5" >> $env:GITHUB_ENV
-      - name: build
-        shell: bash
-        run: |
-          cargo build --release -p monitor-agent --target ${{ matrix.target }} --features "${{ matrix.agent_features }}"
-          cargo build --release -p monitor-agent --bin monitor-server --target ${{ matrix.target }} --no-default-features --features postgres
-          cargo build --release -p monitor-agent --bin monitor-updater --target ${{ matrix.target }} --no-default-features --features updater
-          cargo build --release -p monitorctl --target ${{ matrix.target }} --features collect-deep-hardware
-      - name: stage
-        shell: bash
-        run: |
-          version="${GITHUB_REF_NAME#v}"
-          pkg="service-watch-${version}-${{ matrix.target }}"
-          mkdir -p "dist/${pkg}"
-          bin="target/${{ matrix.target }}/release"
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            cp "${bin}/monitor-agent.exe" "${bin}/monitorctl.exe" "${bin}/monitor-server.exe" "${bin}/monitor-updater.exe" "dist/${pkg}/"
-            cp docs/deploy/windows/install-service.ps1 "dist/${pkg}/"
-          else
-            cp "${bin}/monitor-agent" "${bin}/monitorctl" "${bin}/monitor-server" "${bin}/monitor-updater" "dist/${pkg}/"
-            mkdir -p "dist/${pkg}/deploy"
-            cp docs/deploy/systemd/service-watch.service docs/deploy/systemd/monitor-server.service docs/deploy/systemd/monitor-updater.service "dist/${pkg}/deploy/"
-            # launchd plist 仅随 apple-darwin 产物分发 (darwin 双目标矩阵已恢复,
-            # 见 e358a5c)。
-            if [[ "${{ matrix.target }}" == *apple-darwin* ]]; then
-              cp docs/deploy/launchd/com.houseme.service-watch.plist "dist/${pkg}/deploy/"
-            fi
-          fi
-          cp config/config.example.toml config/server.example.toml config/updater.example.toml docs/UPDATER.md "dist/${pkg}/"
-          echo "pkg=${pkg}" >> "$GITHUB_ENV"
-      - name: package (tar.gz)
-        if: runner.os != 'Windows'
-        shell: bash
-        run: tar -czf "dist/${pkg}.tar.gz" -C dist "${pkg}"
-      - name: package (zip)
-        if: runner.os == 'Windows'
+      - if: matrix.target == 'aarch64-pc-windows-msvc'
         shell: pwsh
-        run: Compress-Archive -Path "dist/${env:pkg}" -DestinationPath "dist/${env:pkg}.zip" -Force
+        run: |
+          $clang = (Get-Command clang-cl.exe -ErrorAction Stop).Source
+          "CC_aarch64_pc_windows_msvc=$clang" >> $env:GITHUB_ENV
+      - name: Build requested binaries in isolated feature sets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $all = $env:PACKAGE -in 'both','bundle','split'
+          $flags = @('--locked','--release','--target',$env:TARGET)
+          if ($all -or $env:PACKAGE -eq 'monitor-server') {
+            cargo build @flags -p monitor-agent --bin monitor-server --no-default-features --features postgres
+            & "target/$env:TARGET/release/monitor-server$(if ($IsWindows) {'.exe'})" --config config/server.example.toml --check-config
+          }
+          if ($all -or $env:PACKAGE -eq 'monitor-agent') {
+            $features = 'collect-deep-hardware'
+            if ($IsWindows) { $features += ',windows-service,monitor-core/scm-target' }
+            cargo build @flags -p monitor-agent --bin monitor-agent --features $features
+          }
+          if ($all -or $env:PACKAGE -eq 'monitor-updater') {
+            cargo build @flags -p monitor-agent --bin monitor-updater --no-default-features --features updater
+          }
+          if ($all -or $env:PACKAGE -eq 'monitorctl') {
+            cargo build @flags -p monitorctl --bin monitorctl --features collect-deep-hardware
+          }
+      - name: Package and verify extracted binaries
+        shell: pwsh
+        run: ./.github/scripts/package.ps1 -Target $env:TARGET -Version $env:VERSION -Package $env:PACKAGE
       - uses: actions/upload-artifact@v7
         with:
-          name: dist-${{ matrix.target }}
-          path: |
-            dist/*.tar.gz
-            dist/*.zip
+          name: dist-${{ env.PACKAGE }}-${{ matrix.target }}
+          path: dist/
+          compression-level: 0
           if-no-files-found: error
 
   release:
-    needs: build
+    # A manual build never publishes or overwrites a release, even from a tag.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [plan, build]
     runs-on: ubuntu-latest
     permissions:
-      contents: write # gh release create/upload 产物
+      contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          pattern: dist-*
+          pattern: dist-both-*
           merge-multiple: true
           path: dist
-      - name: checksums
+      - name: Verify every target and generate bundle-only update manifests
+        shell: bash
+        env:
+          MATRIX: ${{ needs.plan.outputs.matrix }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           cd dist
-          sha256sum ./*.tar.gz ./*.zip > SHA256SUMS
-          version="${GITHUB_REF_NAME#v}"
-          for file in *.tar.gz *.zip; do
-            target="${file#service-watch-${version}-}"
-            target="${target%.zip}"
-            target="${target%.tar.gz}"
-            jq -n --arg version "$version" --arg target "$target" \
+          for target in $(jq -r '.include[].target' <<< "$MATRIX"); do
+            tr -d '\r' < "SHA256SUMS-$target" >> SHA256SUMS
+            ext=tar.gz
+            if [[ $target == *-windows-msvc ]]; then ext=zip; fi
+            for component in service-watch monitor-agent monitor-server monitor-updater monitorctl; do
+              file="$component-$VERSION-$target.$ext"
+              test -s "$file"
+              grep -Fq "  $file" "SHA256SUMS-$target"
+            done
+            # Preserve the existing updater's archive name and root directory.
+            file="service-watch-$VERSION-$target.$ext"
+            jq -n --arg version "$VERSION" --arg target "$target" \
               --arg url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${file}" \
               --arg sha256 "$(sha256sum "$file" | cut -d ' ' -f1)" \
-              '{version:$version,target:$target,url:$url,sha256:$sha256}' > "latest-${target}.json"
+              '{version:$version,target:$target,url:$url,sha256:$sha256}' > "latest-$target.json"
           done
-      # 重跑工作流时 tag 已存在:改走 upload --clobber 覆盖产物
-      - name: create or update release
-        run: |
-          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" dist/* --clobber --repo "${GITHUB_REPOSITORY}"
-          else
-            gh release create "${GITHUB_REF_NAME}" dist/* \
-              --repo "${GITHUB_REPOSITORY}" \
-              --title "service-watch ${GITHUB_REF_NAME}" \
-              --generate-notes
-          fi
+          sha256sum --strict --check SHA256SUMS
+      - name: Publish tag assets
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+        run: |
+          assets=(dist/*.tar.gz dist/*.zip dist/latest-*.json dist/SHA256SUMS)
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" --verify-tag \
+              --repo "$GITHUB_REPOSITORY" --title "service-watch $GITHUB_REF_NAME" --generate-notes
+          fi

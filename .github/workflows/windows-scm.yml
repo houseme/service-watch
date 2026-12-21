@@ -41,10 +41,10 @@ env:
 jobs:
   scm-drill:
     # 独立文件/独立作业:不改变 ci.yml 门禁语义 (要并入门禁时把本作业
-    # 加进分支保护即可)。30 分钟:rust-cache 命中时构建 ~4-6min + 断言链 ~5min
-    # (含孤儿/热重载/崩溃自愈三步),余量给 runner 池。
+    # 加进分支保护即可)。45 分钟包含独立 Server 构建与 SCM 联调
+    # 保留孤儿、热重载与崩溃自愈演练。
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       # 演练专用服务名 (与人工部署默认 service-watch 区分，清理不误伤)
       SW_SERVICE: service-watch-ci
@@ -70,7 +70,10 @@ jobs:
       # 防卫的就是实际发布的二进制形态 (此前仅 --features windows-service)。
       - name: build monitor-agent (same feature set as the release Windows artifact)
         shell: pwsh
-        run: cargo build --release -p monitor-agent --features windows-service,monitor-core/scm-target,collect-deep-hardware
+        run: cargo build --locked --release -p monitor-agent --bin monitor-agent --features windows-service,monitor-core/scm-target,collect-deep-hardware
+      - name: Build standalone Server with optional PostgreSQL storage
+        shell: pwsh
+        run: cargo build --locked --release -p monitor-agent --bin monitor-server --no-default-features --features postgres
 
       - name: stage binary + write minimal config.toml
         shell: pwsh
@@ -170,6 +173,32 @@ jobs:
           }
           if (-not $ok) { throw 'GET /health did not return 200 within 30s' }
           Write-Host "/health 200 (attempt $($i + 1))"
+      - name: Verify standalone Server can observe the SCM Agent
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $bin = (Resolve-Path 'target/release/monitor-server.exe').Path
+          $config = (Resolve-Path 'config/server.example.toml').Path
+          $server = Start-Process -FilePath $bin -ArgumentList '--config', ('"' + $config + '"') -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(40)
+            do {
+              if ($server.HasExited) { throw "Server exited with code $($server.ExitCode)" }
+              try {
+                $nodes = Invoke-RestMethod -Uri 'http://127.0.0.1:9180/v1/nodes' -TimeoutSec 3
+                $ready = $nodes[0].name -eq 'local' -and $nodes[0].state -eq 'online' -and $nodes[0].ready
+                if ($ready) { break }
+              } catch { }
+              Start-Sleep -Seconds 1
+            } while ((Get-Date) -lt $deadline)
+            if (-not $ready) { throw 'Server failed to observe a ready SCM Agent' }
+          } finally {
+            if (-not $server.HasExited) { $server.Kill(); $server.WaitForExit() }
+          }
+          if (-not (Invoke-RestMethod 'http://127.0.0.1:9170/ready' -TimeoutSec 5).ready) {
+            throw 'Agent readiness lost after Server exit'
+          }
+
 
       - name: assert service-mode file logging + journal spawn transaction persisted
         shell: pwsh

@@ -49,6 +49,10 @@ When a check shares a name with a service, its health verdict feeds that service
 
 Open the [local status page](http://127.0.0.1:9170/) in a browser. A Fatal target requires handling the fault first and then a `reset`. `restart`, `check` and `reset` returning 202 means the command was queued; verify the outcome via `status` and the journal.
 
+## Deployment packages
+
+Use the [release workflow](.github/workflows/release.yml) to build a standalone Server, individual binaries or platform bundles for Linux, macOS and Windows on x86_64 and ARM64. See [packaging and verification](docs/RELEASE.md).
+
 ## Agent upgrades
 
 The optional [monitor-updater](docs/UPDATER.md) installs Agent packages from GitHub Releases, an HTTPS manifest or a pinned URL. It checks the archive digest and restores the previous Agent if startup or readiness fails.

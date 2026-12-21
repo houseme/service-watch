@@ -319,6 +319,8 @@ pub struct AlertEvent {
 
 ### 6.4 跨平台矩阵 (修订版)
 
+[发布矩阵](docs/RELEASE.md)覆盖 Linux GNU、macOS、Windows MSVC 的 x86_64 和 ARM64。CI 对 Linux ARM64、Windows ARM64 追加无 C 依赖编译检查，发布构建在各自架构上编译并校验部署包。传感器缺失时按下表降级。Server 可独立部署，Windows 的 SCM 入口属于 Agent。
+
 | 能力 | Linux | macOS | Windows |
 |---|---|---|---|
 | CPU/内存/磁盘/网络/进程 | sysinfo 完整 | sysinfo 完整 | sysinfo 完整 |

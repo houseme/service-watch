@@ -10,6 +10,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
 jobs:
   lint:
@@ -20,7 +21,7 @@ jobs:
         with:
           components: rustfmt, clippy
       - run: cargo fmt --check --all
-      - run: cargo clippy --workspace --features monitor-agent/postgres,monitor-agent/updater --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --features monitor-agent/postgres,monitor-agent/updater --all-targets -- -D warnings
 
   constraints:
     runs-on: ubuntu-latest
@@ -28,9 +29,9 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       # 硬约束:工作区成员不得声明 rust-version;edition 2024;Apache-2.0(AGENT.md §5)
-      - run: cargo metadata --format-version 1 | jq -e '[.packages[] | select(.source == null) | select(.rust_version != null)] | length == 0'
-      - run: cargo metadata --format-version 1 | jq -e '[.packages[] | select(.source == null) | .edition] | unique == ["2024"]'
-      - run: cargo metadata --format-version 1 | jq -e '[.packages[] | select(.source == null) | .license] | unique == ["Apache-2.0"]'
+      - run: cargo metadata --locked --format-version 1 | jq -e '[.packages[] | select(.source == null) | select(.rust_version != null)] | length == 0'
+      - run: cargo metadata --locked --format-version 1 | jq -e '[.packages[] | select(.source == null) | .edition] | unique == ["2024"]'
+      - run: cargo metadata --locked --format-version 1 | jq -e '[.packages[] | select(.source == null) | .license] | unique == ["Apache-2.0"]'
 
   test:
     strategy:
@@ -48,13 +49,37 @@ jobs:
       # Windows 构建需 NASM(汇编)+ CMake(aws-lc-sys 构建链),见 README 平台支持。
       - if: runner.os == 'Windows'
         run: choco install -y nasm cmake
-      - if: runner.os == 'Windows'
-        run: echo "CMAKE_POLICY_VERSION_MINIMUM=3.5" >> $env:GITHUB_ENV
-      - run: cargo test --workspace --features collect-deep-hardware,monitor-agent/postgres,monitor-agent/updater
+      - name: Build standalone Server and validate the deployment package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo check --locked -p monitor-agent --bin monitor-server --no-default-features --features server
+          cargo build --locked -p monitor-agent --bin monitor-server --no-default-features --features postgres
+          $target = ((rustc -vV | Select-String '^host: ').Line -split ' ')[1]
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -eq 'monitor-agent').version
+          & "./target/debug/monitor-server$(if ($IsWindows) {'.exe'})" --config config/server.example.toml --check-config
+          ./.github/scripts/package.ps1 -Target $target -Version $version -Package monitor-server -Bin target/debug -Output "$env:RUNNER_TEMP/server-smoke"
+      - run: cargo test --locked --workspace --features collect-deep-hardware,monitor-agent/postgres,monitor-agent/updater
+      - name: Verify PostgreSQL history across reconnects
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          id=$(docker run --rm -d -p 127.0.0.1::5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17-alpine)
+          trap 'docker stop "$id" >/dev/null' EXIT
+          port=$(docker port "$id" 5432/tcp | cut -d: -f2)
+          for attempt in {1..30}; do
+            if docker exec "$id" pg_isready -h 127.0.0.1 -U postgres; then break; fi
+            echo "Waiting for PostgreSQL ($attempt/30)"
+            sleep 1
+          done
+          export SW_TEST_PG="host=127.0.0.1 port=$port user=postgres dbname=postgres"
+          cargo test --locked --workspace --features collect-deep-hardware,monitor-agent/postgres,monitor-agent/updater reconnect_and_read_by_node -- --ignored
       - if: runner.os == 'Windows'
         # windows-service = agent 自身 SCM 形态 (F15);monitor-core/scm-target
         # = 原生 Windows Service 目标恢复 (RealScmOps 高层 API)。
-        run: cargo test -p monitor-agent --features windows-service,collect-deep-hardware,monitor-core/scm-target
+        run: cargo test --locked -p monitor-agent --features windows-service,collect-deep-hardware,monitor-core/scm-target
 
   cross-check:
     # DESIGN §6.5:本地/CI 交叉 check 仅覆盖无 C 依赖的 feature 集;
@@ -64,13 +89,15 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc,aarch64-apple-darwin,x86_64-apple-darwin
-      - run: cargo check -p monitor-agent --target x86_64-pc-windows-msvc --no-default-features --features collect-sysinfo,collect-deep-hardware,windows-service
+          targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc,aarch64-unknown-linux-gnu,aarch64-apple-darwin,x86_64-apple-darwin
+      - run: cargo check --locked -p monitor-agent --target x86_64-pc-windows-msvc --no-default-features --features collect-sysinfo,collect-deep-hardware,windows-service
       # scm-target(原生 Windows Service 目标):RealScmOps 仅在此 feature 下编译
       # —— 无 CI 线时真实 SCM 高层 API 零编译覆盖 (第六轮评审缺口，与 F15 同类)。
-      - run: cargo check -p monitor-core --target x86_64-pc-windows-msvc --no-default-features --features collect-sysinfo,scm-target
+      - run: cargo check --locked -p monitor-core --target x86_64-pc-windows-msvc --no-default-features --features collect-sysinfo,scm-target
+      - run: cargo check --locked -p monitor-agent --target aarch64-pc-windows-msvc --no-default-features --features collect-sysinfo,collect-deep-hardware,windows-service,monitor-core/scm-target
+      - run: cargo check --locked -p monitor-core --target aarch64-unknown-linux-gnu --no-default-features --features collect-sysinfo,collect-deep-hardware
       # 非 http-client 组合(F12 曾在此门控断裂:spool 误挂 http-client，第五轮评审 P2)
-      - run: cargo check --workspace --no-default-features --features collect-sysinfo
-      - run: cargo check --workspace --no-default-features --features collect-sysinfo,control-http
-      - run: cargo check -p monitor-core --target aarch64-apple-darwin --no-default-features --features collect-sysinfo,collect-deep-hardware
-      - run: cargo check -p monitor-core --target x86_64-apple-darwin --no-default-features --features collect-sysinfo,collect-deep-hardware
+      - run: cargo check --locked --workspace --no-default-features --features collect-sysinfo
+      - run: cargo check --locked --workspace --no-default-features --features collect-sysinfo,control-http
+      - run: cargo check --locked -p monitor-core --target aarch64-apple-darwin --no-default-features --features collect-sysinfo,collect-deep-hardware
+      - run: cargo check --locked -p monitor-core --target x86_64-apple-darwin --no-default-features --features collect-sysinfo,collect-deep-hardware
