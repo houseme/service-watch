@@ -432,14 +432,14 @@ async fn cmd_post(base: &str, op: &str, target: &str, token: Option<&str>, insec
             return 4;
         }
     };
-    // 409 = Fatal 闩锁:附 reset 处置长提示 (silence/unsilence 无此提示)。
+    // 409 = Fatal 闩锁：附 reset 处置长提示 (silence/unsilence 无此提示)。
     let fatal_hint = format!("; target is in fatal state — run `monitorctl reset {target}` first");
     report_op_response(op, target, resp, &fatal_hint).await
 }
 
 /// 命令类请求的响应处置 (restart/check/reset 与 silence/unsilence 共用):
 /// 2xx → `op label: accepted (status)` + 0;409 → rejected + 2 (`fatal_hint`
-/// 由调用方附加,cmd_post 传 fatal 处置长提示);401 → AUTH_HINT + 2;
+/// 由调用方附加，cmd_post 传 fatal 处置长提示);401 → AUTH_HINT + 2;
 /// 其余非 2xx → 2。
 async fn report_op_response(
     op: &str,
@@ -1095,7 +1095,7 @@ static CLIENT_IDENTITY: std::sync::OnceLock<Option<reqwest::Identity>> = std::sy
 fn resolve_client_identity(
     cert: Option<&Path>,
     key: Option<&Path>,
-) -> std::result::Result<Option<reqwest::Identity>, String> {
+) -> Result<Option<reqwest::Identity>, String> {
     match (cert, key) {
         (None, None) => Ok(None),
         (Some(_), None) | (None, Some(_)) => Err(
@@ -1121,8 +1121,8 @@ fn resolve_client_identity(
 /// 构建共享 HTTP 客户端 (5s 超时)。F32:`insecure = true` 时跳过 TLS 证书
 /// 校验 (`danger_accept_invalid_certs`),仅自签/测试场景 —— 生产部署应信任
 /// agent 证书的 CA(自签 CA 安装见 docs/RUNBOOK);对 http:// URL 无影响。
-/// build_client 的 CLI 出口:构建失败打印错误并以退出码 2 终止
-/// (全部命令一致 —— 客户端不可用属运行错误,DESIGN §9.3)。
+/// build_client 的 CLI 出口：构建失败打印错误并以退出码 2 终止
+/// (全部命令一致 —— 客户端不可用属运行错误，DESIGN §9.3)。
 fn client_or_exit(insecure: bool) -> reqwest::Client {
     match build_client(insecure) {
         Ok(c) => c,
@@ -1136,7 +1136,7 @@ fn client_or_exit(insecure: bool) -> reqwest::Client {
 /// `https://` 支持来自 reqwest rustls feature(与 agent 端 axum-server 同线)。
 /// F38:`CLIENT_IDENTITY` 已配置时附带 mTLS 客户端证书 (agent 端
 /// client_ca_cert 校验场景;远程运维/测试用)。
-fn build_client(insecure: bool) -> std::result::Result<reqwest::Client, reqwest::Error> {
+fn build_client(insecure: bool) -> Result<reqwest::Client, reqwest::Error> {
     let mut builder = reqwest::Client::builder().timeout(HTTP_TIMEOUT);
     if insecure {
         builder = builder.danger_accept_invalid_certs(true);
@@ -1556,7 +1556,7 @@ mod tests {
             "sw-ctl-ident-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
+                .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
