@@ -17,7 +17,7 @@ keywords = ["monitoring", "supervisor", "process", "health-check", "metrics"]
 categories = ["development-tools", "command-line-utilities", "os", "network-programming", "hardware-support"]
 
 [workspace.dependencies]
-gpui-kit = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
 anyhow = "1.0.105"
 flate2 = "1.1.11"
 tar = { version = "0.4.47", default-features = false }
