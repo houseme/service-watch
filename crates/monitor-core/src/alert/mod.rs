@@ -11,7 +11,7 @@
 // 消费方同在 http-client 门控内。
 #[cfg(feature = "http-client")]
 pub mod metrics_push;
-#[cfg(feature = "http-client")]
+#[cfg(any(feature = "http-client", feature = "server"))]
 pub mod signature;
 pub mod spool;
 #[cfg(feature = "http-client")]

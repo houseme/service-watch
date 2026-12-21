@@ -15,7 +15,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [features]
-server = ["dep:axum", "dep:reqwest"]
+server = ["dep:axum", "dep:reqwest", "dep:hmac", "dep:sha2"]
 default = ["collect-sysinfo", "probe-http", "notify-webhook", "control-http"]
 collect-sysinfo = ["dep:sysinfo"]
 collect-deep-hardware = []

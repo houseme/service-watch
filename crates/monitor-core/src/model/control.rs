@@ -211,6 +211,8 @@ pub struct MetricsReport {
 /// Never includes configuration, environment, or raw collector error strings.
 #[derive(Serialize, Deserialize)]
 pub struct Overview {
+    #[serde(default)]
+    pub agent_version: Option<String>,
     pub status: StatusReport,
     pub metrics: MetricsReport,
     pub sampled_at: SystemTime,

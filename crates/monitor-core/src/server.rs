@@ -1,21 +1,21 @@
-//! Read-only fleet monitoring. One bounded poll at a time per configured node.
-use crate::model::control::Overview;
+//! Fleet polling and signed metrics intake. Management is opt-in.
+use crate::model::control::{MetricsReport, Overview};
 use axum::{
     Json, Router,
     extract::{Path, State},
     http::StatusCode,
     response::{Html, IntoResponse},
-    routing::get,
+    routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     net::SocketAddr,
-    sync::Arc,
-    time::{Duration, SystemTime},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime},
 };
-use tokio::sync::watch;
 use url::Url;
+mod operations;
 
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -23,33 +23,99 @@ struct Config {
     listen: Option<SocketAddr>,
     interval_secs: Option<u64>,
     nodes: Vec<Node>,
+    enroll_from_env: bool,
+    users: Vec<operations::User>,
+    audit_path: Option<std::path::PathBuf>,
+    config_versions: BTreeMap<String, String>,
+    upgrade_adapters: BTreeMap<String, std::path::PathBuf>,
 }
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Node {
     name: String,
-    url: Url,
+    #[serde(default)]
+    group: String,
+    url: Option<Url>,
     token_env: Option<String>,
+    push_secret_env: Option<String>,
+    #[serde(default)]
+    managed: bool,
 }
 
+fn valid(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !matches!(s, "." | "..")
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
+}
+fn secret(key: &str) -> Result<String, String> {
+    std::env::var(key)
+        .ok()
+        .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_graphic()))
+        .ok_or_else(|| "missing or invalid credential environment variable".into())
+}
+struct Source {
+    group: String,
+    url: Option<Url>,
+    token: Option<String>,
+    push: Option<String>,
+    managed: bool,
+    reading: Mutex<Reading>,
+}
 pub struct Server {
     listen: SocketAddr,
     interval: Duration,
-    sources: BTreeMap<String, reqwest::RequestBuilder>,
+    sources: BTreeMap<String, Source>,
+    client: reqwest::Client,
+    access: operations::Access,
+    events: Mutex<VecDeque<Event>>,
 }
-
+type Fleet = Arc<Server>;
 #[derive(Default)]
 struct Reading {
     last_success: Option<SystemTime>,
+    received: Option<Instant>,
     error: Option<&'static str>,
     data: Option<Arc<Overview>>,
+    pushed: Option<MetricsReport>,
+    history: VecDeque<Sample>,
 }
-
-type Fleet = Arc<BTreeMap<String, watch::Receiver<Reading>>>;
-
+#[derive(Serialize, Deserialize, Clone)]
+struct Sample {
+    at: SystemTime,
+    cpu_percent: Option<f32>,
+    memory_used_bytes: Option<u64>,
+    critical: u64,
+    fatal: u64,
+}
+#[derive(Serialize)]
+struct Event {
+    node: String,
+    at: SystemTime,
+    error: Option<&'static str>,
+    critical: Option<u64>,
+    fatal: Option<u64>,
+}
+impl Reading {
+    fn metrics(&self) -> Option<&MetricsReport> {
+        self.pushed
+            .as_ref()
+            .or_else(|| self.data.as_ref().map(|d| &d.metrics))
+    }
+    fn health(&self) -> (Option<&'static str>, Option<u64>, Option<u64>) {
+        let m = self.metrics().filter(|_| self.error.is_none());
+        (
+            self.error,
+            m.map(|v| v.checks_critical),
+            m.map(|v| v.fatal_targets),
+        )
+    }
+}
 #[derive(Serialize)]
 struct Summary {
+    group: String,
+    agent_version: Option<String>,
     name: String,
     state: &'static str,
     last_success: Option<SystemTime>,
@@ -62,16 +128,39 @@ struct Summary {
     memory_used_bytes: Option<u64>,
     memory_total_bytes: Option<u64>,
 }
-
 impl Server {
     pub fn from_toml(text: &str) -> Result<Self, String> {
-        let cfg: Config =
+        let mut cfg: Config =
             toml::from_str(text).map_err(|e| format!("invalid server config: {}", e.message()))?;
         let listen = cfg.listen.unwrap_or_else(|| ([127, 0, 0, 1], 9180).into());
         if !listen.ip().is_loopback() {
             return Err("server requires a loopback listener".into());
         }
         let interval = cfg.interval_secs.unwrap_or(10);
+        // Names and signing keys are provisioned outside the inventory. A node
+        // becomes visible only after a first authenticated, fresh report.
+        if cfg.enroll_from_env {
+            for (key, _) in std::env::vars_os() {
+                let Some(key) = key.to_str() else { continue };
+                let Some(suffix) = key.strip_prefix("SW_ENROLL_") else {
+                    continue;
+                };
+                let (group, name) = suffix
+                    .split_once("__")
+                    .ok_or("expected SW_ENROLL_GROUP__NAME")?;
+                if !valid(group) {
+                    return Err("invalid enrollment group".into());
+                }
+                cfg.nodes.push(Node {
+                    name: name.into(),
+                    group: group.into(),
+                    url: None,
+                    token_env: None,
+                    push_secret_env: Some(key.into()),
+                    managed: false,
+                });
+            }
+        }
         if !(2..=3600).contains(&interval) || cfg.nodes.len() > 256 {
             return Err("expected interval_secs 2..3600 and at most 256 nodes".into());
         }
@@ -81,101 +170,259 @@ impl Server {
             .timeout(Duration::from_secs(5.min(interval - 1)))
             .build()
             .map_err(|e| e.to_string())?;
-        let mut sources = BTreeMap::new();
+        let access = operations::Access::new(
+            cfg.users,
+            cfg.audit_path,
+            cfg.config_versions,
+            cfg.upgrade_adapters,
+        )?;
+        let mut sources = BTreeMap::<String, Source>::new();
         for Node {
             name,
+            group,
             mut url,
             token_env,
+            push_secret_env,
+            managed,
         } in cfg.nodes
         {
-            if name.is_empty()
-                || name.len() > 64
-                || !name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"_-.".contains(&c))
-                || matches!(name.as_str(), "." | "..")
-                || sources.contains_key(&name)
+            if !valid(&name) || (!group.is_empty() && !valid(&group)) || sources.contains_key(&name)
             {
-                return Err("invalid or duplicate node name".into());
+                return Err("invalid group or duplicate/invalid node".into());
             }
-            let local = match url.host() {
-                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-                _ => false,
-            };
-            if !(url.scheme() == "https" || local && url.scheme() == "http")
-                || url.host().is_none()
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.query().is_some()
-                || url.fragment().is_some()
-                || url.path() != "/"
-            {
-                return Err(format!(
-                    "{name}: expected HTTPS origin or loopback HTTP origin"
-                ));
-            }
-            url.set_path("/v1/overview");
-            let mut request = client.get(url);
-            if let Some(key) = token_env {
-                let token =
-                    std::env::var(&key).map_err(|_| format!("{name}: token unavailable"))?;
-                if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
-                    return Err(format!("{name}: invalid token"));
+            let token = token_env.as_deref().map(secret).transpose()?;
+            let push = push_secret_env.as_deref().map(secret).transpose()?;
+            if let Some(url) = &mut url {
+                let local = match url.host() {
+                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                    _ => false,
+                };
+                if push.is_some()
+                    || !(url.scheme() == "https" || local && url.scheme() == "http")
+                    || url.host().is_none()
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+                    || url.path() != "/"
+                    || (!local && token.is_none())
+                {
+                    return Err(format!(
+                        "{name}: expected HTTPS origin with token or loopback HTTP origin"
+                    ));
                 }
-                request = request.bearer_auth(token);
-            } else if !local {
-                return Err(format!("{name}: remote node requires token_env"));
+                url.set_path("/v1/overview");
+            } else if push.is_none() || token.is_some() || sources.values().any(|s| s.push == push)
+            {
+                return Err(
+                    "push nodes require distinct signing secrets and no control token".into(),
+                );
             }
-            sources.insert(name, request);
+            if managed && (name.starts_with('-') || token.is_none() || access.audit.is_none()) {
+                return Err("managed nodes require token_env and audited users".into());
+            }
+            sources.insert(
+                name,
+                Source {
+                    group,
+                    url,
+                    token,
+                    push,
+                    managed,
+                    reading: Mutex::default(),
+                },
+            );
         }
         Ok(Self {
             listen,
             interval: Duration::from_secs(interval),
             sources,
+            client,
+            access,
+            events: Mutex::default(),
         })
     }
-
     pub async fn run(self) -> std::io::Result<()> {
         let listener = tokio::net::TcpListener::bind(self.listen).await?;
         eprintln!("Fleet dashboard http://{}", listener.local_addr()?);
         let (app, _workers) = self.start();
         axum::serve(listener, app).await
     }
-
     pub(crate) fn start(self) -> (Router, tokio::task::JoinSet<()>) {
-        let mut fleet = BTreeMap::new();
+        let fleet = Arc::new(self);
         let mut workers = tokio::task::JoinSet::new();
-        for (name, request) in self.sources {
-            let (tx, rx) = watch::channel(Reading::default());
-            fleet.insert(name, rx);
+        for key in fleet.sources.keys() {
+            let name = key.clone();
+            let fleet = fleet.clone();
             workers.spawn(async move {
-                let mut ticker = tokio::time::interval(self.interval);
+                let source = &fleet.sources[&name];
+                let mut ticker = tokio::time::interval(fleet.interval);
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     ticker.tick().await;
-                    let result = fetch(&request).await;
-                    tx.send_modify(|r| match result {
-                        Ok(data) => {
-                            r.data = Some(Arc::new(data));
-                            r.last_success = Some(SystemTime::now());
-                            r.error = None;
+                    if let Some(url) = &source.url {
+                        let mut request = fleet.client.get(url.clone());
+                        if let Some(token) = &source.token {
+                            request = request.bearer_auth(token)
                         }
-                        Err(error) => r.error = Some(error),
-                    });
+                        let result = fetch(&request).await;
+                        let mut r = source.reading.lock().unwrap();
+                        let previous = r.health();
+                        match result {
+                            Ok(data) => {
+                                r.data = Some(Arc::new(data));
+                                r.error = None;
+                            }
+                            Err(error) => r.error = Some(error),
+                        }
+                        fleet.record(&name, &mut r, previous);
+                    } else {
+                        let mut r = source.reading.lock().unwrap();
+                        if r.error.is_none()
+                            && r.received
+                                .is_some_and(|t| t.elapsed() >= fleet.interval * 3)
+                        {
+                            let previous = r.health();
+                            r.error = Some("heartbeat_timeout");
+                            fleet.record(&name, &mut r, previous);
+                        }
+                    }
                 }
             });
         }
-        let app = Router::new()
-            .route("/", get(async || Html(include_str!("fleet.html"))))
-            .route("/health", get(async || StatusCode::OK))
+        let protected = Router::new()
             .route("/v1/nodes", get(nodes))
             .route("/v1/nodes/{name}", get(detail))
-            .with_state(Arc::new(fleet));
+            .route("/v1/nodes/{name}/history", get(history))
+            .route("/v1/events", get(events))
+            .route("/v1/actions", post(operations::batch))
+            .route("/v1/versions", get(operations::versions))
+            .layer(axum::middleware::from_fn_with_state(
+                fleet.clone(),
+                operations::authenticate,
+            ));
+        let app = protected
+            .route("/", get(async || Html(include_str!("fleet.html"))))
+            .route("/health", get(async || StatusCode::OK))
+            .route(
+                "/v1/heartbeat/{name}",
+                post(heartbeat).layer(axum::extract::DefaultBodyLimit::max(16384)),
+            )
+            .with_state(fleet);
         (app, workers)
+    }
+
+    fn record(
+        &self,
+        name: &str,
+        r: &mut Reading,
+        previous: (Option<&'static str>, Option<u64>, Option<u64>),
+    ) {
+        let at = SystemTime::now();
+        let current = r.health();
+        if previous != current {
+            let (error, critical, fatal) = current;
+            let mut events = self.events.lock().unwrap();
+            if events.len() >= 1024 {
+                events.pop_front();
+            }
+            events.push_back(Event {
+                node: name.into(),
+                at,
+                error,
+                critical,
+                fatal,
+            });
+        }
+        if r.error.is_some() {
+            return;
+        }
+        r.last_success = Some(at);
+        r.received = Some(Instant::now());
+        let m = r.metrics().unwrap();
+        let sample = Sample {
+            at,
+            cpu_percent: r.data.as_ref().and_then(|d| d.cpu_percent),
+            memory_used_bytes: r.data.as_ref().and_then(|d| d.memory_used_bytes),
+            critical: m.checks_critical,
+            fatal: m.fatal_targets,
+        };
+        if r.history.len() >= 720 {
+            r.history.pop_front();
+        }
+        r.history.push_back(sample);
     }
 }
 
+async fn heartbeat(
+    State(fleet): State<Fleet>,
+    Path(name): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<StatusCode, StatusCode> {
+    use crate::alert::signature::{SIGNATURE_HEADER, signature_hex};
+    let node = fleet.sources.get(&name).ok_or(StatusCode::UNAUTHORIZED)?;
+    let key = node.push.as_ref().ok_or(StatusCode::UNAUTHORIZED)?;
+    let signature = headers
+        .get(SIGNATURE_HEADER)
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if !crate::control::ct_eq(signature.as_bytes(), signature_hex(key, &body).as_bytes()) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let metrics: MetricsReport =
+        serde_json::from_slice(&body).map_err(|_| StatusCode::BAD_REQUEST)?;
+    let sampled = metrics
+        .last_collect_at
+        .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+    let now = SystemTime::now();
+    let mut r = node.reading.lock().unwrap();
+    if now
+        .duration_since(sampled)
+        .is_ok_and(|d| d > fleet.interval * 3)
+        || sampled
+            .duration_since(now)
+            .is_ok_and(|d| d > Duration::from_secs(30))
+        || r.metrics()
+            .and_then(|m| m.last_collect_at)
+            .is_some_and(|t| t >= sampled)
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    let previous = r.health();
+    r.pushed = Some(metrics);
+    r.error = None;
+    fleet.record(&name, &mut r, previous);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn events(State(fleet): State<Fleet>) -> axum::response::Response {
+    Json(&*fleet.events.lock().unwrap()).into_response()
+}
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct HistoryQuery {
+    before_id: Option<i64>,
+}
+async fn history(
+    State(fleet): State<Fleet>,
+    Path(name): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<HistoryQuery>,
+) -> Result<Json<Vec<Sample>>, StatusCode> {
+    let source = fleet.sources.get(&name).ok_or(StatusCode::NOT_FOUND)?;
+    if query.before_id.is_some() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let samples = source
+        .reading
+        .lock()
+        .unwrap()
+        .history
+        .iter()
+        .cloned()
+        .collect();
+    Ok(Json(samples))
+}
 async fn fetch(request: &reqwest::RequestBuilder) -> Result<Overview, &'static str> {
     let mut response = request
         .try_clone()
@@ -202,15 +449,19 @@ async fn fetch(request: &reqwest::RequestBuilder) -> Result<Overview, &'static s
 async fn nodes(State(fleet): State<Fleet>) -> Json<Vec<Summary>> {
     Json(
         fleet
+            .sources
             .iter()
+            .filter(|(_, s)| s.push.is_none() || s.reading.lock().unwrap().received.is_some())
             .map(|(name, rx)| {
-                let r = rx.borrow();
+                let r = rx.reading.lock().unwrap();
                 let data = r.data.as_ref();
                 Summary {
                     name: name.clone(),
+                    group: rx.group.clone(),
+                    agent_version: data.and_then(|d| d.agent_version.clone()),
                     state: if r.error.is_some() {
                         "offline"
-                    } else if data.is_some() {
+                    } else if r.metrics().is_some() {
                         "online"
                     } else {
                         "pending"
@@ -218,9 +469,11 @@ async fn nodes(State(fleet): State<Fleet>) -> Json<Vec<Summary>> {
                     error: r.error,
                     last_success: r.last_success,
                     ready: data.map(|d| d.status.ready),
-                    targets: data.map(|d| d.status.targets.len()),
-                    critical: data.map(|d| d.metrics.checks_critical),
-                    fatal: data.map(|d| d.metrics.fatal_targets),
+                    targets: data
+                        .map(|d| d.status.targets.len())
+                        .or_else(|| r.pushed.as_ref().map(|m| m.targets_total as usize)),
+                    critical: r.metrics().map(|m| m.checks_critical),
+                    fatal: r.metrics().map(|m| m.fatal_targets),
                     cpu_percent: data.and_then(|d| d.cpu_percent),
                     memory_used_bytes: data.and_then(|d| d.memory_used_bytes),
                     memory_total_bytes: data.and_then(|d| d.memory_total_bytes),
@@ -231,20 +484,22 @@ async fn nodes(State(fleet): State<Fleet>) -> Json<Vec<Summary>> {
 }
 
 async fn detail(State(fleet): State<Fleet>, Path(name): Path<String>) -> axum::response::Response {
-    let Some(rx) = fleet.get(&name) else {
+    let Some(rx) = fleet.sources.get(&name) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let (last_success, error, data) = {
-        let r = rx.borrow();
-        (r.last_success, r.error, r.data.clone())
+    let (last_success, error, data, pushed) = {
+        let r = rx.reading.lock().unwrap();
+        (r.last_success, r.error, r.data.clone(), r.pushed.clone())
     };
     #[derive(Serialize)]
     struct Detail<'a> {
+        pushed: Option<MetricsReport>,
         last_success: Option<SystemTime>,
         error: Option<&'static str>,
         overview: Option<&'a Overview>,
     }
     Json(Detail {
+        pushed,
         last_success,
         error,
         overview: data.as_deref(),
@@ -293,5 +548,69 @@ mod tests {
                 Some(error)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::*;
+    #[tokio::test]
+    async fn signed_heartbeat_tracks_state_and_rejects_replay() {
+        use crate::alert::signature::{SIGNATURE_HEADER, signature_hex};
+        let mut server = Server::from_toml("interval_secs=2").unwrap();
+        server.sources.insert(
+            "edge".into(),
+            Source {
+                group: "east".into(),
+                managed: false,
+                url: None,
+                token: None,
+                push: Some("edge-key".into()),
+                reading: Mutex::default(),
+            },
+        );
+        let fleet = Arc::new(server);
+        let send = |key: &str, t: SystemTime, n: u64| {
+            let body = serde_json::to_vec(&MetricsReport {
+                last_collect_at: Some(t),
+                checks_critical: n,
+                ..Default::default()
+            })
+            .unwrap();
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(SIGNATURE_HEADER, signature_hex(key, &body).parse().unwrap());
+            heartbeat(
+                State(fleet.clone()),
+                Path("edge".into()),
+                headers,
+                body.into(),
+            )
+        };
+        let now = SystemTime::now();
+        assert_eq!(send("wrong", now, 0).await, Err(StatusCode::UNAUTHORIZED));
+        assert_eq!(
+            send("edge-key", now - Duration::from_secs(20), 0).await,
+            Err(StatusCode::CONFLICT)
+        );
+        assert_eq!(send("edge-key", now, 1).await, Ok(StatusCode::NO_CONTENT));
+        assert_eq!(send("edge-key", now, 0).await, Err(StatusCode::CONFLICT));
+        assert_eq!(
+            send("edge-key", now + Duration::from_secs(1), 0).await,
+            Ok(StatusCode::NO_CONTENT)
+        );
+        let list = nodes(State(fleet.clone())).await.0;
+        assert_eq!(list[0].group, "east");
+        assert_eq!(list[0].state, "online");
+        assert_eq!(fleet.events.lock().unwrap().len(), 2);
+        let samples = history(
+            State(fleet),
+            Path("edge".into()),
+            axum::extract::Query(HistoryQuery::default()),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].critical, 1);
     }
 }

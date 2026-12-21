@@ -1,9 +1,9 @@
-//! Read-only fleet server. No agent runtime or local process management.
+//! Fleet server. No agent runtime or local process management.
 use clap::Parser;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(version, about = "Read-only service-watch fleet dashboard")]
+#[command(version, about = "service-watch fleet dashboard")]
 struct Args {
     #[arg(long)]
     config: Option<PathBuf>,

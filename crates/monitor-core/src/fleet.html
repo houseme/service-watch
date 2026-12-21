@@ -8,24 +8,28 @@ main{max-width:1160px;margin:auto;padding:5vw 4vw}header,nav{display:flex;align-
 b{color:#006858;letter-spacing:.12em}h1{margin:5px 0;font-size:30px}p,th,small{color:#54677c}
 section{background:white;border:1px solid #dae3ed;border-radius:14px;overflow:auto;margin-top:20px}
 table{border-collapse:collapse;width:100%;text-align:left;white-space:nowrap}th,td{padding:15px 18px;border-bottom:1px solid #edf0f5}th{font-size:13px;background:#fafbfd}
-button{cursor:pointer;border:1px solid #bacbd7;border-radius:8px;padding:8px 14px;background:white;color:#153d61;font-weight:600}
+select,input,button{cursor:pointer;border:1px solid #bacbd7;border-radius:8px;padding:8px 14px;background:white;color:#153d61;font-weight:600}
 button:hover{background:#edf7ff}.online{color:#00755c}.offline,.bad{color:#b32e21}nav{padding:20px}
 pre{margin:0;padding:18px;background:#112739;color:#d2eeeb;max-height:55vh;overflow:auto}#empty{padding:12px 20px}
 </style>
 <main>
 <header><div><b>SERVICE WATCH</b><h1>节点总览</h1></div><button id="refresh">刷新数据</button></header>
+<nav><label>分组 <select id="group"><option value="">全部</option></select></label>
+<form id="login"><input type="password" id="token" placeholder="访问令牌（可选）" autocomplete="off">
+<button>连接</button> <button type="button" id="logout">退出</button></form></nav>
 <p id="info" role="status">正在读取节点…</p>
-<section><table><thead><tr><th>节点</th><th>连接</th><th>就绪</th><th>监控目标</th><th>严重检查 / Fatal</th><th>CPU</th><th>内存</th><th>最近成功</th></tr></thead><tbody></tbody></table>
+<section><table><thead><tr><th>节点</th><th>分组</th><th>版本</th><th>连接</th><th>就绪</th><th>监控目标</th><th>严重检查 / Fatal</th><th>CPU</th><th>内存</th><th>最近成功</th></tr></thead><tbody></tbody></table>
 <p id="empty" hidden>尚未配置节点。请在 Server 配置中添加 [[nodes]] 并重启。</p></section>
 <p><small>连接状态表示最近一次拉取结果。离线时请在详情中查看上次成功的快照。</small></p>
-<section id="detail" hidden><nav><strong></strong><button id="close">关闭</button></nav><pre></pre></section>
+<section><nav><strong>最近状态变化</strong><small>按节点记录连接、严重检查和 Fatal 变化</small></nav><ol id="events"></ol></section>
+<section id="detail" hidden><nav><strong id="name"></strong><button id="close">关闭</button></nav><p style="padding:0 18px"><span id="range"></span> · <b>CPU 0–100%</b> · <span class="bad">严重检查数（相对峰值）</span></p><canvas width="1000" height="125" style="width:100%" id="chart"></canvas><pre></pre></section>
 </main>
 <script>
 const $ = s => document.querySelector(s);
-let selected = '', busy = false;
+let token = "", selected = '', busy = false;
 async function read(path) {
-  const response = await fetch(path,{cache:'no-store',signal:AbortSignal.timeout(8000)});
-  if (!response.ok) throw Error();
+  const response = await fetch(path,{headers:token?{Authorization:"Bearer "+token}:{},cache:'no-store',signal:AbortSignal.timeout(8000)});
+  if (!response.ok) throw Error(response.status);
   return response.json();
 }
 function row(n) {
@@ -35,9 +39,10 @@ function row(n) {
   button.textContent = n.name;
   button.onclick = () => {selected = n.name; refresh()};
   cell('').append(button);
+  cell(n.group || "—"); cell(n.agent_version);
   const online = n.state === 'online';
   cell(n.error || (online ? '在线' : '等待采集')).className = n.state;
-  cell(online ? (n.ready ? '是' : '否') : null);
+  cell(online && n.ready != null ? (n.ready ? '是' : '否') : null);
   cell(online ? n.targets : null);
   if (online) {
     const alerts = cell(n.critical + ' / ' + n.fatal);
@@ -48,25 +53,55 @@ function row(n) {
   cell(n.last_success ? new Date(n.last_success.secs_since_epoch*1000).toLocaleString() : null);
   return tr;
 }
+function plot(samples) {
+  const canvas = $('#chart'), ctx = canvas.getContext('2d');
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  if (!samples.length) {$('#range').textContent='暂无样本';return}
+  const time = s => new Date(s.at.secs_since_epoch*1000).toLocaleString();
+  $('#range').textContent = time(samples[0])+' — '+time(samples.at(-1))+' · '+samples.length+' 次采样';
+  const start=samples[0].at.secs_since_epoch, span=Math.max(1,samples.at(-1).at.secs_since_epoch-start);
+  for (const [field,color,max] of [['cpu_percent','#00755c',100],['critical','#b32e21',Math.max(1,...samples.map(s=>s.critical))]]) {
+    ctx.strokeStyle=color;ctx.fillStyle=color;ctx.lineWidth=2;ctx.beginPath();
+    for (const s of samples) {
+      if (s[field]==null) continue;
+      const x=5+990*(s.at.secs_since_epoch-start)/span, y=118-110*s[field]/max;
+      ctx.lineTo(x,y);ctx.fillRect(x-1,y-1,3,3);
+    }
+    ctx.stroke();
+  }
+}
+$('#login').onsubmit = e => {e.preventDefault();token=$('#token').value;$('#token').value='';refresh()};
+$('#logout').onclick = () => location.reload();
+$('#group').onchange = () => {$('#close').click();refresh()};
 async function refresh() {
   if (busy) return;
   busy = true;
   try {
-    const nodes = await read('/v1/nodes');
+    const all = await read("/v1/nodes");
+    const groups = $("#group"), last = groups.value;
+    groups.replaceChildren(new Option("全部",""),...Array.from(new Set(all.map(n=>n.group).filter(Boolean)),g=>new Option(g,g)));
+    groups.value=last;
+    const nodes=all.filter(n=>!last||last===n.group);
     $('tbody').replaceChildren(...nodes.map(row));
     $('#empty').hidden = nodes.length !== 0;
     const count = state => nodes.filter(n => n.state === state).length;
     $('#info').textContent = nodes.length+' 台节点  ·  '+count('online')+' 在线  ·  '+count('offline')+' 离线  ·  页面更新于 '+new Date().toLocaleTimeString();
+    const events=await read("/v1/events");
+    const recent=events.filter(e=>nodes.some(n=>n.name===e.node)).slice(-8).reverse();
+    $("#events").replaceChildren(...recent.map(e=>{const li=document.createElement("li");li.textContent=new Date(e.at.secs_since_epoch*1000).toLocaleString()+" · "+e.node+" · "+(e.error || ("严重 "+e.critical+" · Fatal "+e.fatal));return li}));
     const name = selected;
     if (name) {
       const data = await read('/v1/nodes/'+encodeURIComponent(name));
+      const samples=await read("/v1/nodes/"+encodeURIComponent(name)+"/history").catch(()=>null);
       if (selected === name) {
-        $('strong').textContent = name+' · '+(data.error || '节点详情');
+        plot(samples||[]); if(!samples) $("#range").textContent="历史存储暂不可用";
+        $("#name").textContent = name+' · '+(data.error || '节点详情');
         $('pre').textContent = JSON.stringify(data,null,2);
         $('#detail').hidden = false;
       }
     }
-  } catch {
+  } catch (error) {
+    if (error.message==="401") { $("#info").textContent="需要有效的访问令牌"; $("tbody").replaceChildren(); $("#events").replaceChildren(); $("#detail").hidden=true; return; }
     $('#info').textContent = '无法刷新，页面可能显示旧数据。';
   } finally {busy = false}
 }

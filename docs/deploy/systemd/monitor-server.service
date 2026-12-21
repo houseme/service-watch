@@ -4,6 +4,7 @@ After=network.target
 
 [Service]
 DynamicUser=yes
+StateDirectory=monitor-server
 EnvironmentFile=-/etc/service-watch/server.env
 ExecStart=/usr/local/bin/monitor-server --config /etc/service-watch/server.toml
 Restart=on-failure

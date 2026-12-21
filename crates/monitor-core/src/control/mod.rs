@@ -441,8 +441,8 @@ fn router(shared: Arc<ControlShared>) -> Router {
 /// (`a.len() ^ b.len()` 非零即判负;比较轮数只取决于较长切片，不因前缀命中
 /// 提前返回)。用于 token 全等判定，防时序侧信道 —— 拒绝耗时不随「错了几个
 /// 字节 / 错在第几个字节」变化。
-#[cfg(feature = "control-http")]
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+#[cfg(any(feature = "control-http", feature = "server"))]
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = (a.len() ^ b.len()) as u64;
     for i in 0..a.len().max(b.len()) {
         let x = a.get(i).copied().unwrap_or(0) as u64;
@@ -460,8 +460,8 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 ///   缺失 / 格式错误 / 值不匹配 → 拒绝。
 ///
 /// 返回 `true` = 放行。
-#[cfg(feature = "control-http")]
-fn authorize(expected: Option<&str>, header: Option<&str>) -> bool {
+#[cfg(any(feature = "control-http", feature = "server"))]
+pub(crate) fn authorize(expected: Option<&str>, header: Option<&str>) -> bool {
     let Some(expected) = expected else {
         return true;
     };
@@ -563,6 +563,7 @@ async fn overview(
     let memory = hw.memory_total_bytes > 0;
     let status = shared.status_rx.borrow().clone();
     Json(crate::model::control::Overview {
+        agent_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         status: (*status).clone(),
         metrics: merged_metrics(&shared),
         sampled_at: hw.timestamp,
