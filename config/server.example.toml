@@ -3,6 +3,7 @@ listen = "127.0.0.1:9180"
 interval_secs = 10
 # Optional top-level settings. See docs/FLEET.md for roles and rollout policy.
 # enroll_from_env = true
+# postgres_env = "SW_DATABASE"
 # audit_path = "/var/lib/monitor-server/actions.jsonl"
 # [[users]]
 # name = "observer"

@@ -20,6 +20,7 @@ categories.workspace = true
 # 的降级构建与 DESIGN §6.5 交叉验收线)。
 [features]
 server = ["monitor-core/server"]
+postgres = ["server", "monitor-core/postgres"]
 default = ["collect-sysinfo", "probe-http", "notify-webhook", "control-http"]
 collect-sysinfo = ["monitor-core/collect-sysinfo"]
 collect-deep-hardware = ["monitor-core/collect-deep-hardware"]

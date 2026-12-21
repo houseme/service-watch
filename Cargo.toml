@@ -18,6 +18,7 @@ categories = ["development-tools", "command-line-utilities", "os", "network-prog
 
 [workspace.dependencies]
 monitor-core = { path = "crates/monitor-core", version = "0.3.0" }
+tokio-postgres = "0.7.19"
 tokio = { version = "1.55.0", features = [
     "rt-multi-thread",
     "time",

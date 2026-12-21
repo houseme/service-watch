@@ -1,5 +1,7 @@
 # 部署与使用指南
 
+本文覆盖单机 Agent 与命令行工具。独立部署 Server、接入多台 Agent 或启用 PostgreSQL，请参阅[统一运维平台使用指南](FLEET.md)和[架构设计](FLEET-DESIGN.md)。
+
 核对日期为 2026-11-12，适用于当前工作区实现。本文从构建和配置开始，覆盖 Linux、macOS、Windows 安装与日常操作。平台模板位于 `docs/deploy/`，详细状态机和排障流程见运维手册。[部署模板](deploy/README.md) · [运维手册](RUNBOOK.md)
 
 ## 1. 部署方式与目录

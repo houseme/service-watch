@@ -16,6 +16,8 @@ use std::{
 };
 use url::Url;
 mod operations;
+#[cfg(feature = "postgres")]
+mod postgres;
 
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -28,6 +30,8 @@ struct Config {
     audit_path: Option<std::path::PathBuf>,
     config_versions: BTreeMap<String, String>,
     upgrade_adapters: BTreeMap<String, std::path::PathBuf>,
+    #[cfg(feature = "postgres")]
+    postgres_env: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,6 +74,8 @@ pub struct Server {
     client: reqwest::Client,
     access: operations::Access,
     events: Mutex<VecDeque<Event>>,
+    #[cfg(feature = "postgres")]
+    database: Option<postgres::Database>,
 }
 type Fleet = Arc<Server>;
 #[derive(Default)]
@@ -83,6 +89,8 @@ struct Reading {
 }
 #[derive(Serialize, Deserialize, Clone)]
 struct Sample {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive_id: Option<i64>,
     at: SystemTime,
     cpu_percent: Option<f32>,
     memory_used_bytes: Option<u64>,
@@ -241,6 +249,12 @@ impl Server {
             client,
             access,
             events: Mutex::default(),
+            #[cfg(feature = "postgres")]
+            database: cfg
+                .postgres_env
+                .as_deref()
+                .map(postgres::Database::new)
+                .transpose()?,
         })
     }
     pub async fn run(self) -> std::io::Result<()> {
@@ -252,6 +266,10 @@ impl Server {
     pub(crate) fn start(self) -> (Router, tokio::task::JoinSet<()>) {
         let fleet = Arc::new(self);
         let mut workers = tokio::task::JoinSet::new();
+        #[cfg(feature = "postgres")]
+        if let Some(db) = &fleet.database {
+            db.start(&mut workers);
+        }
         for key in fleet.sources.keys() {
             let name = key.clone();
             let fleet = fleet.clone();
@@ -342,12 +360,17 @@ impl Server {
         r.received = Some(Instant::now());
         let m = r.metrics().unwrap();
         let sample = Sample {
+            archive_id: None,
             at,
             cpu_percent: r.data.as_ref().and_then(|d| d.cpu_percent),
             memory_used_bytes: r.data.as_ref().and_then(|d| d.memory_used_bytes),
             critical: m.checks_critical,
             fatal: m.fatal_targets,
         };
+        #[cfg(feature = "postgres")]
+        if let Some(db) = &self.database {
+            db.enqueue(name, &sample);
+        }
         if r.history.len() >= 720 {
             r.history.pop_front();
         }
@@ -410,6 +433,14 @@ async fn history(
     axum::extract::Query(query): axum::extract::Query<HistoryQuery>,
 ) -> Result<Json<Vec<Sample>>, StatusCode> {
     let source = fleet.sources.get(&name).ok_or(StatusCode::NOT_FOUND)?;
+    #[cfg(feature = "postgres")]
+    if let Some(db) = &fleet.database {
+        return db
+            .history(&name, query.before_id)
+            .await
+            .map(Json)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE);
+    }
     if query.before_id.is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }

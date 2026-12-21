@@ -53,7 +53,9 @@ Open the [local status page](http://127.0.0.1:9170/) in a browser. A Fatal targe
 
 Run only the agent for local supervision, only the server for a fleet dashboard,
 or both on separate hosts. Neither process depends on the other at startup.
-The server requires no database, local agent, or process-management privileges.
+The default server requires no database or local agent. Signed heartbeat enrollment,
+role-based operations with an audit log, version selection, upgrade adapters and
+PostgreSQL history are opt-in. See [fleet operations](docs/FLEET.md).
 
 ```bash
 cargo build --release -p monitor-agent --bin monitor-server --no-default-features --features server

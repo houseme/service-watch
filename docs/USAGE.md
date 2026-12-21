@@ -1,5 +1,8 @@
 # service-watch Usage Guide / 使用指南
 
+For multi-node operations, see the [fleet guide](FLEET.md) and [architecture](FLEET-DESIGN.md).
+多节点接入、看板、批量管理及归档见[统一运维平台使用指南](FLEET.md)和[架构设计](FLEET-DESIGN.md)。
+
 > Bilingual guide (English / 中文对照). Applies to main branch (0.3.0, incl. v0.4-v0.8); semantics follow
 > [DESIGN.md](../DESIGN.md). For platform installation, see
 > [docs/DEPLOYMENT.md](DEPLOYMENT.md); for incident handling, see

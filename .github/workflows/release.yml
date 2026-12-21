@@ -84,7 +84,7 @@ jobs:
         shell: bash
         run: |
           cargo build --release -p monitor-agent --target ${{ matrix.target }} --features "${{ matrix.agent_features }}"
-          cargo build --release -p monitor-agent --bin monitor-server --target ${{ matrix.target }} --no-default-features --features server
+          cargo build --release -p monitor-agent --bin monitor-server --target ${{ matrix.target }} --no-default-features --features postgres
           cargo build --release -p monitorctl --target ${{ matrix.target }} --features collect-deep-hardware
       - name: stage
         shell: bash
