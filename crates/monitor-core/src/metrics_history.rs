@@ -164,7 +164,7 @@ fn write_and_maybe_rotate(
     if meta.len() <= max_size {
         return Some(file);
     }
-    // 轮转：释放句柄 (Windows 打开中的文件不可 rename) → 删旧 .1 → 改名 →
+    // 轮转：释放句柄 (Windows 打开中的文件不可 rename) → 改名覆盖 .1 →
     // 重建当前文件 (journal F24 同款顺序;gen1 路径复用 journal 单一事实源)。
     let rotated_bytes = meta.len();
     drop(file);
@@ -209,20 +209,16 @@ fn warn_sampled(count: u64, log: impl FnOnce()) {
     }
 }
 
-/// 单代轮转：删旧 `.1` → 当前文件改名 `.1` → 重建当前文件。
+/// 单代轮转：当前文件改名覆盖 `.1` → 重建当前文件。
 /// `gen1_path` 复用 recover::journal 的单一事实源 (`history.jsonl` →
 /// `history.1.jsonl`,无扩展名同样成立)。
 fn rotate_and_reopen(path: &Path) -> std::io::Result<std::fs::File> {
     let gen1 = crate::recover::journal::gen1_path(path);
-    if gen1.exists() {
-        std::fs::remove_file(&gen1)?;
-    }
     std::fs::rename(path, &gen1)?;
     open_history_file(path)
 }
 
-/// 打开历史文件 (append+create;父目录随建)。不做 journal 式半行定界 ——
-/// 单写者整行写入，只有崩溃落在 write_all 中途才可能产生残行 (模块 doc)。
+/// 打开历史文件 (append+create;父目录随建)。发现残行时补换行。
 fn open_history_file(path: &Path) -> std::io::Result<std::fs::File> {
     use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
     if let Some(parent) = path.parent()
@@ -259,6 +255,15 @@ fn open_history_file(path: &Path) -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_rotation_preserves_previous_generation() {
+        let path = tmp_path("missing-source");
+        let previous = crate::recover::journal::gen1_path(&path);
+        std::fs::write(&previous, b"previous").unwrap();
+        assert!(rotate_and_reopen(&path).is_err());
+        assert_eq!(std::fs::read(&previous).unwrap(), b"previous");
+        std::fs::remove_file(previous).unwrap();
+    }
 
     fn tmp_path(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!(

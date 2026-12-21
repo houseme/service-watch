@@ -35,7 +35,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -508,7 +508,7 @@ fn write_events(
     Ok(())
 }
 
-/// F24:单代轮转。步骤：释放当前句柄 → 删除旧 `journal.1.jsonl`(若存在) →
+/// F24:单代轮转。步骤：释放当前句柄 →
 /// 当前文件原子改名 `journal.1.jsonl` → 立即重建当前文件 → 向**新文件**写
 /// 一条 Audit(含轮转前后字节数，边界一次性 sync_data 落盘;轮转低频，sync
 /// 成本可忽略)。
@@ -533,9 +533,6 @@ fn rotate_file(
 ) -> Result<std::fs::File> {
     let gen1 = gen1_path(path);
     drop(file);
-    if gen1.exists() {
-        std::fs::remove_file(&gen1)?;
-    }
     std::fs::rename(path, &gen1)?;
     let mut new_file = open_writer(path)?;
     let audit = JournalEvent::Audit {
@@ -593,21 +590,28 @@ fn replay_file(path: &Path, state: &mut JournalState) -> Result<()> {
     // H-P2:字节级读取 —— 断电撕裂点落在多字节 UTF-8 字符内部时，
     // read_to_string 会整体失败 (InvalidData) 并升级为 agent 拒绝启动;
     // 逐字节切行 + 尾行 lossy 净化，与 open_writer 半行定界哲学一致。
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     };
-    let content = String::from_utf8_lossy(&bytes);
-    for (no, line) in content.lines().enumerate() {
-        let line = line.trim();
+    // 复用单行缓冲，禁用轮转时也无需把整个日志读入内存。
+    let mut reader = BufReader::new(file);
+    let mut bytes = Vec::new();
+    for no in 1usize.. {
+        bytes.clear();
+        if reader.read_until(b'\n', &mut bytes)? == 0 {
+            break;
+        }
+        let content = String::from_utf8_lossy(&bytes);
+        let line = content.trim();
         if line.is_empty() {
             continue;
         }
         match serde_json::from_str::<JournalEvent>(line) {
             Ok(event) => apply(&event, state),
             Err(e) => {
-                tracing::warn!(line = no + 1, error = %e, "journal: 坏行跳过");
+                tracing::warn!(line = no, error = %e, "journal: 坏行跳过");
             }
         }
     }
@@ -1543,6 +1547,47 @@ mod tests {
     }
 
     // ---- F24:journal 体积上限与单代轮转 ----
+    #[test]
+    fn failed_rotation_preserves_previous_generation() {
+        let dir = tmp_dir("missing-rotation-source");
+        cleanup(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal.jsonl");
+        let previous = gen1_path(&path);
+        std::fs::write(&previous, b"previous").unwrap();
+        let file = open_writer(&path).unwrap();
+        std::fs::rename(&path, dir.join("moved")).unwrap();
+        assert!(rotate_file(file, &path, 0, base()).is_err());
+        assert_eq!(std::fs::read(previous).unwrap(), b"previous");
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn replay_handles_large_lines_torn_utf8_and_unterminated_last_event() {
+        let dir = tmp_dir("stream-replay");
+        cleanup(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal.jsonl");
+        let mut bytes = serde_json::to_vec(&JournalEvent::Fatal {
+            at: base(),
+            target: "first".into(),
+            reason: "界".repeat(32768),
+        })
+        .unwrap();
+        bytes.extend_from_slice(b"\r\n{\"bad\":\"\xe7\n");
+        bytes.extend(
+            serde_json::to_vec(&JournalEvent::Fatal {
+                at: base(),
+                target: "last".into(),
+                reason: "x".into(),
+            })
+            .unwrap(),
+        );
+        std::fs::write(&path, bytes).unwrap();
+        let state = replay_checked(&path).unwrap();
+        assert!(state.fatal.contains("first") && state.fatal.contains("last"));
+        cleanup(&dir);
+    }
 
     /// F24 测试助手：打开文件并起带轮转阈值的 tracked writer (产品路径)。
     fn spawn_writer_with_limit(
@@ -1805,7 +1850,7 @@ mod tests {
 
     /// 改名失败降级：保留当前文件继续写，不停机、不丢事件、不误报持久化
     /// 故障 (体积上限是运维目标不是安全边界)。构造方式:journal.1 路径
-    /// 预置为目录，remove_file 必然失败 → 轮转失败走降级分支。
+    /// 预置为目录，rename 必然失败 → 轮转失败走降级分支。
     #[tokio::test]
     async fn rotation_failure_degrades_to_keep_writing() {
         let dir = tmp_dir("rotate-degrade");
