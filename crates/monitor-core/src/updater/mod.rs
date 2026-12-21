@@ -316,9 +316,11 @@ fn prepare(agent: &Path, staged: &Path, old: &Version) -> Result<()> {
     let file = File::create_new(dir.path().join("transaction.json"))?;
     serde_json::to_writer(&file, &state)?;
     file.sync_all()?;
+    // Windows can reject a directory rename while its transaction file is open.
+    drop(file);
     sync_parent(&prev)?;
     ensure!(!pending(agent).try_exists()?, "unfinished transaction");
-    fs::rename(dir.path(), pending(agent))?;
+    fs::rename(dir.path(), pending(agent)).context("cannot publish upgrade transaction")?;
     sync_parent(agent)
 }
 fn verify_backup(agent: &Path) -> Result<Version> {
