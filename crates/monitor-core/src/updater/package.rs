@@ -261,7 +261,7 @@ fn extract(file: File, root: &str, windows: bool, out: &mut File) -> Result<()> 
         ensure!(zip.len() <= 1024, "too many ZIP entries");
         for i in 0..zip.len() {
             let entry = zip.by_index(i)?;
-            if entry.name().replace('\\', "/") == expected {
+            if entry.name()?.replace('\\', "/") == expected {
                 ensure!(
                     !found && entry.is_file() && !entry.is_symlink(),
                     "invalid or duplicate Agent"
