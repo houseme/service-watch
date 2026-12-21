@@ -2,7 +2,7 @@
 param(
     [Parameter(Mandatory)][string]$Target,
     [Parameter(Mandatory)][string]$Version,
-    [ValidateSet('both','bundle','split','monitor-agent','monitor-server','monitor-updater','monitorctl')]
+    [ValidateSet('both','bundle','split','monitor-agent','monitor-server','monitor-desktop','monitor-updater','monitorctl')]
     [string]$Package = 'both',
     [string]$Bin = "target/$Target/release",
     [string]$Output = 'dist'
@@ -13,8 +13,9 @@ if ($Target -notmatch '^(x86_64|aarch64)-(unknown-linux-gnu|apple-darwin|pc-wind
     $Version -notmatch '^\d+\.\d+\.\d+([+-][0-9A-Za-z.-]+)?$') { throw 'Invalid package target or version' }
 $windows = $Target -like '*-windows-*'
 $linux = $Target -like '*-linux-*'
+$mac = $Target -like '*-apple-darwin'
 $ext = if ($windows) { '.exe' } else { '' }
-$components = 'monitor-agent','monitor-server','monitor-updater','monitorctl'
+$components = 'monitor-agent','monitor-server','monitor-desktop','monitor-updater','monitorctl'
 $archives = switch ($Package) {
     'both'   { 'service-watch'; $components }
     'bundle' { 'service-watch' }
@@ -34,6 +35,16 @@ try {
         $members = if ($component -eq 'service-watch') { $components } else { $component }
         foreach ($member in $members) {
             $exe = "$member$ext"
+            if ($member -eq 'monitor-desktop') {
+                # The bundle already contains FLEET.md from monitor-server.
+                if ($component -eq 'monitor-desktop') { Copy-Item docs/FLEET.md $dir }
+                if ($mac) {
+                    bash scripts/package-desktop-macos.sh --stage "$Bin/$exe" $Version "$dir/Service Watch.app"
+                } else {
+                    Copy-Item "$Bin/$exe" $dir
+                }
+                continue
+            }
             Copy-Item -LiteralPath (Join-Path $Bin $exe) $dir
             switch ($member) {
                 'monitor-agent' {
@@ -68,12 +79,23 @@ try {
             tar -xzf $archive -C "$($stage.FullName)/check-$component"
         }
         foreach ($member in $components) {
-            $file = "$($stage.FullName)/check-$component/$name/$member$ext"
+            $relative = "$member$ext"
+            if ($mac -and $member -eq 'monitor-desktop') {
+                $relative = 'Service Watch.app/Contents/MacOS/monitor-desktop'
+            }
+            $unpacked = "$($stage.FullName)/check-$component/$name"
+            $file = "$unpacked/$relative"
             if ((Test-Path -LiteralPath $file -PathType Leaf) -ne ($members -contains $member)) {
                 throw "Unexpected package contents for $file"
             }
             if ($members -contains $member) {
-                if ((Get-FileHash $file).Hash -ne (Get-FileHash "$Bin/$member$ext").Hash) {
+                $original = "$Bin/$member$ext"
+                if ($mac -and $member -eq 'monitor-desktop') {
+                    # Signing changes the Mach-O file. Compare with the signed copy.
+                    codesign --verify --strict "$unpacked/Service Watch.app"
+                    $original = "$dir/$relative"
+                }
+                if ((Get-FileHash $file).Hash -ne (Get-FileHash $original).Hash) {
                     throw "Binary mismatch for $file"
                 }
             }

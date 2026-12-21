@@ -3,13 +3,24 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ $(uname -s) == Darwin ]] || { echo "macOS required" >&2; exit 1; }
-metadata=$(cargo metadata --locked --no-deps --format-version 1)
-version=$(jq -er '.packages[] | select(.name=="monitor-agent") | .version' <<<"$metadata")
-target=$(jq -er .target_directory <<<"$metadata")
-cargo build --locked --release -p monitor-agent --no-default-features --features desktop,postgres --bin monitor-server --bin monitor-desktop
-app="$target/release/Service Watch.app"
+if [[ $# == 0 ]]; then
+    metadata=$(cargo metadata --locked --no-deps --format-version 1)
+    version=$(jq -er '.packages[] | select(.name=="monitor-agent") | .version' <<<"$metadata")
+    target=$(jq -er .target_directory <<<"$metadata")
+    cargo build --locked --release -p monitor-agent --no-default-features --features desktop,postgres --bin monitor-server --bin monitor-desktop
+    binary="$target/release/monitor-desktop"
+    app="$target/release/Service Watch.app"
+elif [[ $# == 4 && $1 == --stage ]]; then
+    # CI already built the requested target. Never overwrite its headless Server.
+    binary=$2
+    version=$3
+    app=$4
+else
+    echo "Usage: $0 [--stage BINARY VERSION APP_PATH]" >&2
+    exit 2
+fi
 mkdir -p "$app/Contents/MacOS"
-install -m 755 "$target/release/monitor-desktop" "$app/Contents/MacOS/monitor-desktop"
+install -m 755 "$binary" "$app/Contents/MacOS/monitor-desktop"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">

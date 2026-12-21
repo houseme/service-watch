@@ -7,12 +7,13 @@
 | package | 每个目标的输出 |
 | --- | --- |
 | monitor-server | 仅构建 Server，含可选 PostgreSQL 支持、内嵌看板、配置示例和使用指南 |
+| monitor-desktop | 独立 GPUI 只读查看器，连接已运行的本机 Server，附带 FLEET.md |
 | monitor-agent | 仅构建 Agent，含深度采集，Windows 还启用服务入口和 SCM 目标 |
 | monitor-updater | 仅构建升级器，含配置示例和升级指南 |
 | monitorctl | 仅构建命令行工具及使用指南 |
-| split | 四个独立包 |
-| bundle | 一个包含四个程序的统一包 |
-| both | 统一包和四个独立包，默认选择 |
+| split | 五个独立包 |
+| bundle | 一个包含五个程序的统一包 |
+| both | 统一包和五个独立包，默认选择 |
 
 每个包附带 LICENSE。Linux 按组件附带 systemd 模板，macOS 的 Agent 附带 launchd 模板，Windows 的 Agent 附带安装脚本。Server 可在没有本机 Agent 和 PostgreSQL 时启动。Windows Server 是前台进程，Agent 的 SCM 安装脚本只适用于 Agent。
 
@@ -39,9 +40,22 @@ gh workflow run release.yml --ref main -f package=monitor-server -f target=aarch
 
 第二条命令使用空清单。要连接示例中的本机 Agent，请改用 `./monitor-server --config server.example.toml`。详见[多节点部署](FLEET.md)。
 
+## 桌面端与后台服务
+
+仅需查看器时，可选择单个目标或全部六个架构。例如构建当前分支的独立桌面包：
+
+```bash
+gh workflow run release.yml --ref main -f package=monitor-desktop -f target=all
+```
+
+- macOS 包含 `Service Watch.app`，已做临时签名和解压后签名验证，未经过 Developer ID 分发签名或公证。默认连接 127.0.0.1:9180，指定其他端口可运行 `"./Service Watch.app/Contents/MacOS/monitor-desktop" --connect 127.0.0.1:9181`。
+- Windows 在桌面会话中运行 `monitor-desktop.exe`，无需将查看器注册为 Windows 服务。
+- Linux 桌面运行 `./monitor-desktop`，需要图形会话、可用的 GPU 驱动及字体、X11 或 Wayland 等运行库。构建依赖见 [Ubuntu 脚本](../.github/scripts/desktop-deps.sh)。
+- 统一包提供两个独立入口。先启动 `monitor-server`，再运行查看器。发布的 Server 继续使用无图形依赖的 postgres 构建，单一进程内的 `monitor-server --desktop` 需要按[桌面指南](FLEET.md#gpui-本地桌面看板)另行构建。运行查看器不会启停本机 Agent。
+
 ## 标签发布与升级兼容
 
-只有推送与工作区版本对应的 `v<版本>` 标签才发布 Release。发布流程固定构建全部目标的 both 模式。打包脚本在上传前重新解压，校验组件集合与二进制摘要。发布任务核对每台运行器的校验文件并验证全部 30 个压缩包，生成合并的 SHA256SUMS 和六份 latest-目标.json。任一构建或校验失败，发布任务不会继续。
+只有推送与工作区版本对应的 `v<版本>` 标签才发布 Release。发布流程固定构建全部目标的 both 模式。打包脚本在上传前重新解压，校验组件集合与二进制摘要。发布任务核对每台运行器的校验文件并验证全部 36 个压缩包，生成合并的 SHA256SUMS 和六份 latest-目标.json。任一构建或校验失败，发布任务不会继续。
 
 统一包及其根目录延用 `service-watch-<版本>-<目标>`。独立包使用程序名称作为前缀。[升级器](UPDATER.md)的 GitHub 模式和自动生成的清单只使用统一包。独立 Agent 包用于人工部署，不要将其链接用作升级器的 direct 来源。
 

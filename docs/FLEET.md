@@ -57,6 +57,8 @@ cargo build --release -p monitor-agent --bin monitor-server --no-default-feature
 
 ### 已经在运行 Server
 
+可从[发布工作流](https://github.com/houseme/service-watch/actions/workflows/release.yml)选择 `monitor-desktop` 获取独立查看器，或从平台统一包中直接使用，无需替换已安装的 Server。详见[各系统启动方法](RELEASE.md#桌面端与后台服务)。
+
 在仓库根目录构建独立查看器。它只读取本机 Server 的 HTTP 接口，不启动 Agent，不接管已有 Server。默认地址是 127.0.0.1:9180。
 
 ```bash

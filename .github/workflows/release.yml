@@ -6,11 +6,11 @@ on:
   workflow_dispatch:
     inputs:
       package:
-        description: 'Output (both = platform bundle and four standalone packages)'
+        description: 'Output (both = platform bundle and five standalone packages)'
         type: choice
         required: true
         default: both
-        options: [both, bundle, split, monitor-server, monitor-agent, monitor-updater, monitorctl]
+        options: [both, bundle, split, monitor-desktop, monitor-server, monitor-agent, monitor-updater, monitorctl]
       target:
         description: 'Rust target'
         type: choice
@@ -86,6 +86,9 @@ jobs:
         run: |
           $clang = (Get-Command clang-cl.exe -ErrorAction Stop).Source
           "CC_aarch64_pc_windows_msvc=$clang" >> $env:GITHUB_ENV
+      - name: Install Linux desktop libraries
+        if: runner.os == 'Linux' && contains(fromJSON('["monitor-desktop","bundle","split","both"]'), env.PACKAGE)
+        run: bash .github/scripts/desktop-deps.sh
       - name: Build requested binaries in isolated feature sets
         shell: pwsh
         run: |
@@ -93,6 +96,9 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           $all = $env:PACKAGE -in 'both','bundle','split'
           $flags = @('--locked','--release','--target',$env:TARGET)
+          if ($all -or $env:PACKAGE -eq 'monitor-desktop') {
+            cargo build @flags -p monitor-agent --bin monitor-desktop --no-default-features --features desktop
+          }
           if ($all -or $env:PACKAGE -eq 'monitor-server') {
             cargo build @flags -p monitor-agent --bin monitor-server --no-default-features --features postgres
             & "target/$env:TARGET/release/monitor-server$(if ($IsWindows) {'.exe'})" --config config/server.example.toml --check-config
@@ -142,7 +148,7 @@ jobs:
             tr -d '\r' < "SHA256SUMS-$target" >> SHA256SUMS
             ext=tar.gz
             if [[ $target == *-windows-msvc ]]; then ext=zip; fi
-            for component in service-watch monitor-agent monitor-server monitor-updater monitorctl; do
+            for component in service-watch monitor-agent monitor-server monitor-desktop monitor-updater monitorctl; do
               file="$component-$VERSION-$target.$ext"
               test -s "$file"
               grep -Fq "  $file" "SHA256SUMS-$target"

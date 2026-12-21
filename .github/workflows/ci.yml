@@ -103,12 +103,29 @@ jobs:
       - run: cargo check --locked -p monitor-core --target x86_64-apple-darwin --no-default-features --features collect-sysinfo,collect-deep-hardware
 
   desktop:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        run: bash .github/scripts/desktop-deps.sh
+      - if: runner.os == 'Windows'
+        run: choco install -y nasm cmake
       - name: Build GPUI viewer and desktop-enabled Server
         run: cargo build --locked -p monitor-agent --no-default-features --features desktop,postgres --bin monitor-server --bin monitor-desktop
+      - name: Verify the standalone desktop archive without opening a window
+        shell: pwsh
+        run: |
+          $target = ((rustc -vV | Select-String '^host: ').Line -split ' ')[1]
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($metadata.packages | Where-Object name -eq 'monitor-agent').version
+          ./.github/scripts/package.ps1 -Target $target -Version $version -Package monitor-desktop -Bin target/debug -Output "$env:RUNNER_TEMP/desktop-smoke"
       - name: Test desktop reads against loopback endpoints
         run: cargo test --locked -p monitor-core --features desktop --lib server::desktop::tests
