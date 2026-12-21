@@ -1,5 +1,7 @@
 # Agent 安装包升级与自动回滚
 
+候选版本（例如 `0.4.0-rc.1`）请手动安装。GitHub、manifest 和 direct 三种来源都只接受正式版作为升级目标，候选版不提供 latest 清单。
+
 `monitor-updater` 是部署在 Agent 主机上的独立程序。可以在本机执行一次升级，也可以由 [Server](FLEET.md) 发起串行批次。Agent 和 Server 均可在没有升级器的情况下运行。升级器仅替换现有的 `monitor-agent`，不安装系统服务，不替换 Server、CLI 或升级器自身，也不迁移配置、业务数据或 journal。
 
 ## 1. 安装前确认

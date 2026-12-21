@@ -4416,7 +4416,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-agent"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "clap",
  "monitor-core",
@@ -4428,7 +4428,7 @@ dependencies = [
 
 [[package]]
 name = "monitor-core"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4463,7 +4463,7 @@ dependencies = [
 
 [[package]]
 name = "monitorctl"
-version = "0.3.0"
+version = "0.4.0-rc.1"
 dependencies = [
  "clap",
  "monitor-core",

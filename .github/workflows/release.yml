@@ -132,6 +132,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           pattern: dist-both-*
@@ -153,6 +156,8 @@ jobs:
               test -s "$file"
               grep -Fq "  $file" "SHA256SUMS-$target"
             done
+            # The updater accepts stable versions only. Do not advertise RC archives.
+            if [[ "$VERSION" == *-* ]]; then continue; fi
             # Preserve the existing updater's archive name and root directory.
             file="service-watch-$VERSION-$target.$ext"
             jq -n --arg version "$VERSION" --arg target "$target" \
@@ -166,10 +171,25 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          shopt -s nullglob
           assets=(dist/*.tar.gz dist/*.zip dist/latest-*.json dist/SHA256SUMS)
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          version="${GITHUB_REF_NAME#v}"
+          options=()
+          if [[ "$version" == *-* ]]; then
+            options+=(--prerelease --latest=false)
+          fi
+          if [[ -f "docs/releases/$version.md" ]]; then
+            options+=(--notes-file "docs/releases/$version.md")
+          else
+            options+=(--generate-notes)
+          fi
+          if existing=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease); then
+            if [[ "$version" == *-* && "$existing" != true ]]; then
+              echo "::error::Refusing to replace stable assets with a prerelease"
+              exit 1
+            fi
             gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"
           else
             gh release create "$GITHUB_REF_NAME" "${assets[@]}" --verify-tag \
-              --repo "$GITHUB_REPOSITORY" --title "service-watch $GITHUB_REF_NAME" --generate-notes
+              --repo "$GITHUB_REPOSITORY" --title "service-watch $GITHUB_REF_NAME" "${options[@]}"
           fi

@@ -21,6 +21,12 @@ else
 fi
 mkdir -p "$app/Contents/MacOS"
 install -m 755 "$binary" "$app/Contents/MacOS/monitor-desktop"
+# Keep the marketing version numeric and use the Apple final-candidate suffix.
+short_version=${version%%-*}
+build_version=$short_version
+if [[ $version =~ -rc\.([1-9][0-9]*)$ ]]; then
+    build_version="${short_version}fc${BASH_REMATCH[1]}"
+fi
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0">
@@ -29,8 +35,8 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>CFBundleIdentifier</key><string>com.houseme.service-watch.desktop</string>
     <key>CFBundleName</key><string>Service Watch</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>$version</string>
-    <key>CFBundleVersion</key><string>$version</string>
+    <key>CFBundleShortVersionString</key><string>$short_version</string>
+    <key>CFBundleVersion</key><string>$build_version</string>
     <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>

@@ -55,7 +55,7 @@ gh workflow run release.yml --ref main -f package=monitor-desktop -f target=all
 
 ## 标签发布与升级兼容
 
-只有推送与工作区版本对应的 `v<版本>` 标签才发布 Release。发布流程固定构建全部目标的 both 模式。打包脚本在上传前重新解压，校验组件集合与二进制摘要。发布任务核对每台运行器的校验文件并验证全部 36 个压缩包，生成合并的 SHA256SUMS 和六份 latest-目标.json。任一构建或校验失败，发布任务不会继续。
+只有推送与工作区版本对应的 `v<版本>` 标签才发布 Release。发布流程固定构建全部目标的 both 模式。打包脚本在上传前重新解压，校验组件集合与二进制摘要。发布任务核对每台运行器的校验文件并验证全部 36 个压缩包，生成合并的 SHA256SUMS。仅正式版生成六份 latest-目标.json。任一构建或校验失败，发布任务不会继续。
 
 统一包及其根目录延用 `service-watch-<版本>-<目标>`。独立包使用程序名称作为前缀。[升级器](UPDATER.md)的 GitHub 模式和自动生成的清单只使用统一包。独立 Agent 包用于人工部署，不要将其链接用作升级器的 direct 来源。
 
@@ -71,3 +71,9 @@ cargo build --release --locked -p monitor-agent --bin monitor-server --no-defaul
 ```
 
 输出目录须为新目录。打包脚本只负责组装已有二进制，指定 Target 不会进行交叉编译。CI 另在三系统检查轻量 Server 和 PostgreSQL 版 Server，并在 Windows 验证 Server 从 SCM Agent 读取状态及独立退出。
+
+## 候选版发布
+
+当前候选版本为 [0.4.0-rc.1](releases/0.4.0-rc.1.md)。先用手动工作流选择 both 和 all，检查六个目标的包与校验值。手动构建不会创建 GitHub Release。
+
+正式授权发布候选版后，推送与工作区版本一致的标签 `v0.4.0-rc.1` 将触发预发布。工作流将其标为 Pre-release，禁止设为 Latest，也不生成稳定版升级清单。重跑时若已有同名正式 Release，上传会停止。候选版应手动安装，回退前保留原二进制及配置和数据备份。

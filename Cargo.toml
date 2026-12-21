@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/monitor-core", "crates/monitor-agent", "crates/monitorctl"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0-rc.1"
 edition = "2024"
 license = "Apache-2.0"
 # readme stays per-member, not inherited from workspace.package: an inherited
@@ -24,7 +24,7 @@ tar = { version = "0.4.47", default-features = false }
 zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2"] }
 tempfile = "3.27.0"
 semver = "1.0.28"
-monitor-core = { path = "crates/monitor-core", version = "0.3.0" }
+monitor-core = { path = "crates/monitor-core", version = "0.4.0-rc.1" }
 tokio-postgres = "0.7.19"
 tokio = { version = "1.55.0", features = [
     "rt-multi-thread",
