@@ -5,10 +5,9 @@
 //! - CPU 首采在构造期完成：隔 [`sysinfo::MINIMUM_CPU_UPDATE_INTERVAL`] 双采样
 //!   `refresh_cpu_usage`(睡眠只发生这一次);之后每轮 `collect` 直接读数，绝不睡眠;
 //! - 每轮部分刷新:cpu_usage + memory + disks + networks + components(温度)+
-//!   全量 watched PID 一次传入 `refresh_processes(Some(&pids), true)`;
+//!   全量 watched PID 一次传入 `refresh_processes_specifics`，仅刷新 CPU / 内存;
 //!   全量 `refresh_all` 禁止 (观测开销);
-//! - 死亡判定交给 eval(快照缺失即未刷新),本层只产出 `(pid, start_time)`
-//!   匹配的进程 (身份不匹配 = PID 复用，同样视为未刷新);
+//! - 本层上报内核观测的 `(pid, start_time)`，是否复用或死亡交给 eval 判定;
 //! - 温度逐值可信过滤 -20..=150 ℃(闭边界),越界丢弃 +
 //!   [`Degradation::TemperatureImplausible`];`tdev`/`als-temp` 等已知噪声源整条跳过;
 //!   同类 Degradation 每轮最多一条。
@@ -17,7 +16,8 @@ use std::collections::HashSet;
 use std::time::SystemTime;
 
 use sysinfo::{
-    Components, Disks, MINIMUM_CPU_UPDATE_INTERVAL, Networks, Pid, ProcessesToUpdate, System,
+    Components, Disks, MINIMUM_CPU_UPDATE_INTERVAL, Networks, Pid, ProcessRefreshKind,
+    ProcessesToUpdate, System,
 };
 
 use crate::collect::{CollectOutput, Collector};
@@ -235,9 +235,20 @@ impl Collector for SysCollector {
                 pids.push(pid);
             }
         }
-        let refreshed = self
-            .system
-            .refresh_processes(ProcessesToUpdate::Some(&pids), true);
+        // sysinfo 的默认进程刷新还会读取可执行文件、磁盘 I/O 和 Linux 线程。
+        // ProcessSnapshot 不使用这些字段，空清单也无需遍历系统进程表。
+        let refreshed = if pids.is_empty() {
+            0
+        } else {
+            self.system.refresh_processes_specifics(
+                ProcessesToUpdate::Some(&pids),
+                true,
+                ProcessRefreshKind::nothing()
+                    .without_tasks()
+                    .with_cpu()
+                    .with_memory(),
+            )
+        };
         tracing::debug!(refreshed, requested = pids.len(), "partial process refresh");
 
         // 对本轮刷新到的 watched PID 产出快照，**上报观测身份**(内核记账的
@@ -371,13 +382,11 @@ mod tests {
     fn collect_refreshes_watched_process_by_identity() {
         let mut collector = SysCollector::new().expect("collector init");
         let my_pid = std::process::id();
-        // 先探测自身启动时间，构造合法身份 (测试进程必然存活，确定性成立)。
+        // 独立参考采集，避免预热被测采集器，覆盖首次部分刷新。
         let self_pid = Pid::from_u32(my_pid);
-        collector
-            .system
-            .refresh_processes(ProcessesToUpdate::Some(&[self_pid]), false);
-        let start_time = collector
-            .system
+        let mut reference = System::new().unwrap();
+        reference.refresh_processes(ProcessesToUpdate::Some(&[self_pid]), false);
+        let start_time = reference
             .processes()
             .get(&self_pid)
             .expect("self process must be visible after refresh")

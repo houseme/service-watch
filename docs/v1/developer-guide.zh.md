@@ -211,9 +211,9 @@ journal 与 webhook 共用此结构(serde 序列化)。
 ## 6. 采集层(collect)
 
 - `Collector` 是**同步 trait**(实现独占 `sysinfo::System`,由专用阻塞线程单线程驱动);`create_collector()` 初始化失败降级 `StubCollector`(携带 `Degradation::CollectorInit`)。
-- **sysinfo 0.40 API 锚点**(DESIGN §6.1):`System::new() -> Result`、`global_cpu_usage()`、`Component::temperature() -> Option<f32>`、`refresh_processes(ProcessesToUpdate::Some(&pids), true) -> usize`、`Process::start_time() -> u64`。禁用 `refresh_all`。
+- **sysinfo 0.40 API 锚点**(DESIGN §6.1):`System::new() -> Result`、`global_cpu_usage()`、`Component::temperature() -> Option<f32>`、`refresh_processes_specifics(ProcessesToUpdate::Some(&pids), true, kind) -> usize`、`Process::start_time() -> u64`。禁用 `refresh_all`。
 - **CPU 首采**:构造期隔 `MINIMUM_CPU_UPDATE_INTERVAL`(Apple 平台 200ms)双采样;此后绝不睡眠;首 tick 数据不可用 → `None` + `Degradation::CpuFirstSample`。
-- **部分刷新协议(强制)**:每轮由 eval 提供**全部** watched PID;一次 `refresh_processes(..., remove_dead_processes=true)`;死亡判定 = `(pid, start_time)` 不复存在;查不到 PID ≠ 死亡确认(需连续 `confirmations`)。
+- **部分刷新协议(强制)**:每轮由 eval 提供**全部** watched PID;无 PID 时跳过，否则一次刷新 CPU 与内存，不枚举线程;死亡判定 = `(pid, start_time)` 不复存在;查不到 PID ≠ 死亡确认(需连续 `confirmations`)。
 - **温度可信过滤**:-20..=150 ℃ 之外丢弃 + `Degradation::TemperatureImplausible`(macOS 实测有 -9201 ℃ 级垃圾值);label 含 `tdev`/`als-temp` 等噪声源跳过。
 - **深度采集**(`collect-deep-hardware`):`DeepCollector` 包装基础采集器。Linux 只读 `/sys/class/hwmon` 的 `fanN_input`(RPM)/`inN_input`(mV→V),尊重 enable/fault 属性;macOS 经 IOKit 只读 AppleSMC 固定候选键,按 SMC 类型解码,电压可信界 ±100 V;每传感器保留 `Option<f32>`,故障/禁用/权限/无效值均机读降级;Windows 返回 unsupported 降级。0 RPM 是有效值。
 

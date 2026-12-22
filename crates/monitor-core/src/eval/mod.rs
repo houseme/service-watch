@@ -61,11 +61,8 @@
 //! 与 `snapshot_rx.changed()` Err 都不算停机信号，仅停用对应 select 分支;停机由
 //! runtime abort 本任务完成 (DESIGN §2.2:runtime 负责装配与停机顺序)。
 //!
-//! abort 会 detach 全部在途 probe / activate 钩子任务(JoinHandle 随任务整体
-//! Drop = detach;reload 删除路径有显式 abort,停机路径没有)。尾巴有界:两类
-//! 任务都受各自 `timeout` 约束,结果无人消费;仅 activate 钩子的子命令进程可能
-//! 短暂存活到进程退出(`process::exit` 不执行 Drop,`kill_on_drop` 不触发)。
-//! 如实记录为可接受尾巴 (第十九轮评审 P3)。
+//! 调度器丢弃时取消在途 probe 和一次性 activate 钩子。取消请求在任务
+//! 下次调度时生效，不等待退出，也不触及受监管的服务进程。
 
 pub mod check;
 pub mod incident;
@@ -145,6 +142,7 @@ pub struct SchedulerHandles {
 /// (见模块 doc「停机语义」)。
 pub async fn run(cfg: Config, mut h: SchedulerHandles) -> Result<()> {
     let mut sched = Scheduler::build(&cfg);
+    drop(cfg);
 
     // 冷启动 + journal 重放接线 (F7/§8.7 最小实现):恢复 Fatal 闩锁与预算窗口;
     // Fatal 目标跳过冷启动 spawn(agent 重启不得越权复活已被人工闩锁的目标)。
@@ -152,8 +150,8 @@ pub async fn run(cfg: Config, mut h: SchedulerHandles) -> Result<()> {
     // 崩溃启动事务的未决意图经 [`Scheduler::reconcile_spawn_intent`] 对账。
     let now = Instant::now();
     let now_wall = SystemTime::now();
-    // 启动路径仅一次：克隆重放状态，避免与 &mut h 借用冲突。
-    let replayed = h.replayed.clone();
+    // 仅冷启动需要，避免整份重放状态被复制并驻留到调度循环结束。
+    let replayed = std::mem::take(&mut h.replayed);
     for sidx in 0..sched.svcs.len() {
         sched
             .cold_start(sidx, &replayed, now, now_wall, &mut h)
@@ -164,6 +162,7 @@ pub async fn run(cfg: Config, mut h: SchedulerHandles) -> Result<()> {
     // 的 incident 注入引擎并为每起产出一条重通知 (走既有 AlertQueue 链路);
     // 空表零行为变化 (向后兼容)。
     sched.restore_incidents(&replayed, now, now_wall, &mut h);
+    drop(replayed);
 
     let mut control_open = true;
     let mut snapshot_open = true;
@@ -351,6 +350,22 @@ struct Scheduler {
     maintenance_in_window: std::collections::HashMap<usize, bool>,
 }
 
+impl Drop for Scheduler {
+    fn drop(&mut self) {
+        // Dropping a JoinHandle alone would detach the task on an embedded runtime.
+        for check in &self.checks {
+            if let Some(probe) = &check.in_flight {
+                probe.abort();
+            }
+        }
+        for service in &self.svcs {
+            if let Some(hook) = &service.activate {
+                hook.abort();
+            }
+        }
+    }
+}
+
 /// process 检查的一次身份解析结果 (全部 owned，探测任务内无共享借用)。
 #[derive(Default)]
 struct ResolvedProbe {
@@ -475,7 +490,7 @@ impl Scheduler {
             success_threshold: cfg.alert.success_threshold,
         };
 
-        let mut svcs: Vec<SvcRt> = cfg
+        let svcs: Vec<SvcRt> = cfg
             .services
             .iter()
             .map(|s| {
@@ -509,13 +524,8 @@ impl Scheduler {
             .checks
             .iter()
             .map(|c| CheckRt {
-                bound_service: match &c.kind {
-                    CheckKindCfg::Process { process, .. } => svcs
-                        .iter()
-                        .position(|s| target_name_matches(&s.cfg.name, process)),
-                    _ => None,
-                },
-                bound_watch: None, // build 末段回填 (需 watches 先构建)
+                bound_service: None,
+                bound_watch: None,
                 cfg: c.clone(),
                 state: CheckStateMachine::new(thresholds),
                 next_due: Instant::now(),
@@ -526,13 +536,6 @@ impl Scheduler {
                 last_transition_wall: None,
             })
             .collect();
-
-        // 绑定回填 (服务 → 其名下检查)。
-        for (i, c) in checks.iter().enumerate() {
-            if let Some(s) = c.bound_service {
-                svcs[s].checks.push(i);
-            }
-        }
 
         let watches: Vec<WatchRt> = cfg
             .watches
@@ -546,37 +549,7 @@ impl Scheduler {
             })
             .collect();
 
-        // process 检查绑定 watch(未被服务绑定的):按名称尾匹配或 "pid:N" 匹配。
-        // 双向回填 (SRE 评审 P1:bound_watch 此前恒 None,labels/去重/Reset 全部失效)。
-        let mut watches = watches;
-        let mut check_watch: Vec<Option<usize>> = vec![None; checks.len()];
-        for (i, c) in checks.iter().enumerate() {
-            if c.bound_service.is_some() {
-                continue;
-            }
-            if let CheckKindCfg::Process { process, .. } = &c.cfg.kind {
-                let widx = watches.iter().position(|w| {
-                    target_name_matches(&w.name, process)
-                        || w.identity.is_some_and(|ident| {
-                            process.strip_prefix("pid:") == Some(&ident.pid.0.to_string())
-                        })
-                });
-                if let Some(widx) = widx {
-                    watches[widx].checks.push(i);
-                    check_watch[i] = Some(widx);
-                }
-            }
-        }
-        let checks: Vec<CheckRt> = checks
-            .into_iter()
-            .enumerate()
-            .map(|(i, mut c)| {
-                c.bound_watch = check_watch[i];
-                c
-            })
-            .collect();
-
-        Scheduler {
+        let mut sched = Scheduler {
             checks,
             svcs,
             watches,
@@ -602,7 +575,9 @@ impl Scheduler {
             silences: std::collections::HashMap::new(),
             maintenance: maintenance::MaintenanceWindow::from_cfgs(&cfg.maintenance),
             maintenance_in_window: std::collections::HashMap::new(),
-        }
+        };
+        sched.rebind();
+        sched
     }
 
     // -----------------------------------------------------------------
@@ -851,7 +826,8 @@ impl Scheduler {
         //    与配置校验 duration ≥ 60s 匹配，边沿不丢)。
         self.update_maintenance_edges(now_wall, h);
         // 只克隆 Arc(采集快照整体不可变);Ref 立即释放，无跨 await 借用。
-        let snap: Arc<CollectOutput> = h.snapshot_rx.borrow().clone();
+        // 已被本轮消费的快照不要在下一轮 changed() 再次唤醒调度器。
+        let snap: Arc<CollectOutput> = h.snapshot_rx.borrow_and_update().clone();
 
         // 0-)pidfile 周期重读 (每 30 tick ≈ 30s):目标重启换 pid 后监控跟随。
         // 仅无显式 pid 配置的 watch;pid 变化 → 身份重置为 (新 pid, 0),观测身份
@@ -985,8 +961,8 @@ impl Scheduler {
                 }
             }
 
-            let check_cfg = self.checks[idx].cfg.clone();
-            if matches!(check_cfg.kind, CheckKindCfg::Process { .. }) {
+            let is_process = matches!(self.checks[idx].cfg.kind, CheckKindCfg::Process { .. });
+            if is_process {
                 let stale = now_mono.saturating_duration_since(snap.collected_at)
                     > self.collect_interval.saturating_mul(2).max(MAX_TICK);
                 if stale || self.checks[idx].last_process_sample == Some(snap.collected_at) {
@@ -994,29 +970,35 @@ impl Scheduler {
                     continue;
                 }
             }
+            let check_cfg = self.checks[idx].cfg.clone();
             let resolved = match &check_cfg.kind {
                 CheckKindCfg::Process { process, .. } => {
                     self.resolve_process_target(process, &snap, h)
                 }
                 _ => ResolvedProbe::default(),
             };
-            let process_data_available = !matches!(check_cfg.kind, CheckKindCfg::Process { .. })
+            let process_data_available = !is_process
                 || (!snap.hardware.degradations.iter().any(|d| {
                     matches!(d, crate::model::snapshot::Degradation::CollectorInit { .. })
                 }) && !(resolved.snapshot.is_none()
                     && self.checks[idx]
                         .bound_service
                         .is_some_and(|sidx| h.pm.is_running(&self.svcs[sidx].cfg.name))));
-            if process_data_available && matches!(check_cfg.kind, CheckKindCfg::Process { .. }) {
+            if process_data_available && is_process {
                 self.checks[idx].last_process_sample = Some(snap.collected_at);
             }
+            #[cfg(feature = "probe-http")]
+            let http = match &check_cfg.kind {
+                CheckKindCfg::Http { .. } => self.http_for_probe(),
+                _ => None,
+            };
             let job = ProbeJob {
                 process_data_available,
                 check: check_cfg,
                 snapshot: resolved.snapshot,
                 expected: resolved.expected,
                 #[cfg(feature = "probe-http")]
-                http: self.http_for_probe(),
+                http,
             };
             self.checks[idx].executed += 1;
             self.checks[idx].in_flight = Some(tokio::spawn(job.run()));
@@ -2544,7 +2526,8 @@ impl Scheduler {
     /// 拓扑 diff 与状态迁移，任何失败路径都保持旧配置完整生效 (绝不半应用)。
     ///
     /// 语义边界 (任务约定，详见 [`reload`] 模块 doc):
-    /// - checks:同 name 保留状态机水位 (连续计数/级别),仅替换 cfg;删除 →
+    /// - checks:同 name 保留状态机水位 (连续计数/级别) 和调度时刻，丢弃
+    ///   旧配置或旧绑定下尚未收割的结果;删除 →
     ///   移除 (abort 在途探测)+ `tracker.clear` + 审计;绑定目标漂移的保留
     ///   check 清旧 (target, check) incident;
     /// - services:command/args/workdir/env 任一变更 → 删 + 增 (重启生效，journal
@@ -2615,20 +2598,23 @@ impl Scheduler {
         // ---- checks:同 name 保留水位，新增全新，删除清除 incident ----
         let mut new_checks: Vec<CheckRt> = Vec::with_capacity(new.checks.len());
         // 保留条目的旧标签 (绑定目标可能随 kind/process 变化;漂移时清旧 incident)。
-        let mut kept_old_labels: Vec<(String, (String, String))> = Vec::new();
+        let mut kept_old_labels = Vec::with_capacity(new.checks.len());
         for cfg in &new.checks {
             match old_checks.iter().position(|c| c.cfg.name == cfg.name) {
                 Some(pos) => {
                     let mut rt = old_checks.remove(pos);
-                    if diff.changed_checks.iter().any(|n| n == &cfg.name) {
+                    let changed = diff.changed_checks.contains(&cfg.name);
+                    if changed {
                         tracing::info!(
                             check = %cfg.name,
                             "check reconfigured by reload; state watermarks preserved"
                         );
                     }
                     kept_old_labels.push((
-                        cfg.name.clone(),
+                        new_checks.len(),
                         old_check_label(&rt, &old_svcs, &old_watches),
+                        (rt.bound_service.is_some(), rt.bound_watch.is_some()),
+                        changed,
                     ));
                     rt.cfg = cfg.clone();
                     new_checks.push(rt);
@@ -2799,18 +2785,30 @@ impl Scheduler {
         self.svcs = new_svcs;
         self.checks = new_checks;
         self.rebind();
-        for (name, old_label) in &kept_old_labels {
-            if let Some(i) = self.checks.iter().position(|c| c.cfg.name == *name) {
-                let new_label = self.labels(i);
-                if new_label != *old_label {
-                    tracing::info!(
-                        check = %name,
-                        old_target = %old_label.0,
-                        new_target = %new_label.0,
-                        "check target binding changed by reload; clearing stale incident"
-                    );
-                    self.tracker.clear(&old_label.0, &old_label.1);
-                }
+        for (i, old_label, old_binding, changed) in kept_old_labels {
+            let new_label = self.labels(i);
+            let rt = &mut self.checks[i];
+            let rebound = new_label != old_label
+                || old_binding != (rt.bound_service.is_some(), rt.bound_watch.is_some());
+            if new_label != old_label {
+                tracing::info!(
+                    check = %rt.cfg.name,
+                    old_target = %old_label.0,
+                    new_target = %new_label.0,
+                    "check target binding changed by reload; clearing stale incident"
+                );
+                self.tracker.clear(&old_label.0, &old_label.1);
+            }
+            // A finished but unharvested job is stale too. Never feed a result
+            // taken under the old definition into the new target's recovery FSM.
+            if (rebound
+                || changed
+                || (old_binding.0 && diff.changed_services.contains(&old_label.0))
+                || (old_binding.1 && diff.changed_watches.contains(&old_label.0)))
+                && let Some(job) = rt.in_flight.take()
+            {
+                job.abort();
+                rt.skipped += 1;
             }
         }
 
@@ -3006,8 +3004,7 @@ impl Scheduler {
         }
     }
 
-    /// 重建全部绑定关系 (check ↔ service / check ↔ watch;reload 拓扑变更后
-    /// 调用)。逻辑与 [`Scheduler::build`] 的绑定段一致，幂等 (全量重算)。
+    /// 启动与热重载统一重建绑定关系 (check ↔ service / check ↔ watch)。
     fn rebind(&mut self) {
         // check → service(process 检查按名称尾匹配)。
         for c in &mut self.checks {
@@ -3307,6 +3304,7 @@ impl Scheduler {
     /// 同构,提取单一实现。
     fn aggregate_checks(
         &self,
+        target: &str,
         idxs: &[usize],
         mut health: HealthLevel,
     ) -> (
@@ -3323,8 +3321,9 @@ impl Scheduler {
             if lvl.rank() > health.rank() {
                 health = lvl;
             }
-            let (t, c) = self.labels(i);
-            if let Some(l) = self.tracker.incident_level(&t, &c)
+            if let Some(l) = self
+                .tracker
+                .incident_level(target, &self.checks[i].cfg.name)
                 && incident.is_none_or(|cur| l.rank() > cur.rank())
             {
                 incident = Some(l);
@@ -3348,7 +3347,7 @@ impl Scheduler {
             if c.bound_service.is_some() || c.bound_watch.is_some() {
                 continue; // 归入服务 / watch target
             }
-            let name = c.cfg.name.clone();
+            let name = &c.cfg.name;
             targets.push(TargetStatus {
                 name: name.clone(),
                 mode: TargetMode::Check,
@@ -3356,7 +3355,7 @@ impl Scheduler {
                 recovery: None,
                 checks: vec![name.clone()],
                 identity: None,
-                incident: self.tracker.incident_level(&name, &name),
+                incident: self.tracker.incident_level(name, name),
                 restarts_in_window: 0,
                 last_transition: c.last_transition_wall,
             });
@@ -3373,7 +3372,7 @@ impl Scheduler {
                 HealthLevel::Ok
             };
             let (mut health, incident, last_transition, check_names) =
-                self.aggregate_checks(&s.checks, initial);
+                self.aggregate_checks(&s.cfg.name, &s.checks, initial);
             if s.fsm.is_fatal() {
                 health = HealthLevel::Critical;
             }
@@ -3411,7 +3410,7 @@ impl Scheduler {
             // 绑定检查聚合到 watch 条目 (评审 P2:否则 watch 恒 Ok 而同名 check
             // 独立报 Critical，运维视角自相矛盾)。
             let (health, incident, last_transition, check_names) =
-                self.aggregate_checks(&w.checks, HealthLevel::Ok);
+                self.aggregate_checks(&w.name, &w.checks, HealthLevel::Ok);
             targets.push(TargetStatus {
                 name: w.name.clone(),
                 mode: TargetMode::Attach,
@@ -4920,6 +4919,61 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn reload_discards_unharvested_result_only_when_check_changes() {
+        let mut cfg = reload_test_cfg();
+        let (mut h, _jr, _sr, _mr) = reload_handles();
+        let mut sched = Scheduler::build(&cfg);
+        let old_job = tokio::spawn(async {
+            ProbeResult::Fail {
+                reason: "old endpoint".into(),
+                observed: None,
+            }
+        });
+        while !old_job.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        sched.checks[0].in_flight = Some(old_job);
+        let now = Instant::now();
+        sched
+            .apply_reload(cfg.clone(), &mut h, now, SystemTime::now())
+            .await
+            .unwrap();
+        assert!(sched.checks[0].in_flight.is_some());
+        cfg.checks[0].kind = CheckKindCfg::Tcp {
+            addr: "127.0.0.1:5678".parse().unwrap(),
+        };
+        sched
+            .apply_reload(cfg, &mut h, now, SystemTime::now())
+            .await
+            .unwrap();
+        assert!(sched.checks[0].in_flight.is_none());
+        assert_eq!(sched.checks[0].skipped, 1);
+        assert_eq!(sched.checks[0].state.level(), HealthLevel::Ok);
+    }
+
+    #[tokio::test]
+    async fn dropping_scheduler_cancels_probes_and_activation_hooks() {
+        let mut sched = Scheduler::build(&reload_test_cfg());
+        let (probe, probe_closed) = tokio::sync::oneshot::channel::<()>();
+        let (hook, hook_closed) = tokio::sync::oneshot::channel::<()>();
+        sched.checks[0].in_flight = Some(tokio::spawn(async move {
+            let _probe = probe;
+            std::future::pending().await
+        }));
+        sched.svcs[0].activate = Some(tokio::spawn(async move {
+            let _hook = hook;
+            std::future::pending().await
+        }));
+        drop(sched);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            assert!(probe_closed.await.is_err());
+            assert!(hook_closed.await.is_err());
+        })
+        .await
+        .expect("detached tasks still own their resources");
+    }
+
     /// 参数变更 (interval):保留状态机水位 (级别 + 连续计数 + 调度时刻),
     /// 仅替换 cfg;active_cfg 同步更新 (下次 diff 的 old 侧)。
     #[tokio::test]
@@ -5608,6 +5662,9 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(sched.checks[0].executed, 1);
+        assert!(!h.snapshot_rx.has_changed().unwrap());
+        #[cfg(feature = "probe-http")]
+        assert!(sched.http.is_none(), "process probes need no HTTP client");
         assert_eq!(sched.checks[0].state.level(), HealthLevel::Warning);
         assert!(
             h.watched

@@ -177,9 +177,7 @@ pub async fn run_with_config(cfg: Config, config_path: Option<PathBuf>) -> Resul
     // ---- 准备:data_dir + journal 重放与可持久化预检 ----
     std::fs::create_dir_all(&cfg.agent.data_dir)?;
     let journal_path = cfg.agent.data_dir.join("journal.jsonl");
-    // Round-19 review P3: replay reads both generations fully into memory
-    // (each up to journal_max_size; unbounded when rotation is disabled) —
-    // keep it off the async worker like open_writer below.
+    // Both generations are streamed, but replay can still block on file I/O.
     let replay_path = journal_path.clone();
     let replayed = tokio::task::spawn_blocking(move || journal::replay_checked(&replay_path))
         .await
@@ -221,7 +219,7 @@ pub async fn run_with_config(cfg: Config, config_path: Option<PathBuf>) -> Resul
 
     // ---- collect 线程 (阻塞;快照经 watch 广播)----
     let (snapshot_rx, collect_thread) =
-        collect_loop(cfg.clone(), shutdown_flag.clone(), watched.clone());
+        collect_loop(cfg.collect.interval, shutdown_flag.clone(), watched.clone());
 
     // ---- journal 写任务 ----
     // F24:轮转阈值从 `agent.journal_max_size` 传入 (0 = 完全禁用轮转);
@@ -619,10 +617,10 @@ pub async fn run_with_config(cfg: Config, config_path: Option<PathBuf>) -> Resul
 /// 循环:collect → watch 发送 → 按 collect.interval 睡眠;shutdown 置位即退出。
 ///
 /// watched 集合由 eval 每轮全量写入 (`SchedulerHandles.watched`,与采集线程
-/// 共享 `Arc<Mutex<Vec<_>>>`;锁内仅 Vec 克隆，中毒按空集恢复),本线程每轮读取
+/// 共享 `Arc<Mutex<Vec<_>>>`;锁内仅复制身份，中毒时取回现有数据),本线程每轮读取
 /// 后做部分刷新 —— 进程级 liveness 因此有快照证据，配合亲生退出事件双通道判定。
 pub(crate) fn collect_loop(
-    cfg: Config,
+    interval: Duration,
     shutdown: Arc<AtomicBool>,
     watched: Arc<std::sync::Mutex<Vec<crate::model::ids::ProcessIdentity>>>,
 ) -> (
@@ -633,23 +631,19 @@ pub(crate) fn collect_loop(
     let initial: Arc<CollectOutput> =
         Arc::new(StubCollector::failed("collect thread warming up".into()).collect(&[]));
     let (tx, rx) = watch::channel(initial);
-    let interval = cfg.collect.interval;
-
     let spawned = std::thread::Builder::new()
         .name("monitor-collect".into())
         .spawn(move || {
             let mut collector = safe_create_collector();
             let mut retry_at = None;
+            let mut watched_list = Vec::new();
             std::thread::park_timeout(Duration::from_millis(250));
             loop {
                 if shutdown.load(Ordering::Relaxed) {
                     tracing::debug!("collect thread exiting (shutdown observed)");
                     break;
                 }
-                let watched_list = match watched.lock() {
-                    Ok(guard) => guard.clone(),
-                    Err(poisoned) => poisoned.into_inner().clone(),
-                };
+                watched_list.clone_from(&watched.lock().unwrap_or_else(|e| e.into_inner()));
                 let out = Arc::new(collect_with_retry(
                     &mut collector,
                     &mut retry_at,
@@ -657,8 +651,10 @@ pub(crate) fn collect_loop(
                     Instant::now(),
                     safe_create_collector,
                 ));
-                // 无接收者 (eval 已终止) 时发送失败 —— 忽略，线程由 shutdown 收尾。
-                let _ = tx.send(out);
+                // 最后一个接收端消失后无法重新订阅，宿主取消 run 时也要收尾。
+                if tx.send(out).is_err() {
+                    break;
+                }
                 std::thread::park_timeout(interval);
             }
         });
