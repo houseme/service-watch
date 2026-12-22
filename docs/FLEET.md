@@ -82,6 +82,7 @@ cargo build --release --locked -p monitor-agent --bin monitor-server --no-defaul
 - Server 启用用户认证时，在窗口中输入 Server 用户令牌，或在启动前提供 `SERVICE_WATCH_SERVER_TOKEN` 环境变量。建议使用 viewer 角色，不要使用 Agent 的控制令牌。查看器只接受回环 IP，禁用代理和重定向。
 - 每 5 秒自动读取节点、事件、所选节点详情及历史。点击状态卡筛选，输入节点名或分组搜索，点击节点切换右侧详情。右栏可滚动查看最近事件、目标健康和磁盘空间。
 - CPU 或严重检查数趋势展示最近 48 个样本。推送节点只提供运行指标。历史查询失败时仍保留可用的实时数据，断连时提示数据可能过期，认证失效时清空已显示的快照。
+- 桌面端只请求最近 12 条事件和 48 条采样。旧版 Server 对 limit 返回 400 时，查看器会去掉该参数重试一次；鉴权失败时立即清空数据。
 - 原生窗口只读。重启、配置切换和升级等写操作继续在已有 Web 看板或管理 API 中完成。
 
 ## 本机只读联调
@@ -152,8 +153,8 @@ token_env = "ORDERS_01_AGENT_TOKEN"
 | GET /v1/session | 当前用户的 name 和 role。未配置用户时，name 为 null，role 为 viewer |
 | GET /v1/nodes | 节点摘要、最近成功时间、连接状态及错误类别。managed、builtin_updater 和 push 分别标识可管理节点、内置升级器和推送模式 |
 | GET /v1/nodes/{name} | 最近一次成功的 overview 或 pushed、最近成功时间及当前错误。未知节点返回 404 |
-| GET /v1/nodes/{name}/history | 按时间顺序读取样本，数据库模式支持 before_id 翻页 |
-| GET /v1/events | 最近的节点连接和告警计数变化 |
+| GET /v1/nodes/{name}/history | limit 取 1 至 720，默认 720。数据库模式支持 before_id 翻页 |
+| GET /v1/events | limit 取 1 至 1024，默认 1024，返回最近的连接和告警计数变化 |
 | GET /v1/versions | 已登记的配置版本名和外部适配器版本名，不返回本机路径 |
 | POST /v1/heartbeat/{name} | 接收 Agent 签名指标，成功返回 204 |
 | POST /v1/actions | 按角色和节点授权执行批次，逐项检查结果 |
@@ -254,6 +255,8 @@ curl --fail-with-body -H "Authorization: Bearer $SW_OPERATOR_TOKEN" \
 - 每批 1 至 32 个不同节点，整批先校验再串行执行。并发批次返回 409。审计先写意图并同步落盘，再按节点写结果。审计写失败返回 503，已执行的动作不会撤销。客户端断开后已接收的任务仍可继续。queued 只表示 Agent 已入队，unknown 表示请求结果未知。请核对状态和 Agent 日志后再决定是否重试。
 
 ## 事件与历史存储
+
+事件与历史查询均可传 `?limit=N`，只取最新 N 条，按旧到新返回。超出各自范围返回 400。数据库查询同时提供 before_id 时先排除该 ID 及更新的记录，再截取最新 N 条。
 
 `GET /v1/events` 按时间顺序返回最近 1024 条连接状态、严重检查数和 Fatal 数变化，供看板显示。计数相同的不同故障需要查看 Agent 明细。事件保存在内存，告警通知及重试继续由 Agent 负责。
 

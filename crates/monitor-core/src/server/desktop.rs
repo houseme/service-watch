@@ -106,25 +106,49 @@ enum Failure {
 }
 type Response<T> = std::result::Result<T, Failure>;
 type Update = (u64, Response<Data>);
+const RECENT_EVENTS: usize = 12;
+const CHART_SAMPLES: usize = 48;
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 async fn read<T: DeserializeOwned>(
     client: &reqwest::Client,
     url: &str,
     token: &str,
 ) -> Response<T> {
-    let mut request = client.get(url);
-    if !token.is_empty() {
-        request = request.bearer_auth(token)
+    let request = |endpoint: &str| {
+        let req = client.get(endpoint);
+        if token.is_empty() {
+            req
+        } else {
+            req.bearer_auth(token)
+        }
+    };
+    let mut response = request(url)
+        .send()
+        .await
+        .map_err(|_| Failure::Unavailable)?;
+    // Older Servers reject unknown history parameters. Retry only on 400,
+    // never on credential failure, timeout or archive unavailability.
+    if response.status() == reqwest::StatusCode::BAD_REQUEST
+        && let Some((base, _)) = url.split_once("?limit=")
+    {
+        response = request(base)
+            .send()
+            .await
+            .map_err(|_| Failure::Unavailable)?;
     }
-    let mut response = request.send().await.map_err(|_| Failure::Unavailable)?;
     match response.status().as_u16() {
         200 => {}
         401 | 403 => return Err(Failure::Unauthorized),
         _ => return Err(Failure::Unavailable),
     }
-    let mut bytes = Vec::new();
+    let length = response.content_length().unwrap_or_default();
+    if length > MAX_RESPONSE_BYTES as u64 {
+        return Err(Failure::Unavailable);
+    }
+    let mut bytes = Vec::with_capacity(length as usize);
     while let Some(chunk) = response.chunk().await.map_err(|_| Failure::Unavailable)? {
-        if bytes.len() + chunk.len() > 4 * 1024 * 1024 {
+        if bytes.len() + chunk.len() > MAX_RESPONSE_BYTES {
             return Err(Failure::Unavailable);
         }
         bytes.extend_from_slice(&chunk);
@@ -139,6 +163,15 @@ fn optional<T>(value: Response<T>) -> Response<Option<T>> {
         Err(e) => Err(e),
     }
 }
+// Node names and groups are ASCII by the Server's inventory validation.
+fn contains_query(field: &str, query: &str) -> bool {
+    query.is_empty()
+        || field
+            .as_bytes()
+            .windows(query.len())
+            .any(|s| s.eq_ignore_ascii_case(query.as_bytes()))
+}
+
 fn priority(n: &Node) -> u8 {
     if n.state == "offline" {
         0
@@ -152,14 +185,12 @@ fn priority(n: &Node) -> u8 {
 }
 async fn snapshot(client: &reqwest::Client, address: SocketAddr, q: &Query) -> Response<Data> {
     let base = format!("http://{address}/v1");
-    let events_url = format!("{base}/events");
+    let events_url = format!("{base}/events?limit={RECENT_EVENTS}");
     let nodes_url = format!("{base}/nodes");
-    let (nodes, events) = tokio::join!(
-        read::<Vec<Node>>(client, &nodes_url, &q.token),
-        read(client, &events_url, &q.token)
-    );
-    let mut nodes = nodes?;
-    let events = optional(events)?;
+    let (mut nodes, events) =
+        tokio::try_join!(read::<Vec<Node>>(client, &nodes_url, &q.token), async {
+            optional(read(client, &events_url, &q.token).await)
+        })?;
     nodes.sort_by_key(priority);
     let selected = q
         .selected
@@ -178,12 +209,11 @@ async fn snapshot(client: &reqwest::Client, address: SocketAddr, q: &Query) -> R
             return Err(Failure::Unavailable);
         }
         let detail_url = format!("{nodes_url}/{name}");
-        let history_url = format!("{detail_url}/history");
-        let (detail, history) = tokio::join!(
-            read(client, &detail_url, &q.token),
-            read(client, &history_url, &q.token)
-        );
-        (optional(detail)?, optional(history)?)
+        let history_url = format!("{detail_url}/history?limit={CHART_SAMPLES}");
+        tokio::try_join!(
+            async { optional(read(client, &detail_url, &q.token).await) },
+            async { optional(read(client, &history_url, &q.token).await) }
+        )?
     } else {
         (None, None)
     };
@@ -426,7 +456,7 @@ fn details(data: &Data) -> Div {
             ));
     }
     if let Some(samples) = &data.history {
-        let recent = &samples[samples.len().saturating_sub(48)..];
+        let recent = &samples[samples.len().saturating_sub(CHART_SAMPLES)..];
         if !recent.is_empty() {
             let host = recent.iter().any(|s| s.cpu_percent.is_some());
             let max = recent.iter().map(|s| s.critical).max().unwrap_or(0).max(1);
@@ -591,13 +621,12 @@ impl Render for Dashboard {
             );
         }
         root = root.child(cards);
-        let query = self.search.read(cx).value().trim().to_ascii_lowercase();
+        let search = self.search.read(cx).value();
+        let query = search.trim();
         let mut rows = v_flex().id("nodes").flex_1().overflow_y_scroll().gap_1();
         let mut count = 0;
         for (i, n) in data.nodes.iter().enumerate() {
-            if !(n.name.to_ascii_lowercase().contains(&query)
-                || n.group.to_ascii_lowercase().contains(&query))
-            {
+            if !contains_query(&n.name, query) && !contains_query(&n.group, query) {
                 continue;
             }
             if !match self.filter {
@@ -716,7 +745,7 @@ impl Render for Dashboard {
             if log.is_empty() {
                 events = events.child(label("暂无事件", MUTED))
             }
-            for e in log.iter().rev().take(12) {
+            for e in log.iter().rev().take(RECENT_EVENTS) {
                 let message = e.error.clone().unwrap_or_else(|| {
                     format!(
                         "严重 {} · 锁定 {}",
@@ -757,6 +786,70 @@ impl Render for Dashboard {
 mod tests {
     use super::*;
     use axum::{Json, Router, http::StatusCode, routing::get};
+
+    #[test]
+    fn search_matches_ascii_substrings_without_case_sensitivity() {
+        assert!(contains_query("orders-EAST", ""));
+        assert!(contains_query("orders-EAST", "s-ea"));
+        assert!(contains_query("orders-EAST", "EAST"));
+        assert!(!contains_query("east", "orders-east"));
+    }
+
+    #[tokio::test]
+    async fn viewer_limits_reads_and_falls_back_for_legacy_history() {
+        use axum::http::Uri;
+        let (tx, mut received) = mpsc::channel(2);
+        let app = Router::new()
+            .route("/v1/nodes", get(async || Json(serde_json::json!([
+                {"name":"edge","state":"online","group":"","push":true,"managed":false,"builtin_updater":false}
+            ]))))
+            .route("/v1/events", get(async |uri: Uri| {
+                if uri.query() != Some("limit=12") {
+                    return Err(StatusCode::UNPROCESSABLE_ENTITY);
+                }
+                Ok(Json(serde_json::json!([])))
+            }))
+            .route("/v1/nodes/edge/history", get(async move |uri: Uri| {
+                tx.send(uri.query().map(str::to_owned)).await.unwrap();
+                match uri.query() {
+                    Some("limit=48") => Err(StatusCode::BAD_REQUEST),
+                    Some(_) => Err(StatusCode::UNPROCESSABLE_ENTITY),
+                    None => Ok(Json(serde_json::json!([]))),
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let data = snapshot(&client, addr, &Query::default())
+            .await
+            .ok()
+            .unwrap();
+        assert!(data.events.is_some());
+        assert!(data.history.is_some());
+        assert_eq!(received.try_recv().unwrap().as_deref(), Some("limit=48"));
+        assert_eq!(received.try_recv().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn login_prompt_does_not_wait_for_a_stalled_events_request() {
+        let app = Router::new()
+            .route("/v1/nodes", get(async || StatusCode::UNAUTHORIZED))
+            .route(
+                "/v1/events",
+                get(async || std::future::pending::<StatusCode>().await),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            snapshot(&client, addr, &Query::default()),
+        )
+        .await;
+        assert!(matches!(result, Ok(Err(Failure::Unauthorized))));
+    }
 
     #[test]
     fn rejects_non_local_servers_before_starting_gpui() {

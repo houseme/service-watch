@@ -316,7 +316,7 @@ async fn upgrade(
             .client
             .get(source.url.as_ref().unwrap().clone())
             .bearer_auth(source.token.as_ref().unwrap());
-        async move { fetch(&request).await }
+        fetch(request)
     };
     let current =
         |data: &Overview| data.status.ready && data.agent_version.as_deref() == Some(version);

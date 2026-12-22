@@ -21,6 +21,9 @@ mod operations;
 #[cfg(feature = "postgres")]
 mod postgres;
 
+const EVENT_CAP: usize = 1024;
+const HISTORY_CAP: usize = 720;
+
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 struct Config {
@@ -100,7 +103,7 @@ pub struct Server {
     sources: BTreeMap<String, Source>,
     client: reqwest::Client,
     access: operations::Access,
-    events: Mutex<VecDeque<Event>>,
+    events: Mutex<VecDeque<Arc<Event>>>,
     #[cfg(feature = "postgres")]
     database: Option<postgres::Database>,
 }
@@ -322,7 +325,7 @@ impl Server {
                         if let Some(token) = &source.token {
                             request = request.bearer_auth(token)
                         }
-                        let result = fetch(&request).await;
+                        let result = fetch(request).await;
                         let mut r = source.reading.lock().unwrap();
                         let previous = r.health();
                         match result {
@@ -399,16 +402,16 @@ impl Server {
         if previous != current {
             let (error, critical, fatal) = current;
             let mut events = self.events.lock().unwrap();
-            if events.len() >= 1024 {
+            if events.len() >= EVENT_CAP {
                 events.pop_front();
             }
-            events.push_back(Event {
+            events.push_back(Arc::new(Event {
                 node: name.into(),
                 at,
                 error,
                 critical,
                 fatal,
-            });
+            }));
         }
         if r.error.is_some() {
             return;
@@ -428,7 +431,7 @@ impl Server {
         if let Some(db) = &self.database {
             db.enqueue(name, &sample);
         }
-        if r.history.len() >= 720 {
+        if r.history.len() >= HISTORY_CAP {
             r.history.pop_front();
         }
         r.history.push_back(sample);
@@ -476,13 +479,34 @@ async fn heartbeat(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn events(State(fleet): State<Fleet>) -> axum::response::Response {
-    Json(&*fleet.events.lock().unwrap()).into_response()
+#[derive(Deserialize)]
+struct EventsQuery {
+    limit: Option<usize>,
 }
+
+async fn events(
+    State(fleet): State<Fleet>,
+    axum::extract::Query(query): axum::extract::Query<EventsQuery>,
+) -> Result<axum::response::Response, StatusCode> {
+    let limit = query.limit.unwrap_or(EVENT_CAP);
+    if !(1..=EVENT_CAP).contains(&limit) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    // Keep JSON encoding outside the lock that pollers hold during state transitions.
+    let recent: Vec<_> = {
+        let log = fleet.events.lock().unwrap();
+        log.range(log.len().saturating_sub(limit)..)
+            .cloned()
+            .collect()
+    };
+    Ok(Json(recent.iter().map(Arc::as_ref).collect::<Vec<_>>()).into_response())
+}
+
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct HistoryQuery {
     before_id: Option<i64>,
+    limit: Option<usize>,
 }
 async fn history(
     State(fleet): State<Fleet>,
@@ -490,10 +514,14 @@ async fn history(
     axum::extract::Query(query): axum::extract::Query<HistoryQuery>,
 ) -> Result<Json<Vec<Sample>>, StatusCode> {
     let source = fleet.sources.get(&name).ok_or(StatusCode::NOT_FOUND)?;
+    let limit = query.limit.unwrap_or(HISTORY_CAP);
+    if !(1..=HISTORY_CAP).contains(&limit) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
     #[cfg(feature = "postgres")]
     if let Some(db) = &fleet.database {
         return db
-            .history(&name, query.before_id)
+            .history(&name, query.before_id, limit)
             .await
             .map(Json)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE);
@@ -501,32 +529,30 @@ async fn history(
     if query.before_id.is_some() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let samples = source
-        .reading
-        .lock()
-        .unwrap()
-        .history
-        .iter()
+    let reading = source.reading.lock().unwrap();
+    let history = &reading.history;
+    let samples = history
+        .range(history.len().saturating_sub(limit)..)
         .cloned()
         .collect();
     Ok(Json(samples))
 }
-async fn fetch(request: &reqwest::RequestBuilder) -> Result<Overview, &'static str> {
-    let mut response = request
-        .try_clone()
-        .ok_or("request")?
-        .send()
-        .await
-        .map_err(|_| "unreachable")?;
+async fn fetch(request: reqwest::RequestBuilder) -> Result<Overview, &'static str> {
+    const MAX_BYTES: usize = 1024 * 1024;
+    let mut response = request.send().await.map_err(|_| "unreachable")?;
     match response.status().as_u16() {
         200 => (),
         401 | 403 => return Err("unauthorized"),
         404 => return Err("unsupported"),
         _ => return Err("http_error"),
     }
-    let mut body = Vec::new();
+    let length = response.content_length().unwrap_or_default();
+    if length > MAX_BYTES as u64 {
+        return Err("oversized");
+    }
+    let mut body = Vec::with_capacity(length as usize);
     while let Some(chunk) = response.chunk().await.map_err(|_| "incomplete")? {
-        if body.len() + chunk.len() > 1024 * 1024 {
+        if chunk.len() > MAX_BYTES - body.len() {
             return Err("oversized");
         }
         body.extend_from_slice(&chunk);
@@ -539,11 +565,13 @@ async fn nodes(State(fleet): State<Fleet>) -> Json<Vec<Summary>> {
         fleet
             .sources
             .iter()
-            .filter(|(_, s)| s.push.is_none() || s.reading.lock().unwrap().received.is_some())
-            .map(|(name, rx)| {
+            .filter_map(|(name, rx)| {
                 let r = rx.reading.lock().unwrap();
+                if rx.push.is_some() && r.received.is_none() {
+                    return None;
+                }
                 let data = r.data.as_ref();
-                Summary {
+                Some(Summary {
                     managed: rx.managed,
                     builtin_updater: rx.updater.is_some(),
                     push: rx.push.is_some(),
@@ -568,7 +596,7 @@ async fn nodes(State(fleet): State<Fleet>) -> Json<Vec<Summary>> {
                     cpu_percent: data.and_then(|d| d.cpu_percent),
                     memory_used_bytes: data.and_then(|d| d.memory_used_bytes),
                     memory_total_bytes: data.and_then(|d| d.memory_total_bytes),
-                }
+                })
             })
             .collect(),
     )
@@ -659,6 +687,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn limits_keep_newest_entries_in_order_after_ring_wrap() {
+        let mut server = Server::from_toml("").unwrap();
+        let mut reading = Reading {
+            pushed: Some(MetricsReport::default()),
+            ..Default::default()
+        };
+        let count = EVENT_CAP as u64 + 7;
+        for i in 0..count {
+            let previous = reading.health();
+            reading.pushed.as_mut().unwrap().checks_critical = i;
+            server.record("edge", &mut reading, previous);
+        }
+        server.sources.insert(
+            "edge".into(),
+            Source {
+                group: String::new(),
+                managed: false,
+                updater: None,
+                url: None,
+                token: None,
+                push: Some("edge-key".into()),
+                reading: Mutex::new(reading),
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let task = tokio::spawn(server.serve(listener));
+        let client = reqwest::Client::new();
+        for (path, cap) in [("events", EVENT_CAP), ("nodes/edge/history", HISTORY_CAP)] {
+            for limit in [0, cap + 1] {
+                let response = client
+                    .get(format!("{base}/{path}?limit={limit}"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            }
+            for (query, expected) in [("", cap), ("?limit=2", 2)] {
+                let rows: Vec<serde_json::Value> = client
+                    .get(format!("{base}/{path}{query}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert_eq!(rows.len(), expected);
+                assert_eq!(rows[0]["critical"], count - expected as u64);
+                assert_eq!(rows[expected - 1]["critical"], count - 1);
+            }
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn failures_are_classified_and_body_is_bounded() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -675,7 +758,7 @@ mod tests {
             ("old", "unsupported"),
         ] {
             assert_eq!(
-                fetch(&client.get(format!("{url}/{path}"))).await.err(),
+                fetch(client.get(format!("{url}/{path}"))).await.err(),
                 Some(error)
             );
         }
