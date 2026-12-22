@@ -80,80 +80,60 @@ pub async fn run_history_writer_with_limit(
             return;
         }
     };
-    let mut write_failures: u64 = 0;
-    let mut rotation_failures: u64 = 0;
-
-    // F39 取舍：首样本照写 (不去重) —— watch 当前值先落一行，重启追加不截断，
-    // 历史跨重启连续 (可能是一行全零默认报告，如实记录)。
-    let initial = metrics_rx.borrow_and_update().clone();
-    file = match write_and_maybe_rotate(
-        file,
-        &path,
-        &initial,
-        max_size,
-        &mut write_failures,
-        &mut rotation_failures,
-    ) {
-        Some(f) => f,
-        None => return, // 路径故障 (内部已 ERROR)
-    };
+    let mut buffer = SampleBuffer::default();
+    let mut write_failures = 0u64;
+    let mut rotation_failures = 0u64;
+    // 首样本照写，立即释放 watch 借用，不在 I/O 或等待时保留旧报告。
     loop {
-        // changed() Err = 全部发送端已 drop:上游终结，不可能再有新样本
-        // (对齐 AlertQueue::pop 的 sender-dropped 处理，防 Err 臂忙转)。
+        let sample = MetricsSample {
+            at: SystemTime::now(),
+            report: (**metrics_rx.borrow_and_update()).clone(),
+        };
+        if let Err(e) = buffer.append(&mut file, &sample) {
+            write_failures += 1;
+            warn_sampled(write_failures, || {
+                tracing::warn!(path = %path.display(), source = %e, "metrics history append failed; sample skipped");
+            });
+        } else if let Some(next) = maybe_rotate(file, &path, max_size, &mut rotation_failures) {
+            file = next;
+        } else {
+            return;
+        }
         if metrics_rx.changed().await.is_err() {
             return;
         }
-        let report = metrics_rx.borrow_and_update().clone();
-        file = match write_and_maybe_rotate(
-            file,
-            &path,
-            &report,
-            max_size,
-            &mut write_failures,
-            &mut rotation_failures,
-        ) {
-            Some(f) => f,
-            None => return,
-        };
     }
 }
 
-/// 写一行样本并在写后按实测尺寸轮转。返回 `None` = 句柄已不可恢复 (轮转降级
-/// 重开失败)，任务必须终止;`Some(file)` = 存活句柄 (含写失败降级继续)。
-/// 同步函数且无 await —— abort 不会落在本函数内，整行写入不被截断。
-fn write_and_maybe_rotate(
-    mut file: std::fs::File,
+#[derive(Default)]
+struct SampleBuffer {
+    line: Vec<u8>,
+    partial: bool,
+}
+
+impl SampleBuffer {
+    fn append(&mut self, writer: &mut impl Write, sample: &MetricsSample) -> std::io::Result<()> {
+        self.line.clear();
+        // write_all may have appended a prefix before returning an error.
+        // Keep the delimiter pending across repeated failures. A blank line
+        // after a zero-byte failure is harmless to line-oriented readers.
+        if self.partial {
+            self.line.push(b'\n');
+        }
+        serde_json::to_writer(&mut self.line, sample)?;
+        self.line.push(b'\n');
+        let result = writer.write_all(&self.line);
+        self.partial = result.is_err();
+        result
+    }
+}
+
+fn maybe_rotate(
+    file: std::fs::File,
     path: &Path,
-    report: &Arc<MetricsReport>,
     max_size: u64,
-    write_failures: &mut u64,
     rotation_failures: &mut u64,
 ) -> Option<std::fs::File> {
-    // 行 = /metrics/history 单样本对象;at 由 writer 盖戳 (消费时刻)。
-    let sample = MetricsSample {
-        at: SystemTime::now(),
-        report: (**report).clone(),
-    };
-    let mut line = match serde_json::to_vec(&sample) {
-        Ok(v) => v,
-        Err(e) => {
-            // 理论路径 (MetricsSample 序列化实际不触发);诚实失败面，不计轮转。
-            *write_failures += 1;
-            warn_sampled(*write_failures, || {
-                tracing::warn!(path = %path.display(), source = %e, "metrics history serialize failed; sample skipped");
-            });
-            return Some(file);
-        }
-    };
-    line.push(b'\n');
-    if let Err(e) = file.write_all(&line) {
-        *write_failures += 1;
-        warn_sampled(*write_failures, || {
-            tracing::warn!(path = %path.display(), source = %e, "metrics history write failed; keeping current file (observability outlet, best effort)");
-        });
-        // 句柄仍持有，下一轮继续写 (观测数据尽力而为，不终止任务)。
-        return Some(file);
-    }
     // 写后实测 (journal F24 同款：外部 truncate 清零后不会误轮转);0 = 禁用。
     if max_size == 0 {
         return Some(file);
@@ -255,6 +235,65 @@ fn open_history_file(path: &Path) -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run via scripts/verify-monitoring.sh bench; no I/O or timing assertions.
+    #[test]
+    #[ignore = "manual JSONL encoding benchmark"]
+    fn compare_jsonl_encoding() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let sample = MetricsSample {
+            at: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000),
+            report: MetricsReport::default(),
+        };
+        let mut buffer = SampleBuffer::default();
+        let mut out = Vec::new();
+        let mut expected = serde_json::to_vec(&sample).unwrap();
+        expected.push(b'\n');
+        buffer.append(&mut out, &sample).unwrap();
+        assert_eq!(out, expected);
+        for reuse in [false, true, true, false] {
+            let start = Instant::now();
+            for _ in 0..10_000 {
+                out.clear();
+                if reuse {
+                    buffer.append(&mut out, black_box(&sample)).unwrap();
+                } else {
+                    let mut line = serde_json::to_vec(black_box(&sample)).unwrap();
+                    line.push(b'\n');
+                    out.write_all(&line).unwrap();
+                }
+                black_box(&out);
+            }
+            eprintln!("reuse={reuse} samples=10000 elapsed={:?}", start.elapsed());
+        }
+    }
+
+    #[test]
+    fn failed_partial_append_does_not_consume_next_sample() {
+        let mut buffer = SampleBuffer::default();
+        let mut sample = MetricsSample {
+            at: SystemTime::UNIX_EPOCH,
+            report: MetricsReport::default(),
+        };
+        let mut prefix = [0u8; 7];
+        assert!(buffer.append(&mut prefix.as_mut_slice(), &sample).is_err());
+        assert!(buffer.append(&mut &mut [][..], &sample).is_err());
+        let mut out = prefix.to_vec();
+        sample.report.probe_executed = 42;
+        buffer.append(&mut out, &sample).unwrap();
+        let capacity = buffer.line.capacity();
+        buffer.append(&mut out, &sample).unwrap();
+        assert_eq!(buffer.line.capacity(), capacity);
+        let text = String::from_utf8(out).unwrap();
+        let mut lines = text.lines();
+        assert!(serde_json::from_str::<MetricsSample>(lines.next().unwrap()).is_err());
+        let expected = serde_json::to_string(&sample).unwrap();
+        assert_eq!(
+            lines.collect::<Vec<_>>(),
+            [expected.as_str(), expected.as_str()]
+        );
+    }
     #[test]
     fn failed_rotation_preserves_previous_generation() {
         let path = tmp_path("missing-source");

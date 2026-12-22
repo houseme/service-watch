@@ -517,9 +517,8 @@ fn write_events(
 /// rename)。`std::fs::File` 无用户态缓冲，数据已直接进入内核，无需显式 flush。
 /// rename 同目录原子完成，不产生交错行;任何一步失败由调用方降级处理。
 ///
-/// P3(第九轮验证):改名成功后的 Audit 行写入失败**不算轮转失败** —— 轮转
-/// 实际已发生，降级为 WARN "audit line lost" 并返回 Ok(new_file);Audit 仅
-/// 存档，其丢失不影响任何恢复语义 (调用方无需再重开文件)。
+/// 改名成功后，审计记录失败本身不计入轮转失败。
+/// 写入失败可能留下残行，必须重开定界后才可继续确认后续关键事件。
 ///
 /// 注：阈值应显著大于单行长度 (一行 ~数百字节)。阈值小于轮转 audit 一行时
 /// 会退化为逐事件轮转 (每写一条就轮转一次，行为仍正确 —— 一代保留语义不变，
@@ -534,7 +533,7 @@ fn rotate_file(
     let gen1 = gen1_path(path);
     drop(file);
     std::fs::rename(path, &gen1)?;
-    let mut new_file = open_writer(path)?;
+    let new_file = open_writer(path)?;
     let audit = JournalEvent::Audit {
         at,
         message: format!(
@@ -542,32 +541,32 @@ fn rotate_file(
             gen1.display()
         ),
     };
-    let audit_result = serde_json::to_vec(&audit).map(|mut line| {
-        line.push(b'\n');
-        line
-    });
-    match audit_result {
-        Ok(line) => {
-            if let Err(e) = new_file
-                .write_all(&line)
-                .and_then(|()| new_file.sync_data())
-            {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %e,
-                    "journal rotation completed but audit line lost (archive-only; recovery semantics unaffected)"
-                );
-            }
+    append_rotation_audit(new_file, path, &audit)
+}
+
+fn append_rotation_audit(
+    mut file: std::fs::File,
+    path: &Path,
+    audit: &JournalEvent,
+) -> Result<std::fs::File> {
+    let mut line = match serde_json::to_vec(audit) {
+        Ok(line) => line,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "journal rotation audit serialization failed");
+            return Ok(file);
         }
-        Err(e) => {
-            tracing::warn!(
-                path = %path.display(),
-                error = %e,
-                "journal rotation completed but audit line lost (archive-only; recovery semantics unaffected)"
-            );
-        }
+    };
+    line.push(b'\n');
+    if let Err(error) = file.write_all(&line) {
+        // A partial audit must never absorb the next acknowledged event.
+        tracing::warn!(path = %path.display(), %error, "journal rotation audit write failed; checking line boundary");
+        drop(file);
+        return open_writer(path);
     }
-    Ok(new_file)
+    if let Err(error) = file.sync_data() {
+        tracing::warn!(path = %path.display(), %error, "journal rotation audit sync failed");
+    }
+    Ok(file)
 }
 
 /// 运行时重放入口。无法读取既有日志时拒绝启动，避免空状态绕过 Fatal 闩锁。
@@ -1547,6 +1546,27 @@ mod tests {
     }
 
     // ---- F24:journal 体积上限与单代轮转 ----
+    #[test]
+    fn failed_rotation_audit_isolates_partial_line_before_next_fatal() {
+        let dir = tmp_dir("partial-rotation");
+        cleanup(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal.jsonl");
+        // Model a partial write followed by a hard error on the same handle.
+        std::fs::write(&path, br#"{"type":"aud"#).unwrap();
+        let failed = std::fs::File::open(&path).unwrap();
+        let mut file = append_rotation_audit(failed, &path, &audit("rotate".into())).unwrap();
+        let fatal = JournalEvent::Fatal {
+            at: base(),
+            target: "app".into(),
+            reason: "budget".into(),
+        };
+        writeln!(file, "{}", serde_json::to_string(&fatal).unwrap()).unwrap();
+        file.sync_data().unwrap();
+        drop(file);
+        assert!(replay_checked(&path).unwrap().fatal.contains("app"));
+        cleanup(&dir);
+    }
     #[test]
     fn failed_rotation_preserves_previous_generation() {
         let dir = tmp_dir("missing-rotation-source");

@@ -190,10 +190,10 @@ writer 落盘时刻，report 与该端点样本同构) —— 纯观测数据出
 
 ```bash
 # 逐样本看探测执行数 (与 /metrics/history 相同的行语义)
-jq -c '.report | {probe_executed, alerts_dropped, recovery_fatal}' \
+jq -Rc 'fromjson? | .report | {probe_executed, alerts_dropped, recovery_fatal}' \
   ./data/metrics-history.jsonl | tail -20
 # 挑出发生过 Fatal 的时刻
-jq -c 'select(.report.recovery_fatal > 0)' ./data/metrics-history.jsonl
+jq -Rc 'fromjson? | select(.report.recovery_fatal > 0)' ./data/metrics-history.jsonl
 ```
 
 语义细则 (DESIGN §10):
@@ -213,7 +213,7 @@ jq -c 'select(.report.recovery_fatal > 0)' ./data/metrics-history.jsonl
   inode，原路径不出现新文件;外部工具**不得删除/改名 history 主文件本身**
   (writer 句柄长持)。两者叠加时把 `.1` 一并纳入归档脚本。
 - **可靠性口径**:无逐行 fsync(崩溃丢尾部可容忍);进程崩溃恰逢写入中途
-  可留下残行 (概率极低)—— 分析用 `jq -c 'fromjson? // empty'` 容忍。
+  可留下残行。写入失败后下次追加先补换行，可能出现空行。用 `jq -Rc 'fromjson? | select(type == "object")'` 逐行读取。
   历史文件打不开 (权限/坏路径) → ERROR 后该功能本次运行停用，agent 照常
   启动 (观测出口不挡恢复域)。
 
@@ -353,6 +353,8 @@ days = ["mon", "wed", "fri"]   # 可选;缺省 = 每天 (mon..sun)
 - `[[maintenance]]` **不在热重载范围**(§1.4):变更后重启 agent 生效。
 
 ## 2. journal.jsonl:结构与查询
+
+轮转后的审计行若只写入部分内容，writer 会重新打开日志，检查并补齐记录边界，再接受后续事件。重开持续失败时仍走持久化故障停机路径。分析残行时使用 `jq -Rc 'fromjson?'`，不要手动截断正在使用的日志。
 
 ### 2.1 事件 schema
 

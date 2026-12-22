@@ -16,3 +16,9 @@
 **对照结论**:没有单一项目同时满足全部需求。工程路线——sysinfo 做跨平台采集底座、shep 的恢复策略模型做拉活、flux-keeper 的超时/连续失败语义做告警判定、StatBeacon 的轻量投递做通知，在 Rust 2024 lib/bin 分离 workspace 中自建统一抽象。
 
 **review 后的重要修正**(详见 DESIGN.md):原表「CTRL_BREAK → TerminateProcess 降级」经核实不可行 (CTRL_BREAK 只对共享 console 且带 CREATE_NEW_PROCESS_GROUP 的进程生效),Windows 路径已改为 TerminateProcess 基线 + Job Object;`ProcessesToUpdate` 部分刷新策略经 sysinfo 0.40.1 实测可行，但每轮必须传入全部 watched PID。
+
+## 本地指标写入对照
+
+运行 `./scripts/verify-monitoring.sh bench`。同一份 MetricsSample 以 A/B/B/A 顺序各编码 10,000 次。A 使用每次新分配的 JSON 缓冲，B 使用生产 writer 的复用缓冲。两条路径都将结果复制到同一个内存输出区，并先检查序列化结果逐字节一致。比较每轮耗时，若首尾 A 波动明显则重新测量。此结果不包含磁盘、网络或调度开销，不能外推成整机吞吐量。
+
+运行 `./scripts/verify-monitoring.sh test` 检查格式、Clippy 和工作区测试。需要本机的桌面构建依赖。设置 SW_TEST_PG 可补跑写入、重连和分页测试，使用专用的临时数据库。
