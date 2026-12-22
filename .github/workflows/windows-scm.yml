@@ -37,6 +37,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
 
 jobs:
   scm-drill:
@@ -49,22 +50,22 @@ jobs:
       # 演练专用服务名 (与人工部署默认 service-watch 区分，清理不误伤)
       SW_SERVICE: service-watch-ci
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      # reqwest 0.13 的 rustls 绑定 aws-lc-rs:Windows 构建需 NASM + CMake
-      # (与 ci.yml test 作业同口径)。
-      - run: choco install -y nasm cmake
+      - name: Prepare Windows build tools
         shell: pwsh
-      - run: echo "CMAKE_POLICY_VERSION_MINIMUM=3.5" >> $env:GITHUB_ENV
-        shell: pwsh
+        run: ./.github/scripts/windows-build-deps.ps1
       # P2(第十二轮验证):无缓存 release 构建 20min 偏紧 —— rust-cache 兜底。
       # workspaces 必须锚定仓库根(第十七轮 P2:原 `crates/monitor-agent -> target`
       # 会把缓存目录解析成 crates/monitor-agent/target —— 虚拟 workspace 下 cargo
       # 永不写入该目录，target 缓存从不命中，只剩 registry 缓存生效)。
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: . -> target
           cache-all-crates: true
+          save-if: ${{ github.event_name == 'push' }}
 
       # P3(第十七轮):feature 集与 release.yml Windows 件逐字对齐 —— 演练
       # 防卫的就是实际发布的二进制形态 (此前仅 --features windows-service)。

@@ -16,7 +16,9 @@ jobs:
   lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -26,12 +28,17 @@ jobs:
   constraints:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       # 硬约束:工作区成员不得声明 rust-version;edition 2024;Apache-2.0(AGENT.md §5)
-      - run: cargo metadata --locked --format-version 1 | jq -e '[.packages[] | select(.source == null) | select(.rust_version != null)] | length == 0'
-      - run: cargo metadata --locked --format-version 1 | jq -e '[.packages[] | select(.source == null) | .edition] | unique == ["2024"]'
-      - run: cargo metadata --locked --format-version 1 | jq -e '[.packages[] | select(.source == null) | .license] | unique == ["Apache-2.0"]'
+      - name: Validate workspace package metadata
+        shell: bash
+        run: |
+          cargo metadata --locked --no-deps --format-version 1 | jq -e '
+            [.packages[] | select(.source == null)]
+            | length > 0 and all(.rust_version == null and .edition == "2024" and .license == "Apache-2.0")'
 
   test:
     strategy:
@@ -43,12 +50,17 @@ jobs:
         os: [ ubuntu-latest, macos-15, windows-latest ]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      # reqwest 0.13 的 rustls feature 绑定 aws-lc-rs(无 ring 备选):
-      # Windows 构建需 NASM(汇编)+ CMake(aws-lc-sys 构建链),见 README 平台支持。
       - if: runner.os == 'Windows'
-        run: choco install -y nasm cmake
+        name: Prepare Windows build tools
+        shell: pwsh
+        run: ./.github/scripts/windows-build-deps.ps1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       - name: Build standalone Server and validate the deployment package
         shell: pwsh
         run: |
@@ -66,16 +78,22 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          id=$(docker run --rm -d -p 127.0.0.1::5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17-alpine)
-          trap 'docker stop "$id" >/dev/null' EXIT
-          port=$(docker port "$id" 5432/tcp | cut -d: -f2)
+          id=$(docker run --rm -d -p 127.0.0.1::5432 \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325)
+          trap 'docker stop "$id" >/dev/null || true' EXIT
+          address=$(docker port "$id" 5432/tcp)
           for attempt in {1..30}; do
-            if docker exec "$id" pg_isready -h 127.0.0.1 -U postgres; then break; fi
+            if docker exec "$id" pg_isready -h 127.0.0.1 -U postgres; then
+              SW_TEST_PG="host=127.0.0.1 port=${address##*:} user=postgres dbname=postgres" \
+                cargo test --locked --workspace --features collect-deep-hardware,monitor-agent/postgres,monitor-agent/updater reconnect_and_read_by_node -- --ignored
+              exit 0
+            fi
             echo "Waiting for PostgreSQL ($attempt/30)"
             sleep 1
           done
-          export SW_TEST_PG="host=127.0.0.1 port=$port user=postgres dbname=postgres"
-          cargo test --locked --workspace --features collect-deep-hardware,monitor-agent/postgres,monitor-agent/updater reconnect_and_read_by_node -- --ignored
+          docker logs "$id"
+          exit 1
       - if: runner.os == 'Windows'
         # windows-service = agent 自身 SCM 形态 (F15);monitor-core/scm-target
         # = 原生 Windows Service 目标恢复 (RealScmOps 高层 API)。
@@ -86,7 +104,9 @@ jobs:
     # Windows 全量验证由上方 test job 的 windows runner 承担。
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc,aarch64-unknown-linux-gnu,aarch64-apple-darwin,x86_64-apple-darwin
@@ -112,12 +132,19 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - if: runner.os == 'Linux'
         run: bash .github/scripts/desktop-deps.sh
       - if: runner.os == 'Windows'
-        run: choco install -y nasm cmake
+        name: Prepare Windows build tools
+        shell: pwsh
+        run: ./.github/scripts/windows-build-deps.ps1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' }}
       - name: Build GPUI viewer and desktop-enabled Server
         run: cargo build --locked -p monitor-agent --no-default-features --features desktop,postgres --bin monitor-server --bin monitor-desktop
       - name: Verify the standalone desktop archive without opening a window
