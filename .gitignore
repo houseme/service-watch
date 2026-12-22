@@ -9,3 +9,4 @@ config.local.toml
 /.env
 /docker-server.local.env
 /docker-bin/
+/.env.tmp.*

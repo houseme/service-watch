@@ -17,11 +17,21 @@ esac
 
 docker compose version >/dev/null
 if [[ ! -e .env && ( $action == up || $action == config ) ]]; then
-    umask 077
-    viewer=$(openssl rand -hex 32)
-    agent=$(openssl rand -hex 32)
-    (set -C; printf 'SW_VIEW_TOKEN=%s\nSW_AGENT_TOKEN=%s\n' "$viewer" "$agent" > .env)
-    echo "Created .env with separate Server and Agent credentials."
+    # Publish both credentials atomically, even under concurrent first starts.
+    (
+        umask 077
+        tmp=$(mktemp .env.tmp.XXXXXXXX)
+        trap 'rm -f -- "$tmp"' EXIT
+        viewer=$(openssl rand -hex 32)
+        agent=$(openssl rand -hex 32)
+        printf 'SW_VIEW_TOKEN=%s\nSW_AGENT_TOKEN=%s\n' "$viewer" "$agent" > "$tmp"
+        if ln "$tmp" .env 2>/dev/null; then
+            echo "Created .env with separate Server and Agent credentials."
+        elif [[ ! -f .env ]]; then
+            echo 'Could not create .env' >&2
+            exit 1
+        fi
+    )
 fi
 
 compose=(docker compose "${files[@]}")

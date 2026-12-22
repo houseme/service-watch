@@ -10,7 +10,7 @@
 | `./docker-deploy.sh agent` | 只运行 Agent，默认不托管业务进程 | http://127.0.0.1:9170 |
 | `./docker-deploy.sh both` | 同机启动 Server 和 Agent，自动连接 local 节点 | http://127.0.0.1:9180 |
 
-三个模式使用不同 Compose 项目。Server 和双服务模式共用默认宿主机端口，切换前先停止原模式，或修改 SW_SERVER_PORT。首次启动或运行 config 时，脚本以仅当前用户可读写的权限创建根目录 .env，不覆盖已有文件。已有 .env 时请按 [.env.example](../.env.example) 补全变量。可使用 `openssl rand -hex 32` 分别生成不同令牌。请勿公开 .env 或包含插值值的完整 Compose 配置。
+三个模式使用不同 Compose 项目。Server 和双服务模式共用默认宿主机端口，切换前先停止原模式，或修改 SW_SERVER_PORT。首次启动或运行 config 时，脚本先在项目根目录生成权限为 0600 的临时文件，再用硬链接一次性创建 .env。并发启动只保留先写好的凭据，不覆盖已有文件。若文件系统不支持硬链接，请手动准备 .env。已有 .env 时请按 [.env.example](../.env.example) 补全变量。可使用 `openssl rand -hex 32` 分别生成不同令牌。请勿公开 .env、异常断电后遗留的 .env.tmp.* 或包含插值值的完整 Compose 配置。
 
 - 登录 Server 网页或 GPUI 查看器时使用 SW_VIEW_TOKEN。默认角色为 viewer。
 - 直接调用 Agent 时使用 SW_AGENT_TOKEN，与 Server 用户令牌分开。Agent 页面和 API 需要 Bearer 认证，GET /health 除外。
@@ -26,7 +26,7 @@
 curl -fsS http://127.0.0.1:9180/health
 ```
 
-打开看板并等待一次轮询。local 应显示在线。仅检查容器健康不能证明节点已经成功接入。双服务模式让 Agent 共享 Server 网络命名空间，Server 使用 127.0.0.1:9170 轮询 Agent，宿主机只发布 Server 端口。两个容器的进程和数据卷仍分开。
+打开看板并等待一次轮询。local 应显示在线。Server 容器用 `/health` 检查进程存活，允许空清单启动。Agent 容器用配置的令牌请求 `/ready`，等待调度器就绪。若 Agent 持续显示 unhealthy，请检查控制端口、令牌和启动日志。仅检查容器健康不能证明节点已经成功接入。双服务模式让 Agent 共享 Server 网络命名空间，Server 使用 127.0.0.1:9170 轮询 Agent，宿主机只发布 Server 端口。两个容器的进程和数据卷仍分开。
 
 ```bash
 ./docker-deploy.sh both logs
@@ -49,7 +49,7 @@ docker compose -f docker-compose.yml -f docker-compose.agent.yml -f docker-compo
 
 - 独立 Server 使用 [docker-server.toml](../docker-server.toml)。按示例配置远程 HTTPS Agent，并在根目录 docker-server.local.env 写入对应 token_env 变量。该文件也可设置 SW_ENROLL_ 开头的签名密钥。远端 Agent 若仅映射宿主机回环地址，需要在其宿主机上配置 HTTPS 代理。参见[多节点接入指南](FLEET.md)。
 - 同机模式使用 [docker-local.toml](../docker-local.toml) 覆盖 Server 配置。Server 在容器内显式允许非回环监听，仍要求配置有效用户。默认原生部署保持回环限制。
-- Agent 使用 [docker-agent.toml](../docker-agent.toml)。保留 token 占位行，入口脚本只在 tmpfs 生成运行文件。令牌仅支持字母、数字、下划线和连字符。检查项和服务路径按容器内环境填写。执行托管程序还需将程序挂载进容器，并为必要的写入路径提供可写卷。
+- Agent 使用 [docker-agent.toml](../docker-agent.toml)。保留 `[control]` 下唯一的 `token = "__SW_AGENT_TOKEN__"` 占位行，入口脚本按行替换并只在 tmpfs 生成运行文件。令牌仅支持字母、数字、下划线和连字符。变更控制面地址、端口或 TLS 设置时同步调整 [就绪探针](../docker-agent-entrypoint.sh) 和对应的 Server 节点地址。检查项和服务路径按容器内环境填写。执行托管程序还需将程序挂载进容器，并为必要的写入路径提供可写卷。
 - 默认使用非 root 用户、只读根文件系统和独立命名卷。Agent 的 journal 和 spool 位于 /var/lib/service-watch。Server 的实时状态和事件仍在内存，挂载卷不会自动启用数据库。不要把容器内看到的进程、磁盘和网络视图当作宿主机全量监控。若需要管理宿主机进程，建议直接在宿主机安装 Agent。
 - 镜像不含桌面窗口或系统升级器。升级时重建并替换容器。GPUI 可在宿主机上连接已映射的 Server 端口。
 

@@ -23,7 +23,7 @@ services:
       - ./docker-agent-entrypoint.sh:/etc/service-watch/agent-entrypoint.sh:ro
       - agent-data:/var/lib/service-watch
     healthcheck:
-      test: ["CMD", "curl", "--noproxy", "*", "-fsS", "http://127.0.0.1:9170/health"]
+      test: ["CMD", "/bin/sh", "/etc/service-watch/agent-entrypoint.sh", "ready"]
       interval: 10s
       timeout: 3s
       retries: 5
