@@ -85,9 +85,11 @@ pub async fn run_history_writer_with_limit(
     let mut rotation_failures = 0u64;
     // 首样本照写，立即释放 watch 借用，不在 I/O 或等待时保留旧报告。
     loop {
+        let mut report = (**metrics_rx.borrow_and_update()).clone();
+        report.node_ips.clear();
         let sample = MetricsSample {
             at: SystemTime::now(),
-            report: (**metrics_rx.borrow_and_update()).clone(),
+            report,
         };
         if let Err(e) = buffer.append(&mut file, &sample) {
             write_failures += 1;
@@ -353,7 +355,15 @@ mod tests {
         let task = tokio::spawn(run_history_writer_with_limit(path.clone(), rx, 0));
         // 首样本 (watch 初始值 = 默认报告) 照写。
         wait_lines(&path, 1).await;
-        tx.send_replace(report(7));
+        tx.send_replace(Arc::new(MetricsReport {
+            probe_executed: 7,
+            host: Some(crate::model::snapshot::HostMetrics {
+                swap_used_bytes: Some(42),
+                ..Default::default()
+            }),
+            node_ips: vec!["192.0.2.10".parse().unwrap()],
+            ..Default::default()
+        }));
         let lines = wait_lines(&path, 2).await;
         let v: serde_json::Value = serde_json::from_str(&lines[1]).unwrap();
         let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
@@ -363,6 +373,8 @@ mod tests {
             "顶层键 = MetricsSample serde 形态"
         );
         assert_eq!(v["report"]["probe_executed"], 7, "report 与发布值一致");
+        assert!(v["report"].get("node_ips").is_none());
+        assert_eq!(v["report"]["host"]["swap_used_bytes"], 42);
         let parsed: MetricsSample = serde_json::from_str(&lines[1]).unwrap();
         assert!(parsed.at > SystemTime::UNIX_EPOCH, "at = writer 盖戳时刻");
         drop(tx);

@@ -239,6 +239,9 @@ pub enum JournalEvent {
         identity: Option<ProcessIdentity>,
         #[serde(default)]
         verified: bool,
+        /// Persist diagnostic evidence in the same durable write as the release.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit: Option<Box<crate::model::control::ServiceExit>>,
     },
     /// 崩溃启动事务:spawn 前落盘的启动意图 (await 确认，与 Fatal 同级)。
     /// `config_digest` 为服务定义摘要，供冷启动对账识别意图属于当前还是旧定义。
@@ -254,6 +257,8 @@ pub enum JournalEvent {
         target: String,
         identity: Option<ProcessIdentity>,
         pid_confirmed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error_kind: Option<String>,
     },
     Audit {
         at: SystemTime,
@@ -300,6 +305,8 @@ pub struct JournalState {
     pub fatal: HashSet<String>,
     pub last_reset: BTreeMap<String, SystemTime>,
     pub processes: BTreeMap<String, PersistedProcess>,
+    pub spawn_errors: BTreeMap<String, String>,
+    pub last_unexpected_exits: BTreeMap<String, Box<crate::model::control::ServiceExit>>,
     /// 崩溃启动事务:target → 未决启动意图 (意图已落盘、结果未到 =
     /// 上次 agent 在 spawn 与结果落盘之间崩溃，存在未知实例)。
     pub pending_spawns: BTreeMap<String, PendingSpawn>,
@@ -652,12 +659,15 @@ fn apply(event: &JournalEvent, state: &mut JournalState) {
         JournalEvent::ResetTargets { at, targets, .. } => {
             for target in targets {
                 reset_one(state, target, *at);
+                state.last_unexpected_exits.remove(target);
+                state.spawn_errors.remove(target);
             }
         }
         JournalEvent::ProcessIdentity {
             target,
             identity,
             verified,
+            exit,
             ..
         } => {
             if let Some(identity) = identity {
@@ -670,6 +680,13 @@ fn apply(event: &JournalEvent, state: &mut JournalState) {
                 );
             } else {
                 state.processes.remove(target);
+                if let Some(exit) = exit
+                    && exit.reason == crate::model::control::ExitReason::Unexpected
+                {
+                    state
+                        .last_unexpected_exits
+                        .insert(target.clone(), exit.clone());
+                }
             }
         }
         // 崩溃启动事务：新意图重新开启未知实例窗口;结果 (成功或失败) 关闭之。
@@ -690,9 +707,15 @@ fn apply(event: &JournalEvent, state: &mut JournalState) {
             target,
             identity,
             pid_confirmed,
+            error_kind,
             ..
         } => {
             state.pending_spawns.remove(target);
+            if let Some(kind) = error_kind {
+                state.spawn_errors.insert(target.clone(), kind.clone());
+            } else {
+                state.spawn_errors.remove(target);
+            }
             // H-P2:成功 outcome 回填身份 —— intent→outcome→ProcessIdentity 三段
             // 之间崩溃时，重放不再拿陈旧身份做孤儿对账 (残余双实例窗口关闭)。
             if *pid_confirmed && let Some(id) = identity {
@@ -845,6 +868,7 @@ mod tests {
             &JournalEvent::ProcessIdentity {
                 at: base(),
                 target: "a".into(),
+                exit: None,
                 identity: Some(identity),
                 verified: true,
             },
@@ -867,6 +891,7 @@ mod tests {
             &JournalEvent::ProcessIdentity {
                 at: base(),
                 target: "a".into(),
+                exit: None,
                 identity: None,
                 verified: false,
             },
@@ -913,6 +938,7 @@ mod tests {
                 target: "web".into(),
                 identity: Some(ProcessIdentity::new(7, 100)),
                 pid_confirmed: true,
+                error_kind: None,
             }),
             line(&JournalEvent::SpawnIntent {
                 at: t + Duration::from_secs(2),
@@ -925,11 +951,13 @@ mod tests {
                 target: "db".into(),
                 identity: None,
                 pid_confirmed: false,
+                error_kind: Some("NotFound".into()),
             }),
         );
         std::fs::write(&path, content).unwrap();
         let state = replay_checked(&path).unwrap_or_default();
         assert_eq!(state.pending_spawns.len(), 1, "仅 app 留下未决意图");
+        assert_eq!(state.spawn_errors["db"], "NotFound");
         assert_eq!(state.pending_spawns["app"].config_digest, "digest-a");
         assert_eq!(state.pending_spawns["app"].at, t);
         assert!(
@@ -998,6 +1026,7 @@ mod tests {
             target: "app".into(),
             identity: None,
             pid_confirmed: false,
+            error_kind: None,
         };
         assert!(intent.is_critical());
         assert!(outcome.is_critical());

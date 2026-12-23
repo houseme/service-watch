@@ -2,12 +2,12 @@
 <!--
   F22 service-watch 只读状态页 (经 include_str! 编译期嵌入 agent 控制平面，GET /)。
   零外部依赖：无 CDN/字体/图标/框架,内联 CSS 与 JS。
-  页面严格只读：不提供任何写操作入口;数据仅来自 GET /status、GET /metrics(JSON)
+  页面严格只读：不提供任何写操作入口;数据仅来自 GET /v1/overview
   与 GET /metrics/history(F30 历史迷你图，fetch 失败不影响前两者渲染)。
   安全约定：所有插值一律经 escapeHtml(target 名等来自配置，可能含 <>'"&);
   迷你图折线点坐标全部由 num() 防护后的数字计算，不含任何文本插值。
 -->
-<html lang="en">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -20,16 +20,18 @@
     --fg: #e6e9f0;
     --muted: #8a93a6;
     --border: #26304a;
-    --ok: #2ea043;
+    --ok: #42c8aa;
     --warn: #d29922;
     --crit: #f85149;
     --fatal-bg: #b62324;
   }
   * { box-sizing: border-box; }
   body {
-    margin: 0;
-    padding: 20px 24px 40px;
-    font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    margin: auto;
+    max-width: 1540px;
+    padding: 24px clamp(12px, 3vw, 48px) 40px;
+    font: 14px/1.55 system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-variant-numeric: tabular-nums;
     background: var(--bg);
     color: var(--fg);
   }
@@ -80,7 +82,7 @@
   .cell .label { font-size: 11px; color: var(--muted); }
   .cell .value { font-size: 20px; margin-top: 2px; }
   table { width: 100%; border-collapse: collapse; }
-  th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--border); }
+  th, td { white-space: nowrap; text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--border); }
   th { font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); }
   td.num { text-align: right; }
   td.empty, .dim { color: var(--muted); }
@@ -119,67 +121,117 @@
       --panel: #ffffff;
       --fg: #1c2333;
       --muted: #64708a;
-      --border: #dde1ea;
+      --border: #dde5eb;
+      --ok: #067268;
+      --warn: #95530a;
+      --crit: #b83234;
     }
   }
+  h1 { font-weight: 750; display: inline-block; }
+  .brand { border-left: 4px solid var(--ok); padding-left: 12px; min-width: 0; }
+  #node-ips { font: 12px/1.65 ui-monospace, monospace; color: var(--muted); }
+  .panel h2 { font-size: 15px; color: var(--fg); letter-spacing: .3px; }
+  .overview { display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); gap: 12px; margin-bottom: 18px; }
+  .overview .cell { padding: 14px 16px; background: var(--panel); border-radius: 10px; }
+  .overview.resources .value { font-size: 16px; overflow-wrap: anywhere; }
+  .overview .value { font-size: 24px; font-weight: 650; letter-spacing: -.5px; }
+  .cell .label, th { font-size: 12px; }
+  th { background: var(--bg); }
+  td { padding: 10px; font-size: 13px; }
+  .problem { color: var(--crit); }
+  .attention { color: var(--warn); }
+  .good { color: var(--ok); }
+  .detail { display: block; color: var(--muted); font-size: 12px; }
+  .exits { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(360px,100%),1fr)); }
+  .exit { padding: 12px 16px; border: 1px solid var(--border); border-radius: 8px; overflow-wrap:anywhere; }
+  .exit strong { font-size: 15px; margin-right: 12px; }
+  .exit p { margin: 6px 0; }
+  #sampled { margin: 0 0 10px; font-size: 12px; }
+  @media(max-width:960px){ .overview{ grid-template-columns: repeat(3,minmax(0,1fr)); } }
+  @media(max-width:540px){ .overview{ grid-template-columns: repeat(2,minmax(0,1fr)); gap:8px; }
+    .overview .value{font-size:20px} .overview .cell{padding:10px} .panel{padding:10px} }
 </style>
 </head>
 <body>
 <header>
-  <div>
-    <h1>service-watch</h1><span class="sub">read-only status page</span>
+  <div class="brand">
+    <h1>service-watch</h1><span class="sub">节点监控 · 只读</span>
+    <div style="overflow-wrap:anywhere">节点 IP · <span id="node-ips">&mdash;</span></div>
   </div>
   <div class="chips">
-    <span id="reach" class="chip">connecting&hellip;</span>
+    <span id="reach" class="chip">正在连接&hellip;</span>
     <span id="ready" class="chip">&mdash;</span>
     <span id="uptime" class="chip">uptime &mdash;</span>
   </div>
 </header>
 
+<div class="dim" id="sampled"></div>
+<div class="overview">
+  <div class="cell"><div class="label">服务存活 / 总数</div><div class="value" id="running">—</div></div>
+  <div class="cell"><div class="label">待就绪</div><div class="value" id="pending">—</div></div>
+  <div class="cell"><div class="label">严重检查 / 锁定</div><div class="value" id="critical">—</div></div>
+  <div class="cell"><div class="label">意外退出 / 启动失败</div><div class="value" id="failures">—</div></div>
+  <div class="cell"><div class="label">主机 CPU</div><div class="value" id="cpu">—</div></div>
+  <div class="cell"><div class="label">内存使用率</div><div class="value" id="memory">—</div></div>
+</div>
+<div class="overview resources">
+  <div class="cell"><div class="label">主机运行时间</div><div class="value" id="host-up">—</div></div>
+  <div class="cell"><div class="label">负载 · 1 / 5 / 15 分钟</div><div class="value" id="load">—</div></div>
+  <div class="cell"><div class="label">可用内存 / 已用 Swap</div><div class="value" id="available">—</div></div>
+  <div class="cell"><div class="label">磁盘最高占用 / 最高温度</div><div class="value" id="peaks">—</div></div>
+  <div class="cell"><div class="label">单盘最大读 / 写</div><div class="value" id="io">—</div></div>
+  <div class="cell"><div class="label">网络合计收 / 发</div><div class="value" id="traffic">—</div></div>
+</div>
 <section class="panel">
-  <h2>metrics</h2>
+  <h2>监控目标 <span class="sub">异常优先 · 重启数按配置窗口统计</span></h2>
+  <div style="overflow-x:auto">
+  <table>
+    <thead>
+      <tr>
+        <th>目标 / 模式</th><th>健康</th><th>恢复进度</th><th class="num">自动重启</th><th>进程 · PID</th><th>CPU</th><th>RSS</th><th>进程状态</th><th>运行时长</th><th>启动时间</th>
+      </tr>
+    </thead>
+    <tbody id="target-rows">
+      <tr><td colspan="10" class="empty">等待首次采样</td></tr>
+    </tbody>
+  </table>
+  </div>
+</section>
+
+<section class="panel" id="exit-panel" hidden>
+  <h2>意外退出记录 <span class="sub">各服务最近一次 · 按时间倒序</span></h2>
+  <div class="exits" id="exits"></div>
+</section>
+<section class="panel">
+  <h2>Agent 运行指标</h2>
   <div class="grid">
-    <div class="cell"><div class="label">probe executed</div><div class="value" id="m-probe-executed">&mdash;</div></div>
-    <div class="cell"><div class="label">probe skipped</div><div class="value" id="m-probe-skipped">&mdash;</div></div>
-    <div class="cell"><div class="label">alerts sent</div><div class="value" id="m-alerts-sent">&mdash;</div></div>
-    <div class="cell"><div class="label">alert delivery failures</div><div class="value" id="m-alert-failures">&mdash;</div></div>
-    <div class="cell"><div class="label">restarts total</div><div class="value" id="m-restarts">&mdash;</div></div>
-    <div class="cell"><div class="label">degradations now</div><div class="value" id="m-degraded-now">&mdash;</div></div>
-    <div class="cell"><div class="label">degradation events</div><div class="value" id="m-degraded-events">&mdash;</div></div>
+    <div class="cell"><div class="label">已执行探测</div><div class="value" id="m-probe-executed">&mdash;</div></div>
+    <div class="cell"><div class="label">跳过探测</div><div class="value" id="m-probe-skipped">&mdash;</div></div>
+    <div class="cell"><div class="label">已投递告警</div><div class="value" id="m-alerts-sent">&mdash;</div></div>
+    <div class="cell"><div class="label">告警投递失败</div><div class="value" id="m-alert-failures">&mdash;</div></div>
+    <div class="cell"><div class="label">启动尝试（含首次）</div><div class="value" id="m-restarts">&mdash;</div></div>
+    <div class="cell"><div class="label">当前采集降级</div><div class="value" id="m-degraded-now">&mdash;</div></div>
+    <div class="cell"><div class="label">累计降级事件</div><div class="value" id="m-degraded-events">&mdash;</div></div>
   </div>
 </section>
 
 <section class="panel">
-  <h2>history &middot; last 5 minutes</h2>
+  <h2>最近 5 分钟</h2>
   <div class="grid">
     <div class="cell">
-      <div class="label">checks critical</div>
+      <div class="label">严重检查</div>
       <svg id="spark-critical" class="spark" viewBox="0 0 240 48" preserveAspectRatio="none" role="img" aria-label="checks critical, last 5 minutes"></svg>
       <div class="spark-meta dim" id="spark-critical-meta">&mdash;</div>
     </div>
     <div class="cell">
-      <div class="label">recovery fatal</div>
+      <div class="label">锁定服务</div>
       <svg id="spark-fatal" class="spark fatal" viewBox="0 0 240 48" preserveAspectRatio="none" role="img" aria-label="recovery fatal, last 5 minutes"></svg>
       <div class="spark-meta dim" id="spark-fatal-meta">&mdash;</div>
     </div>
   </div>
 </section>
 
-<section class="panel">
-  <h2>targets</h2>
-  <table>
-    <thead>
-      <tr>
-        <th>name</th><th>mode</th><th>health</th><th>recovery</th><th>identity</th><th class="num">restarts</th>
-      </tr>
-    </thead>
-    <tbody id="target-rows">
-      <tr><td colspan="6" class="empty">no data yet</td></tr>
-    </tbody>
-  </table>
-</section>
-
-<footer>auto-refreshes every 2s &middot; data: GET /status, GET /metrics, GET /metrics/history?range=300</footer>
+<footer>每 2 秒刷新 · 意外退出与启动失败按本次 Agent 运行期累计 · 采样值可能滞后于退出时间</footer>
 <noscript><p class="dim">JavaScript is required for live data.</p></noscript>
 
 <script>
@@ -227,6 +279,7 @@
   }
 
   function renderMetrics(m) {
+    el("node-ips").textContent = (m.node_ips || []).join(", ") || "—";
     el("m-probe-executed").textContent = String(num(m.probe_executed));
     el("m-probe-skipped").textContent = String(num(m.probe_skipped));
     el("m-alerts-sent").textContent = String(num(m.alerts_sent));
@@ -236,34 +289,91 @@
     el("m-degraded-events").textContent = String(num(m.degradations_events));
   }
 
-  function renderTargets(status) {
-    var targets = (status && status.targets) || [];
-    var rows = "";
-    if (!targets.length) {
-      rows = '<tr><td colspan="6" class="empty">no targets reported</td></tr>';
+  function processCells(identity, processes, service) {
+    var root = identity && processes.find(function (p) {
+      return p.identity.pid === identity.pid &&
+        Math.abs(p.identity.start_time - identity.start_time) <= 2;
+    });
+    if (!root) {
+      return "<td>" + (identity ? "PID " + escapeHtml(identity.pid) : "—")
+        + '</td><td colspan="3" class="dim">—</td><td>'
+        + (service?.uptime_secs == null ? "—" : formatUptime(service.uptime_secs))
+        + "</td><td>" + escapeHtml(date(service?.started_at)) + "</td>";
     }
-    for (var i = 0; i < targets.length; i++) {
-      var t = targets[i] || {};
-      var recovery = t.recovery == null ? "" : String(t.recovery);
-      var fatal = recovery === "fatal";
-      var identity = t.identity
-        ? "pid " + escapeHtml(t.identity.pid) + " \u00b7 start " + escapeHtml(t.identity.start_time)
-        : "\u2014";
+    var samples = (root.children || []).concat(root);
+    function column(value) {
+      return "<td>" + samples.map(function (p) {
+        return escapeHtml(textOf(value(p)));
+      }).join("<br>") + "</td>";
+    }
+    return column(function (p) { return (p.name || "process") + " · " + p.identity.pid; })
+      + column(function (p) { return p.cpu_usage_percent == null ? null : p.cpu_usage_percent.toFixed(1) + "%"; })
+      + column(function (p) { return p.memory_bytes == null ? null : (p.memory_bytes / 1048576).toFixed(1) + " MiB"; })
+      + column(function (p) { return p.status; })
+      + column(function (p) { return p.uptime_secs == null ? null : formatUptime(p.uptime_secs); })
+      + column(function (p) { return p.identity.start_time ? new Date(p.identity.start_time * 1000).toLocaleString() : null; });
+  }
+
+  function date(t) {
+    return t ? new Date(t.secs_since_epoch * 1000).toLocaleString("zh-CN", {hour12:false}) : "—";
+  }
+  function renderExits(targets) {
+    var exits = targets.filter(t => t.service?.last_unexpected_exit);
+    exits.sort((a,b) => b.service.last_unexpected_exit.at.secs_since_epoch - a.service.last_unexpected_exit.at.secs_since_epoch
+      || b.service.last_unexpected_exit.at.nanos_since_epoch - a.service.last_unexpected_exit.at.nanos_since_epoch);
+    el("exit-panel").hidden = !exits.length;
+    el("exits").replaceChildren(...exits.map(t => {
+      var e = t.service.last_unexpected_exit, sample = e.sample;
+      var cause = e.signal != null ? "信号 " + e.signal : e.code == null ? "服务停止" :
+        "退出码 " + e.code + " (0x" + (e.code >>> 0).toString(16).padStart(8,"0").toUpperCase() + ")";
+      var card = document.createElement("article");
+      card.className = "exit";
+      var title = document.createElement("strong");
+      title.textContent = t.name;
+      card.append(title, date(e.at));
+      var line = document.createElement("p");
+      line.textContent = [e.identity && "PID " + e.identity.pid, cause, e.core_dumped && "Core 标记",
+        e.fast_exit && "快速退出", "运行 " + e.uptime_ms + " ms"].filter(Boolean).join(" · ");
+      card.append(line);
+      var detail = document.createElement("span");
+      detail.className = "detail";
+      detail.textContent = sample ? ["退出前采样 " + date(sample.at),
+        sample.cpu_usage_percent != null && "CPU " + sample.cpu_usage_percent.toFixed(1) + "%",
+        sample.memory_bytes != null && "RSS " + (sample.memory_bytes / 1048576).toFixed(1) + " MiB"].filter(Boolean).join(" · ")
+        : "无退出前进程采样";
+      if (e.observed_children?.length) detail.textContent += " · 最后观测子进程 PID " + e.observed_children.map(p => p.pid).join(", ");
+      card.append(detail);
+      return card;
+    }));
+  }
+
+  function renderTargets(status, processes) {
+    var targets = (status.targets || []).slice();
+    var levels = {ok:"正常", warning:"警告", critical:"严重"};
+    var modes = {supervise:"托管", attach:"只监控", check:"独立检查"};
+    var states = {running:"运行中", starting:"启动验证", suspect:"待确认", recovering:"恢复中",
+      restarting:"重新拉起", forcekill:"强制停止", crashloop:"反复退出或启动失败", fatal:"已锁定"};
+    var rank = t => t.recovery === "fatal" ? 0 : t.health === "critical" ? 1 :
+      t.health === "warning" ? 2 : t.recovery === "starting" ? 3 : 4;
+    targets.sort((a,b) => rank(a) - rank(b));
+    var rows = targets.length ? "" : '<tr><td colspan="10" class="empty">暂无监控目标</td></tr>';
+    for (var t of targets) {
+      var s = t.service, fatal = t.recovery === "fatal";
+      var phase = states[t.recovery] || t.recovery || "—";
+      if (!fatal && s?.waiting_for_dependencies) phase = "等待依赖";
+      else if (!fatal && s?.stopping && t.recovery !== "forcekill")
+        phase = ({manual:"手动重启", dependency:"依赖重启", recovery:"故障恢复"}[s.stopping] || "停止中") + " · 等待退出";
+      var note = [s?.spawn_error, fatal && "核查后 reset", s?.retry_in_ms != null && s.retry_in_ms + " ms 后重试"].filter(Boolean).join(" · ");
       rows += '<tr' + (fatal ? ' class="row-fatal"' : "") + ">"
-        + "<td>" + escapeHtml(textOf(t.name)) + "</td>"
-        + "<td>" + escapeHtml(textOf(t.mode)) + "</td>"
-        + '<td><span class="badge badge-' + healthClass(String(t.health)) + '">'
-        + escapeHtml(textOf(t.health)) + "</span></td>"
-        + "<td>" + (recovery
-            ? '<span class="chip chip-state' + (fatal ? " chip-fatal" : "") + '">'
-              + escapeHtml(recovery) + "</span>"
-            : '<span class="dim">\u2014</span>')
-          + "</td>"
-        + "<td>" + identity + "</td>"
-        + '<td class="num">' + num(t.restarts_in_window) + "</td>"
-        + "</tr>";
+        + "<td><strong>" + escapeHtml(t.name) + '</strong><span class="detail">' + escapeHtml(modes[t.mode] || t.mode) + "</span></td>"
+        + '<td><span class="badge badge-' + healthClass(t.health) + '">' + escapeHtml(levels[t.health] || t.health) + "</span></td>"
+        + '<td class="' + (fatal ? 'problem' : rank(t) < 4 ? 'attention' : '') + '">' + escapeHtml(phase)
+        + '<span class="detail">' + escapeHtml(note) + '</span></td>'
+        + '<td class="num">' + (t.recovery ? num(t.restarts_in_window) + (s ? " / " + (num(s.restart_limit) || "∞") : "") : "—") + "</td>"
+        + processCells(t.identity, processes, s) + "</tr>";
     }
     el("target-rows").innerHTML = rows;
+    renderExits(targets);
   }
 
   // ---- F30 历史迷你图 (/metrics/history，零依赖 SVG 折线) ----
@@ -311,8 +421,8 @@
     line.setAttribute("class", "spark-line");
     svg.appendChild(line);
     // 最值标注:max 与最新值 (数字经 num() 防护,textContent 不涉 HTML 插值)。
-    meta.textContent = "max " + num(dataMax) + " \u00b7 now " + num(values[last])
-      + " \u00b7 " + values.length + " pts";
+    meta.textContent = "峰值 " + num(dataMax) + " · 当前 " + num(values[last])
+      + " · " + values.length + " 个样本";
   }
 
   // 响应结构 {"samples":[{at, report:{checks_critical, recovery_fatal,...}}], "count":N}
@@ -332,16 +442,19 @@
 
   // 独立链路:历史接口失败/超时不影响 status/metrics 渲染,也不改变可达徽章
   // (清空折线保留灰,不画误导性的旧数据)。
+  var historyBusy = false;
   function refreshHistory() {
+    if (historyBusy) return;
+    historyBusy = true;
     fetchJson("/metrics/history?range=" + HISTORY_RANGE)
       .then(renderHistory)
-      .catch(function () { renderHistory(null); });
+      .catch(function () { renderHistory(null); }).finally(function () { historyBusy = false; });
   }
 
-  function render(status, metrics) {
+  function render(status, metrics, processes) {
     setChip(
       el("ready"),
-      status.ready ? "ready" : "not ready",
+      status.ready ? "Agent 就绪" : "Agent 未就绪",
       status.ready ? "chip-ok" : "chip-warn"
     );
     // uptime 以 eval 单调源 (metrics.uptime_secs) 为准;缺失时由 started_at 推导。
@@ -349,24 +462,24 @@
     if (up == null && status.started_at && status.started_at.secs_since_epoch != null) {
       up = Math.max(0, Math.floor(Date.now() / 1000 - status.started_at.secs_since_epoch));
     }
-    el("uptime").textContent = up == null ? "uptime \u2014" : "uptime " + formatUptime(up);
+    el("uptime").textContent = up == null ? "uptime \u2014" : "Agent 已运行 " + formatUptime(up);
     renderMetrics(metrics || {});
-    renderTargets(status);
+    renderTargets(status, processes);
   }
 
   function setReachable(ok) {
     if (ok) {
-      setChip(el("reach"), "live", "chip-ok");
+      setChip(el("reach"), "已连接", "chip-ok");
       document.body.classList.remove("stale");
     } else {
       // 保留上次成功数据，只标记不可达并变灰。
-      setChip(el("reach"), "agent unreachable", "chip-crit");
+      setChip(el("reach"), "连接中断 · agent unreachable", "chip-crit");
       document.body.classList.add("stale");
     }
   }
 
   function fetchJson(path) {
-    return fetch(path).then(function (r) {
+    return fetch(path, {cache:"no-store", signal:AbortSignal.timeout(8000)}).then(function (r) {
       if (!r.ok) { throw new Error(path + " -> " + r.status); }
       return r.json();
     });
@@ -375,9 +488,36 @@
   function refresh() {
     // F30:历史独立拉取 —— 失败不阻塞 status/metrics 渲染与可达徽章。
     refreshHistory();
-    return Promise.all([fetchJson("/status"), fetchJson("/metrics")])
-      .then(function (results) {
-        render(results[0], results[1]);
+    return fetchJson("/v1/overview")
+      .then(function (overview) {
+        var m = overview.metrics || {};
+        function stat(id, value, tone) {
+          el(id).textContent = value;
+          el(id).className = "value " + (tone || "");
+        }
+        stat("running", textOf(m.services_running) + " / " + textOf(m.services_total), m.services_running === m.services_total && m.services_total ? "good" : "");
+        stat("pending", textOf(m.services_pending), m.services_pending ? "attention" : "");
+        stat("critical", textOf(m.checks_critical) + " / " + textOf(m.fatal_targets), m.checks_critical || m.fatal_targets ? "problem" : "");
+        stat("failures", textOf(m.unexpected_exits_total) + " / " + textOf(m.spawn_failures_total));
+        stat("cpu", overview.cpu_percent == null ? "—" : overview.cpu_percent.toFixed(1) + "%");
+        stat("memory", overview.memory_total_bytes && overview.memory_used_bytes != null ?
+          (100 * overview.memory_used_bytes / overview.memory_total_bytes).toFixed(1) + "%" : "—");
+        var h = m.host || {};
+        function size(n, suffix) {
+          if (n == null) return "—";
+          var units = ["B","KiB","MiB","GiB","TiB"], i = 0;
+          while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+          return n.toFixed(1) + " " + units[i] + (suffix || "");
+        }
+        stat("host-up", h.uptime_secs == null ? "—" : formatUptime(h.uptime_secs));
+        stat("load", h.load_average?.map(v => v.toFixed(2)).join(" / ") || "—");
+        stat("available", size(h.memory_available_bytes) + " / " + size(h.swap_used_bytes));
+        stat("peaks", (h.disk_max_used_percent == null ? "—" : h.disk_max_used_percent.toFixed(1) + "%")
+          + " / " + (h.max_temperature_celsius == null ? "—" : h.max_temperature_celsius.toFixed(1) + " °C"));
+        stat("io", size(h.disk_max_read_bytes_per_sec, "/s") + " / " + size(h.disk_max_write_bytes_per_sec, "/s"));
+        stat("traffic", size(h.net_rx_bytes_per_sec, "/s") + " / " + size(h.net_tx_bytes_per_sec, "/s"));
+        el("sampled").textContent = "采样时间 " + date(overview.sampled_at) + " · Agent " + textOf(overview.agent_version);
+        render(overview.status, m, overview.processes || []);
         setReachable(true);
       })
       .catch(function () {
@@ -385,8 +525,11 @@
       });
   }
 
-  setInterval(refresh, REFRESH_MS);
-  refresh();
+  async function poll() {
+    await refresh();
+    setTimeout(poll, REFRESH_MS);
+  }
+  poll();
 })();
 </script>
 </body>

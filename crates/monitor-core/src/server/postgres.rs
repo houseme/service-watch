@@ -5,9 +5,65 @@ use tokio_postgres::{Client, NoTls, config::Host, types::Type};
 
 const MAX_BATCH: usize = 64;
 
+// Group and name cannot contain '/'. Old rows have no group attribution.
+pub(super) fn archive_key(group: &str, node: &str) -> String {
+    if group.is_empty() {
+        node.to_owned()
+    } else {
+        format!("{group}/{node}")
+    }
+}
+
+impl Server {
+    /// Operator-only local report. Counts observations, never invoices.
+    pub async fn usage_report(
+        &self,
+        group: &str,
+        period: &str,
+    ) -> Result<serde_json::Value, String> {
+        let (year, month) = period
+            .split_once('-')
+            .filter(|(y, m)| {
+                y.len() == 4
+                    && m.len() == 2
+                    && y.bytes().chain(m.bytes()).all(|c| c.is_ascii_digit())
+            })
+            .ok_or("expected UTC month YYYY-MM")?;
+        let year: i32 = year.parse().map_err(|_| "invalid year")?;
+        let month: i32 = month.parse().map_err(|_| "invalid month")?;
+        if year < 1 || !(1..=12).contains(&month) || !valid(group) {
+            return Err("expected named group and valid UTC month YYYY-MM".into());
+        }
+        let db = self
+            .database
+            .as_ref()
+            .ok_or("usage reporting requires postgres_env")?;
+        let rows = tokio::time::timeout(Duration::from_secs(30), db.monthly(group, year, month))
+            .await
+            .map_err(|_| "usage query timed out")?
+            .map_err(|_| "usage query failed; check archive availability and read permissions")?;
+        let mut daily = BTreeMap::<String, i64>::new();
+        let mut active_nodes = 0;
+        for row in rows {
+            let count: i64 = row.get(1);
+            if let Some(day) = row.get::<_, Option<String>>(0) {
+                daily.insert(day, count);
+            } else {
+                active_nodes = count;
+            }
+        }
+        Ok(serde_json::json!({
+            "basis":"archived_node_days_utc", "provisional":true,
+            "group":group, "month":period, "active_nodes":active_nodes,
+            "active_node_days":daily.values().sum::<i64>(),
+            "days_with_samples":daily.len(), "daily":daily,
+        }))
+    }
+}
+
 enum Job {
-    Save(String, Sample),
-    Read(String, i64, i64, oneshot::Sender<Vec<Sample>>),
+    Save(String, Box<Sample>),
+    Read(Vec<String>, i64, i64, oneshot::Sender<Vec<Sample>>),
 }
 
 // A timed-out statement can leave the socket driver pending indefinitely.
@@ -41,6 +97,37 @@ impl Database {
             rx: Mutex::new(Some(rx)),
         })
     }
+    // Independent read-only connection. A monthly scan must not block the
+    // bounded live archive worker or create tables on an empty database.
+    async fn monthly(
+        &self,
+        group: &str,
+        year: i32,
+        month: i32,
+    ) -> Result<Vec<tokio_postgres::Row>, tokio_postgres::Error> {
+        let (db, connection) = self.config.connect(NoTls).await?;
+        let mut driver = tokio::task::JoinSet::new();
+        driver.spawn(connection);
+        db.query_typed(
+            "WITH period AS (SELECT make_date($1,$2,1)::timestamp AS start_at),
+             activity AS (
+                 SELECT DISTINCT node, (recorded_at AT TIME ZONE 'UTC')::date AS day
+                 FROM service_watch_samples, period
+                 WHERE recorded_at >= (start_at AT TIME ZONE 'UTC')
+                   AND recorded_at < ((start_at + interval '1 month') AT TIME ZONE 'UTC')
+                   AND starts_with(node, $3 || '/')
+             )
+             SELECT to_char(day, 'YYYY-MM-DD'), count(DISTINCT node)
+             FROM activity GROUP BY GROUPING SETS ((day), ()) ORDER BY day NULLS LAST",
+            &[
+                (&year, Type::INT4),
+                (&month, Type::INT4),
+                (&group, Type::TEXT),
+            ],
+        )
+        .await
+    }
+
     pub(super) fn start(&self, workers: &mut tokio::task::JoinSet<()>) {
         let mut rx = self.rx.lock().unwrap().take().unwrap();
         let config = self.config.clone();
@@ -66,24 +153,29 @@ impl Database {
         });
     }
     pub(super) fn enqueue(&self, node: &str, sample: &Sample) {
-        if self
-            .tx
-            .try_send(Job::Save(node.into(), sample.clone()))
-            .is_err()
-        {
+        // Reserve first so an unavailable archive never allocates a sample.
+        if let Ok(slot) = self.tx.try_reserve() {
+            slot.send(Job::Save(node.into(), Box::new(sample.clone())));
+        } else {
             eprintln!("PostgreSQL archive queue full, sample dropped");
         }
     }
     pub(super) async fn history(
         &self,
         node: &str,
+        group: &str,
+        include_legacy: bool,
         before: Option<i64>,
         limit: usize,
     ) -> Result<Vec<Sample>, ()> {
         let (tx, rx) = oneshot::channel();
+        let mut keys = vec![archive_key(group, node)];
+        if include_legacy && !group.is_empty() {
+            keys.push(node.to_owned());
+        }
         self.tx
             .try_send(Job::Read(
-                node.into(),
+                keys,
                 before.unwrap_or(i64::MAX),
                 limit as i64,
                 tx,
@@ -141,7 +233,7 @@ async fn execute(
             )
             .await?;
         }
-        Job::Read(name, before, limit, tx) => {
+        Job::Read(keys, before, limit, tx) => {
             if tx.is_closed() {
                 return Ok(());
             }
@@ -149,9 +241,9 @@ async fn execute(
             let rows = db
                 .query_typed(
                     "SELECT id,sample FROM service_watch_samples
-                 WHERE node=$1 AND id<$2 ORDER BY id DESC LIMIT $3",
+                 WHERE node=ANY($1) AND id<$2 ORDER BY id DESC LIMIT $3",
                     &[
-                        (&name, Type::TEXT),
+                        (&keys, Type::TEXT_ARRAY),
                         (&before, Type::INT8),
                         (&limit, Type::INT8),
                     ],
@@ -186,6 +278,8 @@ mod tests {
                     archive_id: None,
                     at: SystemTime::now(),
                     cpu_percent: None,
+                    host: None,
+                    services: None,
                     memory_used_bytes: None,
                     critical: n,
                     fatal: 0,
@@ -196,7 +290,7 @@ mod tests {
         save(1);
         let (tx, rx) = oneshot::channel();
         db.tx
-            .try_send(Job::Read(node.clone(), i64::MAX, 2, tx))
+            .try_send(Job::Read(vec![node.clone()], i64::MAX, 2, tx))
             .unwrap();
         save(2);
         db.start(&mut workers);
@@ -205,14 +299,23 @@ mod tests {
             before_last.iter().map(|s| s.critical).collect::<Vec<_>>(),
             [0, 1]
         );
-        assert_eq!(db.history(&node, None, HISTORY_CAP).await.unwrap().len(), 3);
+        assert_eq!(
+            db.history(&node, "", true, None, HISTORY_CAP)
+                .await
+                .unwrap()
+                .len(),
+            3
+        );
         drop(workers);
         let db = Database::new("SW_TEST_PG").unwrap();
         let mut workers = tokio::task::JoinSet::new();
         db.start(&mut workers);
-        let saved = db.history(&node, None, HISTORY_CAP).await.unwrap();
+        let saved = db
+            .history(&node, "", true, None, HISTORY_CAP)
+            .await
+            .unwrap();
         assert_eq!(
-            db.history(&node, None, 2)
+            db.history(&node, "", true, None, 2)
                 .await
                 .unwrap()
                 .iter()
@@ -221,11 +324,14 @@ mod tests {
             [1, 2]
         );
         assert_eq!(
-            db.history(&node, saved[2].archive_id, 1).await.unwrap()[0].critical,
+            db.history(&node, "", true, saved[2].archive_id, 1)
+                .await
+                .unwrap()[0]
+                .critical,
             1
         );
         assert_eq!(
-            db.history(&node, saved[1].archive_id, HISTORY_CAP)
+            db.history(&node, "", true, saved[1].archive_id, HISTORY_CAP)
                 .await
                 .unwrap()
                 .len(),
@@ -235,8 +341,68 @@ mod tests {
             saved.iter().map(|s| s.critical).collect::<Vec<_>>(),
             [0, 1, 2]
         );
+        // Month boundaries use UTC regardless of database session timezone.
+        let group = format!(
+            "g{}",
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let (client, conn) = db.config.connect(NoTls).await.unwrap();
+        let driver = tokio::spawn(conn);
+        client
+            .execute(
+                "INSERT INTO service_watch_samples(node,recorded_at,sample)
+            VALUES ($1,'2024-01-31 23:59:59+00','{}'),
+                   ($1,'2024-02-01 00:00:00+00','{}'),
+                   ($1,'2024-02-01 12:00:00+00','{}'),
+                   ($1,'2024-02-29 23:59:59+00','{}'),
+                   ($2,'2024-02-29 23:59:59+00','{}'),
+                   ($2,'2024-03-01 00:00:00+00','{}'),
+                   ($3,'2024-02-01 00:00:00+00','{}')",
+                &[
+                    &archive_key(&group, "a"),
+                    &archive_key(&group, "b"),
+                    &archive_key(&format!("{group}2"), "c"),
+                ],
+            )
+            .await
+            .unwrap();
+        let server = Server::from_toml("postgres_env='SW_TEST_PG'").unwrap();
+        let report = server.usage_report(&group, "2024-02").await.unwrap();
+        assert_eq!(report["active_nodes"], 2);
+        assert_eq!(report["active_node_days"], 3);
+        assert_eq!(
+            report["daily"],
+            serde_json::json!({"2024-02-01":1,"2024-02-29":2})
+        );
+        assert_eq!(
+            server.usage_report(&group, "2024-04").await.unwrap()["active_nodes"],
+            0
+        );
+        assert!(server.usage_report(&group, "2024-13").await.is_err());
+        driver.abort();
+        // Same node name after reassignment. Untagged legacy rows stay global.
+        let old_group = format!("{group}-west");
+        let new_group = format!("{group}-east");
+        for (group, critical) in [(&old_group, 4), (&new_group, 5)] {
+            let mut sample = saved[0].clone();
+            sample.critical = critical;
+            db.enqueue(&archive_key(group, &node), &sample);
+        }
+        for (legacy, expected) in [(false, vec![5]), (true, vec![0, 1, 2, 5])] {
+            let rows = db
+                .history(&node, &new_group, legacy, None, HISTORY_CAP)
+                .await
+                .unwrap();
+            assert_eq!(
+                rows.iter().map(|s| s.critical).collect::<Vec<_>>(),
+                expected
+            );
+        }
         assert!(
-            db.history(&format!("{node}-other"), None, HISTORY_CAP)
+            db.history(&format!("{node}-other"), "", true, None, HISTORY_CAP)
                 .await
                 .unwrap()
                 .is_empty()
@@ -260,13 +426,19 @@ async fn unreachable_archive_fails_history_without_blocking_collection() {
     };
     let mut workers = tokio::task::JoinSet::new();
     db.start(&mut workers);
-    assert!(db.history("offline", None, HISTORY_CAP).await.is_err());
+    assert!(
+        db.history("offline", "", true, None, HISTORY_CAP)
+            .await
+            .is_err()
+    );
     db.enqueue(
         "live",
         &Sample {
             archive_id: None,
             at: SystemTime::now(),
             cpu_percent: Some(1.),
+            host: None,
+            services: None,
             memory_used_bytes: None,
             critical: 0,
             fatal: 0,

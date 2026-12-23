@@ -127,9 +127,78 @@ impl HealthLevel {
     }
 }
 
+/// Why the agent was stopping this instance. An unexpected exit alone
+/// does not establish a crash (a service can exit successfully on its own).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitReason {
+    Unexpected,
+    Manual,
+    Dependency,
+    Recovery,
+}
+
+/// Last matching sample, which can predate the actual exit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExitSample {
+    pub at: SystemTime,
+    pub cpu_usage_percent: Option<f32>,
+    pub memory_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceExit {
+    pub at: SystemTime,
+    pub reason: ExitReason,
+    pub identity: Option<ProcessIdentity>,
+    pub code: Option<i32>,
+    pub signal: Option<i32>,
+    /// Unix wait status only. Does not imply a dump file is accessible.
+    pub core_dumped: Option<bool>,
+    pub uptime_ms: u64,
+    pub fast_exit: bool,
+    pub sample: Option<ExitSample>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub observed_children: Vec<ProcessIdentity>,
+}
+
+impl std::fmt::Display for ServiceExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(id) = self.identity {
+            write!(f, "PID {} · ", id.pid.0)?;
+        }
+        if let Some(signal) = self.signal {
+            write!(f, "signal {signal}")?;
+        } else if let Some(code) = self.code {
+            write!(f, "code {code} (0x{:08X})", code as u32)?;
+        } else {
+            f.write_str("stopped")?;
+        }
+        if self.core_dumped == Some(true) {
+            f.write_str(" · core")?;
+        }
+        write!(f, " · {} ms", self.uptime_ms)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceStatus {
+    pub started_at: Option<SystemTime>,
+    pub uptime_secs: Option<u64>,
+    pub stopping: Option<ExitReason>,
+    pub waiting_for_dependencies: bool,
+    pub retry_in_ms: Option<u64>,
+    pub restart_limit: u32,
+    pub restart_window_secs: u64,
+    pub spawn_error: Option<String>,
+    pub last_unexpected_exit: Option<Box<ServiceExit>>,
+}
+
 /// 单个 target 的运行态摘要。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TargetStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceStatus>,
     pub name: String,
     pub mode: TargetMode,
     pub health: HealthLevel,
@@ -161,6 +230,11 @@ pub struct StatusReport {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MetricsReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<super::snapshot::HostMetrics>,
+    /// Current interface addresses for node lookup. Absent on older agents.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub node_ips: Vec<std::net::IpAddr>,
     // ---- 告警管道 ----
     pub alerts_sent: u64,
     pub alert_delivery_failures: u64,
@@ -175,6 +249,10 @@ pub struct MetricsReport {
     pub probe_skipped: u64,
     // ---- 恢复 ----
     pub restarts_total: u64,
+    pub unexpected_exits_total: u64,
+    pub spawn_failures_total: u64,
+    /// Services with recovery in progress or waiting on dependencies (excludes Fatal).
+    pub services_pending: u64,
     pub state_transitions_total: u64,
     pub fatal_targets: u64,
     // ---- 采集与降级 ----
@@ -211,6 +289,8 @@ pub struct MetricsReport {
 /// Never includes configuration, environment, or raw collector error strings.
 #[derive(Serialize, Deserialize)]
 pub struct Overview {
+    #[serde(default)]
+    pub per_core_usage: Vec<Option<f32>>,
     #[serde(default)]
     pub agent_version: Option<String>,
     pub status: StatusReport,

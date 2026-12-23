@@ -9,8 +9,17 @@ struct Args {
     config: Option<PathBuf>,
     #[arg(long)]
     check_config: bool,
+    /// Print provisional archived node-days for a UTC month (YYYY-MM) and exit.
+    #[cfg(feature = "postgres")]
+    #[arg(long, requires_all = ["usage_group","config"], conflicts_with = "check_config")]
+    usage_month: Option<String>,
+    /// Exact named group to include in the local usage report.
+    #[cfg(feature = "postgres")]
+    #[arg(long, requires = "usage_month")]
+    usage_group: Option<String>,
     /// Start the local Server and its native read-only dashboard.
     #[cfg(feature = "desktop")]
+    #[cfg_attr(feature = "postgres", arg(conflicts_with = "usage_month"))]
     #[arg(long, conflicts_with = "check_config")]
     desktop: bool,
 }
@@ -23,6 +32,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None => String::new(),
     };
     let server = monitor_core::server::Server::from_toml(&text)?;
+    #[cfg(feature = "postgres")]
+    if let (Some(month), Some(group)) = (args.usage_month, args.usage_group) {
+        println!("{}", server.usage_report(&group, &month).await?);
+        return Ok(());
+    }
     if args.check_config {
         println!("config ok");
         return Ok(());

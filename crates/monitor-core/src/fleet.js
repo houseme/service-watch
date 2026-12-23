@@ -51,7 +51,7 @@ function button(text, action, cls = 'link') {
   return b;
 }
 const online = (n) => n.state === 'online';
-const risk = (n) => online(n) && !!(n.critical || n.fatal || n.ready === false);
+const risk = (n) => online(n) && (n.needs_attention ?? !!(n.warning || n.critical || n.fatal || n.services_pending || n.ready === false));
 const memory = (n) =>
   n.memory_total_bytes && n.memory_used_bytes != null
     ? (100 * n.memory_used_bytes) / n.memory_total_bytes
@@ -163,7 +163,7 @@ function stats(list) {
       );
       card.append(icon(shape, 23), el('strong', list.filter((n) => stateMatches(n, state)).length));
       card.setAttribute('aria-pressed', String(!!state && $('#state').value === state));
-      if (state === 'risk') card.title = '在线节点中存在严重检查、Fatal 锁定或尚未就绪';
+      if (state === 'risk') card.title = '在线节点中存在警告、严重检查、Fatal 锁定或尚未就绪';
       return card;
     }),
   );
@@ -211,6 +211,13 @@ function row(n) {
   node.append(
     el('small', [n.group || '未分组', n.push ? '推送' : n.agent_version].filter(Boolean).join(' · ')),
   );
+  const ips = n.node_ips || [];
+  const query = $('#search').value.trim().toLowerCase();
+  const match = ips.find((ip) => ip.toLowerCase().includes(query)) || ips[0];
+  const address = el('small', (n.state === 'offline' ? '上次 IP ' : 'IP ') +
+    (match || '—') + (ips.length > 1 ? ' (+' + (ips.length - 1) + ')' : ''));
+  address.title = ips.join(', ');
+  node.append(address);
   name.append(node);
   const live = online(n),
     offline = n.state === 'offline';
@@ -222,15 +229,19 @@ function row(n) {
   const health = el('span', null, 'health');
   if (!live) health.textContent = errors[n.error] || n.error || '等待采集';
   else if (risk(n)) {
-    health.classList.add('critical');
+    health.classList.add(n.critical || n.fatal ? 'critical' : 'pending');
     health.textContent = [
       n.ready === false ? '未就绪' : '',
+      n.warning ? '警告 ' + n.warning : '',
       n.critical ? '严重 ' + n.critical : '',
       n.fatal ? '锁定 ' + n.fatal : '',
+      n.services_pending ? '待就绪 ' + n.services_pending : '',
     ]
       .filter(Boolean)
       .join(' · ');
   } else health.textContent = n.push ? '无严重告警' : '已就绪';
+  if (live && n.unexpected_exits_total)
+    health.append(el('small', '意外退出 ' + n.unexpected_exits_total + ' 次', 'muted'));
   const last = el('span', ago(n.last_success), 'last muted');
   last.title = date(n.last_success);
   const arrow = button(null, open);
@@ -248,8 +259,11 @@ function row(n) {
   );
   return line;
 }
+function eventProblem(e) {
+  return e.error || e.ready === false || e.warning || e.critical || e.fatal || e.services_pending || e.unexpected_exits || e.spawn_failures;
+}
 function eventRow(e) {
-  const problem = e.critical || e.fatal;
+  const problem = eventProblem(e);
   const b = button(null, () => showDetail(e.node), 'event');
   const label = el('span', e.node);
   label.append(
@@ -258,7 +272,11 @@ function eventRow(e) {
       e.error
         ? errors[e.error] || e.error
         : problem
-          ? '严重 ' + e.critical + ' · 锁定 ' + e.fatal
+          ? [e.ready === false && 'Agent 未就绪', e.warning && '警告 ' + e.warning,
+             e.unexpected_exits && '新增意外退出 ' + e.unexpected_exits,
+             e.spawn_failures && '新增启动失败 ' + e.spawn_failures,
+             e.services_pending && '待就绪 ' + e.services_pending, e.critical && '严重 ' + e.critical,
+             e.fatal && '锁定 ' + e.fatal].filter(Boolean).join(' · ')
           : '连接正常 · 无严重告警',
     ),
   );
@@ -301,9 +319,12 @@ function render() {
   const state = logMode ? '' : $('#state').value;
   const type = logMode ? $('#eventFilter').value : '';
   const base = nodes.filter(
-    (n) => (!group || group === n.group) && [n.name, n.group].some((s) => s.toLowerCase().includes(query)),
+    (n) => (!group || group === n.group) &&
+      [n.name, n.group, ...(n.node_ips || [])].some((s) => s.toLowerCase().includes(query)),
   );
   const list = base.filter((n) => stateMatches(n, state));
+  // Refresh can change an address or state without a filter input event.
+  for (const name of chosen) if (!list.some((n) => n.managed && n.name === name)) chosen.delete(name);
   $('#clear').hidden = !(query || group || state || type);
   batchStatus();
   if (!logMode) {
@@ -325,7 +346,7 @@ function render() {
     const rows = list.slice(page * 10, page * 10 + 10).map(row);
     if (!rows.length) {
       const blank = nodes.length
-        ? empty('search', '没有匹配的节点', '试试其他名称、分组或状态。')
+        ? empty('search', '没有匹配的节点', '试试其他名称、IP、分组或状态。')
         : empty('nodes', '尚未接入节点', '在 Server 配置中添加 [[nodes]] 并重启，或等待首次签名心跳。');
       if (nodes.length) blank.append(button('清除筛选', reset));
       rows.push(blank);
@@ -335,7 +356,7 @@ function render() {
   const names = new Set(list.map((n) => n.name));
   const history = events
     .filter(
-      (e) => names.has(e.node) && (!type || type === (e.error || e.critical || e.fatal ? 'bad' : 'good')),
+      (e) => names.has(e.node) && (!type || type === (eventProblem(e) ? 'bad' : 'good')),
     )
     .reverse();
   eventPage = paginate('#eventPages', logMode ? history.length : 0, eventPage, 20, (i) => {
@@ -354,16 +375,20 @@ function pair(label, value) {
   line.append(el('span', label), el('span', value ?? '—'));
   return line;
 }
-function chart(field, label, color) {
+const rate = (v) => v == null ? '—' : bytes(v) + '/s';
+const temperature = (v) => v == null ? '—' : v.toFixed(1) + ' °C';
+function chart(field, label, color, fmt = String) {
+  const points = samples.map(s => ({ at: s.at, value: s[field] ?? s.host?.[field] ?? s.services?.[field] }));
   const panel = el('div');
-  const values = samples.filter((s) => s[field] != null);
+  const values = points.filter((s) => s.value != null);
   if (!values.length) return el('small', label + ' 暂无数据');
   const start = stamp(samples[0].at),
     span = Math.max(1, stamp(samples.at(-1).at) - start);
-  const peak = Math.max(...values.map((s) => s[field]));
-  const max = field === 'cpu_percent' ? 100 : Math.max(1, peak);
-  const fmt = (v) => (field === 'cpu_percent' ? pct(v) : field === 'memory_used_bytes' ? bytes(v) : v);
-  panel.append(pair(label + ' · 峰值 ' + fmt(peak), '最新 ' + fmt(values.at(-1)[field])));
+  const peak = Math.max(...values.map(s => s.value));
+  const min = Math.min(0, ...values.map(s => s.value));
+  const max = fmt === pct ? 100 : Math.max(1, peak);
+  const latest = points.at(-1).value;
+  panel.append(pair(label + ' · 峰值 ' + fmt(peak), '最新 ' + (latest == null ? '—' : fmt(latest))));
   const graph = svg('svg', {
     viewBox: '0 0 560 96',
     class: 'plot',
@@ -373,19 +398,19 @@ function chart(field, label, color) {
   for (const y of [9, 48, 87]) graph.append(svg('line', { x1: 4, x2: 556, y1: y, y2: y, stroke: '#e5ecef' }));
   let segment = '',
     path = '';
-  for (const s of samples) {
-    if (s[field] == null) {
+  for (const s of points) {
+    if (s.value == null) {
       segment = '';
       continue;
     }
     const x = 4 + (552 * (stamp(s.at) - start)) / span,
-      y = 87 - (78 * s[field]) / max;
+      y = 87 - (78 * (s.value - min)) / (max - min);
     path += (segment ? 'L' : 'M') + x + ' ' + y + ' ';
     segment = 'L';
     if (values.length < 60) {
       const dot = svg('circle', { cx: x, cy: y, r: 3, fill: color });
       const title = svg('title', {});
-      title.textContent = date(s.at) + ' · ' + fmt(s[field]);
+      title.textContent = date(s.at) + ' · ' + fmt(s.value);
       dot.append(title);
       graph.append(dot);
     }
@@ -393,6 +418,24 @@ function chart(field, label, color) {
   graph.append(svg('path', { d: path, stroke: color, 'stroke-width': 2, fill: 'none' }));
   panel.append(graph);
   return panel;
+}
+const recoveryLabels = {
+  starting: '启动验证', running: '运行中', suspect: '待确认', recovering: '恢复中',
+  forcekill: '强制停止', restarting: '重新拉起', crashloop: '反复退出或启动失败', fatal: '已锁定',
+};
+function recoveryLabel(t) {
+  const s = t.service;
+  if (t.recovery === 'fatal') return '已锁定 · 核查后 reset';
+  if (s?.waiting_for_dependencies) return '等待依赖服务就绪';
+  if (s?.stopping && t.recovery !== 'forcekill')
+    return ({ manual: '手动重启', dependency: '依赖重启', recovery: '故障恢复' }[s.stopping] || '停止') + ' · 等待退出';
+  return recoveryLabels[t.recovery] || t.recovery;
+}
+function exitSummary(exit) {
+  const cause = exit.signal != null ? '信号 ' + exit.signal : exit.code != null ?
+    '退出码 ' + exit.code + ' (0x' + (exit.code >>> 0).toString(16).padStart(8,'0').toUpperCase() + ')' : '服务停止';
+  return [exit.identity && 'PID ' + exit.identity.pid, cause, exit.core_dumped && 'Core 标记',
+    exit.fast_exit && '快速退出', '运行 ' + exit.uptime_ms + ' ms'].filter(Boolean).join(' · ');
 }
 function renderDetail() {
   $('#tabs')
@@ -418,21 +461,55 @@ function renderDetail() {
     panel.append(empty('nodes', '暂无可用快照', '等待节点首次成功采集。'));
     return;
   }
+  const targets = [...(d?.status.targets || [])].sort((a, b) => {
+    const rank = (t) => t.health === 'critical' ? 0 : t.health === 'warning' ? 1 : t.recovery === 'starting' ? 2 : 3;
+    return rank(a) - rank(b);
+  });
   if (view === 'summary') {
+    const issues = targets.filter((t) => t.health !== 'ok' || t.recovery === 'starting');
+    if (issues.length) {
+      const box = el('div', null, 'attention');
+      box.append(el('strong', '需关注的目标 · ' + issues.length));
+      for (const t of issues.slice(0, 3))
+        box.append(pair(t.name, [t.health === 'critical' ? '严重' : t.health === 'warning' ? '警告' : '',
+          recoveryLabel(t), t.service?.spawn_error].filter(Boolean).join(' · ')));
+      box.append(button('查看目标详情', () => { view = 'targets'; renderDetail(); }));
+      panel.append(box);
+    }
     panel.append(
       pair('接入方式', d ? '主动拉取' : '签名推送'),
+      pair('节点 IP', m.node_ips?.join(', ') || '—'),
       pair('Agent 版本', d?.agent_version),
+      pair('Agent 运行时间', m.uptime_secs == null ? '—' : m.uptime_secs + ' 秒'),
       pair('采样时间', date(d?.sampled_at || m.last_collect_at)),
       pair('监控目标', m.targets_total),
-      pair('运行中服务', m.services_running + ' / ' + m.services_total),
+      pair('服务存活', m.services_running + ' / ' + m.services_total),
+      pair('待就绪 / 已锁定', (m.services_pending ?? '—') + ' / ' + m.fatal_targets),
       pair(
         '检查分布',
         '正常 ' + m.checks_ok + ' · 警告 ' + m.checks_warning + ' · 严重 ' + m.checks_critical,
       ),
-      pair('Fatal 锁定', m.fatal_targets),
-      pair('累计重启', m.restarts_total),
-      el('h3', '历史趋势'),
+      pair('意外退出 / 启动失败', (m.unexpected_exits_total ?? '—') + ' / ' + (m.spawn_failures_total ?? '—')),
+      pair('启动尝试（含首次）', m.restarts_total),
     );
+    const h = m.host;
+    if (h) panel.append(
+      el('h3', '主机资源'),
+      pair('主机运行时间', h.uptime_secs == null ? '—' : h.uptime_secs + ' 秒'),
+      pair('负载 · 1 / 5 / 15 分钟', h.load_average?.map(v => v.toFixed(2)).join(' / ')),
+      pair('CPU / 可用内存', pct(h.cpu_percent) + ' / ' + bytes(h.memory_available_bytes)),
+      pair('Swap · 已用 / 总量', bytes(h.swap_used_bytes) + ' / ' + bytes(h.swap_total_bytes)),
+      pair('最高磁盘占用 / 最高温度', pct(h.disk_max_used_percent) + ' / ' + temperature(h.max_temperature_celsius)),
+      pair('单盘最大读 / 写', rate(h.disk_max_read_bytes_per_sec) + ' / ' + rate(h.disk_max_write_bytes_per_sec)),
+      pair('网络合计收 / 发', rate(h.net_rx_bytes_per_sec) + ' / ' + rate(h.net_tx_bytes_per_sec)),
+    );
+    const latest = targets.filter((t) => t.service?.last_unexpected_exit)
+      .sort((a, b) => stamp(b.service.last_unexpected_exit.at) - stamp(a.service.last_unexpected_exit.at))[0];
+    if (latest) {
+      const exit = latest.service.last_unexpected_exit;
+      panel.append(el('h3', '最近意外退出 · ' + latest.name), el('small', date(exit.at)), el('div', exitSummary(exit)));
+    }
+    panel.append(el('h3', '历史趋势'));
     if (!samples?.length) panel.append(el('small', samples ? '暂无历史样本' : '历史存储暂不可用'));
     else {
       panel.append(
@@ -453,11 +530,27 @@ function renderDetail() {
           );
         panel.append(navigation);
       }
-      if (d)
-        panel.append(
-          chart('cpu_percent', 'CPU', '#087b71'),
-          chart('memory_used_bytes', '已用内存', '#4d78c6'),
-        );
+      for (const [field, label, fmt, color] of [
+        ['services_running', '存活服务', String, '#087b71'],
+        ['services_total', '服务总数', String, '#4d78c6'],
+        ['services_pending', '待就绪', String, '#a25d16'],
+        ['restarts_total', '启动尝试累计（含首次）', String, '#4d78c6'],
+        ['unexpected_exits_total', '意外退出累计', String, '#c44a39'],
+        ['spawn_failures_total', '启动失败累计', String, '#c44a39'],
+        ['cpu_percent', 'CPU', pct, '#087b71'],
+        ['memory_used_bytes', '已用内存', bytes, '#4d78c6'],
+        ['memory_available_bytes', '可用内存', bytes, '#087b71'],
+        ['swap_used_bytes', '已用 Swap', bytes, '#4d78c6'],
+        ['disk_max_used_percent', '最高磁盘占用', pct, '#a25d16'],
+        ['disk_max_read_bytes_per_sec', '单盘最大读取', rate, '#087b71'],
+        ['disk_max_write_bytes_per_sec', '单盘最大写入', rate, '#4d78c6'],
+        ['net_rx_bytes_per_sec', '网络接收', rate, '#087b71'],
+        ['net_tx_bytes_per_sec', '网络发送', rate, '#4d78c6'],
+        ['max_temperature_celsius', '最高温度', temperature, '#a25d16'],
+      ]) {
+        if (samples.some(s => s[field] != null || s.host?.[field] != null || s.services?.[field] != null))
+          panel.append(chart(field, label, color, fmt));
+      }
       panel.append(chart('critical', '严重检查数', '#c44a39'));
     }
   } else if (!d) panel.append(empty('pulse', '此节点仅推送运行指标', '目标和硬件明细需要拉取式接入。'));
@@ -465,24 +558,53 @@ function renderDetail() {
     const levels = { ok: '正常', warning: '警告', critical: '严重' };
     if (!d.status.targets.length)
       panel.append(empty('nodes', '未配置监控目标', '该节点目前只提供主机监控。'));
-    for (const t of d.status.targets) {
+    const processes = new Map(d.processes.map(p => [p.identity.pid, p]));
+    for (const t of targets) {
       panel.append(
         el('h3', t.name, t.health === 'critical' ? 'critical' : ''),
         pair('模式', { supervise: '托管', attach: '只监控', check: '独立检查' }[t.mode]),
         pair('健康状态', levels[t.health]),
-        pair('恢复状态', t.recovery),
-        pair('窗口内重启', t.restarts_in_window),
         pair('检查项', t.checks.join('、') || '—'),
       );
+      if (t.identity) {
+        panel.append(pair('当前 PID', t.identity.pid));
+        const p = processes.get(t.identity.pid);
+        // Same two-second clock tolerance as the agent's identity check.
+        if (p && t.identity.start_time > 0 && p.identity.start_time > 0 &&
+            Math.abs(p.identity.start_time - t.identity.start_time) <= 2) {
+          panel.append(pair('进程 CPU / RSS', pct(p.cpu_usage_percent) + ' / ' + bytes(p.memory_bytes)),
+            pair('进程运行时间', p.uptime_secs == null ? '—' : p.uptime_secs + ' 秒'));
+        } else panel.append(pair('进程采样', '等待身份匹配'));
+      }
+      if (t.recovery) panel.append(pair('恢复状态', recoveryLabel(t)));
+      const s = t.service;
+      if (s?.spawn_error) panel.append(pair('启动失败', s.spawn_error));
+      if (s?.retry_in_ms != null) panel.append(pair('采样时重试等待', s.retry_in_ms + ' ms'));
+      if (s?.started_at) panel.append(pair('本次启动', date(s.started_at)));
+      if (t.recovery) panel.append(pair(s ? '自动重启 · ' + s.restart_window_secs + ' 秒内' : '窗口内重启',
+        t.restarts_in_window + (s ? ' / ' + (s.restart_limit || '不限') : '')));
+      const exit = s?.last_unexpected_exit;
+      if (exit) {
+        panel.append(pair('上次意外退出', date(exit.at)), el('div', exitSummary(exit)));
+        const sample = exit.sample;
+        if (sample) panel.append(pair('退出前采样 · ' + date(sample.at),
+          'CPU ' + pct(sample.cpu_usage_percent) + ' · RSS ' + bytes(sample.memory_bytes)));
+        if (exit.observed_children?.length)
+          panel.append(pair('最后观测子进程 PID', exit.observed_children.map((p) => p.pid).join(', ')));
+      }
     }
   } else {
     panel.append(
       pair('CPU', pct(d.cpu_percent)),
+      pair('逐核 CPU', d.per_core_usage?.map(pct).join(' · ') || '—'),
       pair('内存占用', bytes(d.memory_used_bytes) + ' / ' + bytes(d.memory_total_bytes)),
     );
     if (d.degradations.length) panel.append(pair('采集降级', d.degradations.join('、')));
     for (const [title, items, describe] of [
       ['磁盘 · 可用 / 总量', d.disks, (s) => bytes(s.available_bytes) + ' / ' + bytes(s.total_bytes)],
+      ['磁盘 · 读 / 写', d.disks, s => rate(s.read_bytes_per_sec) + ' / ' + rate(s.write_bytes_per_sec)],
+      ['网络 · 收 / 发', d.networks, s => rate(s.rx_bytes_per_sec) + ' / ' + rate(s.tx_bytes_per_sec)],
+      ['网卡 IP', d.networks, (s) => s.ips?.join(', ') || '—'],
       ['网络 · 本轮收 / 发', d.networks, (s) => bytes(s.received_bytes) + ' / ' + bytes(s.transmitted_bytes)],
       ['温度', d.temperatures, (s) => (s.celsius == null ? '—' : s.celsius + ' °C')],
       ['风扇', d.fans, (s) => (s.rpm == null ? '—' : s.rpm + ' RPM')],
@@ -490,7 +612,10 @@ function renderDetail() {
       ['进程 · CPU / 内存', d.processes, (s) => pct(s.cpu_usage_percent) + ' / ' + bytes(s.memory_bytes)],
     ]) {
       if (items.length) panel.append(el('h3', title));
-      for (const s of items) panel.append(pair(s.label ?? s.name ?? 'PID ' + s.identity.pid, describe(s)));
+      for (const s of items) {
+        const label = s.identity ? [s.name, 'PID ' + s.identity.pid].filter(Boolean).join(' · ') : s.label ?? s.name;
+        panel.append(pair(label, describe(s)));
+      }
     }
   }
 }
@@ -616,7 +741,9 @@ $('#batch').onclick = async () => {
     if (builtin === picked.length || (!builtin && versions.agent.length)) options.push('upgrade');
   }
   $('#operation').replaceChildren(...options.map((k) => new Option(actions[k], k)));
-  $('#scope').textContent = '已选择 ' + chosen.size + ' 台 · ' + [...chosen].join('、');
+  $('#scope').textContent = '已选择 ' + chosen.size + ' 台 · ' +
+    picked.map((n) => n.name + '（' + (n.state === 'offline' ? '上次 IP ' : '') +
+      (n.node_ips?.join(', ') || 'IP 未知') + '）').join('、');
   $('#results').replaceChildren();
   $('#submit').hidden = false;
   edit();
@@ -709,6 +836,102 @@ $('#actions').onclose = () => {
   render();
   refresh();
 };
+let reportSnapshot, reportRequest = 0;
+function renderReport(report, scope) {
+  const body = $('#reportBody'), m = report.total;
+  const heading = el('div', null, 'report-heading');
+  heading.append(el('strong', scope), el('small', 'Server 观测期 · ' + date(report.started_at) + ' — ' + date(report.generated_at)));
+  const cards = el('div', null, 'report-cards');
+  for (const [label, value] of [
+    ['已接入 / 已配置', m.connected_once + ' / ' + m.configured],
+    ['当前在线 / 离线', m.online + ' / ' + m.offline],
+    ['在线需关注', m.needs_attention],
+    ['存活服务 / 在线服务总数', m.services_running + ' / ' + m.services],
+  ]) {
+    const card = el('div');
+    card.append(el('small', label), el('strong', value));
+    cards.append(card);
+  }
+  body.replaceChildren(heading, cards);
+  if (!m.configured) {
+    body.append(empty('nodes', '尚无可见配置', '请核对分组授权与 Server 节点清单。'));
+    return;
+  }
+  const actions = [];
+  if (m.configured > m.connected_once) actions.push((m.configured - m.connected_once) + ' 台从未接入，核对地址、令牌和签名心跳');
+  if (m.offline) actions.push(m.offline + ' 台离线，核对最近成功时间与连接错误');
+  if (m.fatal_targets) actions.push(m.fatal_targets + ' 个目标锁定，核查退出记录后再解除');
+  if (m.needs_attention) actions.push(m.needs_attention + ' 台在线节点需关注，查看检查结果和恢复进度');
+  if (actions.length) {
+    const attention = el('div', null, 'attention');
+    attention.append(el('strong', '建议跟进'));
+    for (const action of actions) attention.append(el('div', action));
+    body.append(attention);
+  }
+  body.append(el('h3', '分组明细'));
+  const scroll = el('div', null, 'report-table'), table = el('table');
+  const row = (tag, values) => {
+    const tr = el('tr');
+    for (const value of values) tr.append(el(tag, value));
+    table.append(tr);
+  };
+  row('th', ['分组','配置','在线','离线','等待','需关注','断连','重连','意外退出','启动失败']);
+  const values = (label, r) => [label, r.configured, r.online, r.offline, r.pending, r.needs_attention,
+    r.disconnects, r.reconnects, r.unexpected_exits, r.spawn_failures];
+  for (const [group, counts] of Object.entries(report.groups)) row('td', values(group || '未分组', counts));
+  row('th', values('合计', m));
+  scroll.append(table);
+  body.append(scroll, el('h3', '统计说明'),
+    el('small', '已接入指本次 Server 启动后至少成功上报一次。等待包含尚无心跳的已配置节点。当前服务与锁定数仅统计在线节点。'),
+    el('small', '断连和重连按状态变化计数。意外退出与启动失败取连续在线样本的增量，可能漏记。报告不代表业务可用率或计费用量。'));
+}
+async function loadReport(group) {
+  const request = ++reportRequest;
+  const select = $('#reportGroup');
+  reportSnapshot = null;
+  $('#exportReport').disabled = $('#printReport').disabled = true;
+  $('#reportBody').textContent = '正在生成分组快照…';
+  try {
+    const report = await api(group === '*' ? 'report' : 'report?group=' + encodeURIComponent(group));
+    if (request !== reportRequest || !$('#report').open) return;
+    if (group === '*') {
+      select.replaceChildren(new Option('全部授权分组', '*'),
+        ...Object.keys(report.groups).map(g => new Option(g || '未分组', g)));
+    }
+    select.value = group;
+    renderReport(report, group === '*' ? '全部授权分组' : (group || '未分组'));
+    reportSnapshot = report;
+    $('#exportReport').disabled = $('#printReport').disabled = !report.total.configured;
+  } catch (err) {
+    if (request !== reportRequest) return;
+    if (err.code === 401) requireLogin();
+    else $('#reportBody').textContent = '报告不可用，请核对分组和 Server 版本后重试。';
+  }
+}
+$('#openReport').onclick = () => {
+  const group = $('#group').value || '*';
+  $('#reportGroup').replaceChildren(new Option('全部授权分组', '*'),
+    ...Array.from($('#group').options).slice(1).map(o => new Option(o.text, o.value)));
+  $('#reportGroup').value = group;
+  $('#report').showModal();
+  loadReport(group);
+};
+$('#reportGroup').onchange = $('#reportReload').onclick = () => loadReport($('#reportGroup').value);
+$('#report').onclose = () => {
+  reportRequest++;
+  reportSnapshot = null;
+  $('#reportBody').replaceChildren();
+  $('#reportGroup').replaceChildren();
+};
+$('#printReport').onclick = () => window.print();
+$('#exportReport').onclick = () => {
+  if (!reportSnapshot) return;
+  const link = el('a');
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(reportSnapshot, null, 2)], {type:'application/json'}));
+  link.download = 'service-watch-' + reportSnapshot.generated_at.secs_since_epoch + '.json';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+};
 function notice(message = '') {
   $('#notice').textContent = message;
   $('#notice').hidden = !message;
@@ -717,6 +940,12 @@ function requireLogin() {
   generation++;
   clearTimeout(timer);
   if ($('#detail').open) $('#detail').close();
+  if ($('#report').open) $('#report').close();
+  $('#openReport').hidden = true;
+  $('#rows').replaceChildren();
+  $('#events').replaceChildren();
+  $('#group').replaceChildren();
+  $('#search').value = '';
   session = null;
   token = '';
   nodes = [];
@@ -752,7 +981,8 @@ async function refresh() {
     if ($('#login').open) $('#login').close();
     $('#app').hidden = false;
     $('#logout').hidden = !actor.name;
-    $('#identity').replaceChildren(icon('user'), [actor.name, roles[actor.role]].filter(Boolean).join(' · '));
+    $('#openReport').hidden = false;
+    $('#identity').replaceChildren(icon('user'), [actor.name, roles[actor.role], actor.groups && actor.groups.length + ' 个授权分组'].filter(Boolean).join(' · '));
     notice(recent.status === 'rejected' ? '事件记录加载失败。' : '');
     const group = $('#group'),
       last = group.value;
@@ -761,7 +991,7 @@ async function refresh() {
       ...[...new Set(nodes.map((n) => n.group).filter(Boolean))].sort().map((g) => new Option(g, g)),
     );
     if ([...group.options].some((o) => o.value === last)) group.value = last;
-    for (const name of chosen) if (!nodes.some((n) => n.managed && n.name === name)) chosen.delete(name);
+
     $('#info').replaceChildren(
       el('span', null, 'dot'),
       '更新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false }),

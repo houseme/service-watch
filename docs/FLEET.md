@@ -80,7 +80,7 @@ cargo build --release --locked -p monitor-agent --bin monitor-server --no-defaul
 ### 查看和排障
 
 - Server 启用用户认证时，在窗口中输入 Server 用户令牌，或在启动前提供 `SERVICE_WATCH_SERVER_TOKEN` 环境变量。建议使用 viewer 角色，不要使用 Agent 的控制令牌。查看器只接受回环 IP，禁用代理和重定向。
-- 每 5 秒自动读取节点、事件、所选节点详情及历史。点击状态卡筛选，输入节点名或分组搜索，点击节点切换右侧详情。右栏可滚动查看最近事件、目标健康和磁盘空间。
+- 每 5 秒自动读取节点、事件、所选节点详情及历史。点击状态卡筛选，输入节点名、分组或 IP 片段搜索，点击节点切换右侧详情。右栏可滚动查看最近事件、目标健康和磁盘空间。
 - CPU 或严重检查数趋势展示最近 48 个样本。推送节点只提供运行指标。历史查询失败时仍保留可用的实时数据，断连时提示数据可能过期，认证失效时清空已显示的快照。
 - 桌面端只请求最近 12 条事件和 48 条采样。旧版 Server 对 limit 返回 400 时，查看器会去掉该参数重试一次；鉴权失败时立即清空数据。
 - 原生窗口只读。重启、配置切换和升级等写操作继续在已有 Web 看板或管理 API 中完成。
@@ -117,7 +117,7 @@ cargo build --release --locked -p monitor-agent --bin monitor-server --no-defaul
 
 ## 看板日常操作
 
-1. **排查异常**。节点总览默认将离线节点排在最前。点击统计卡切换筛选，或直接按名称、分组、连接状态筛选。统计卡随搜索和分组变化。“在线异常”是在线节点的子集，包括未就绪、严重检查数大于零或存在 Fatal 锁定的节点。单纯资源使用率高不会计入该数值。
+1. **排查异常**。节点总览默认将离线节点排在最前。点击统计卡切换筛选，或直接按名称、分组、连接状态筛选。统计卡随搜索和分组变化。“在线异常”是在线节点的子集，包括 Agent 未就绪、服务待就绪、警告或严重检查以及 Fatal 锁定。单纯资源使用率高不会计入该数值。
 2. **查看详情**。点击节点名打开侧栏，按概况、监控目标、资源和原始数据查看。离线时上次成功的数据仍可查阅。签名推送节点仅有运行指标。启用 PostgreSQL 后，可从趋势区翻阅更早记录并返回最新样本。
 3. **追踪变化**。从最近事件进入事件记录，按节点、分组和事件类型筛选。事件表示记录当时的状态，点击后打开的是该节点最近一次快照。右上角可暂停自动刷新，或选择 5 秒、15 秒、1 分钟。该操作只改变浏览器查询频率。
 4. **批量操作**。操作员或管理员可勾选获授权的节点，点击“批量操作”，选择动作、填写目标或版本，核对节点与参数后确认执行。变更筛选和排序会清空选择。提交后按节点查看结果，已入队的动作仍需核实。内置升级器与外部适配器混选时不显示升级选项。
@@ -127,7 +127,7 @@ cargo build --release --locked -p monitor-agent --bin monitor-server --no-defaul
 ## 跨主机接入
 
 1. Agent 需要包含默认的 `control-http` 功能及新增的 `GET /v1/overview`。在 Agent 的 `[control]` 配置内网监听地址、`tls_cert`、`tls_key` 和独立的 `token`。只允许管理机访问该端口。
-2. 在管理机配置同一令牌对应的环境变量。现有 Agent 的控制令牌也能执行管理操作，应按管理凭据保护。只读模式下 Server 仅发送 GET，不记录令牌，也不通过 API 返回节点地址或请求头。
+2. 在管理机配置同一令牌对应的环境变量。现有 Agent 的控制令牌也能执行管理操作，应按管理凭据保护。只读模式下 Server 仅发送 GET，不返回控制端点、令牌或请求头。节点详情与列表含 Agent 上报的网卡 IP，请限制读取范围。
 3. 在 Server 配置中为每台 Agent 增加一个节点。名称唯一，限 1 到 64 个 ASCII 字母、数字、点、连字符或下划线，不能单独使用 `.` 或 `..`。
 
 ```toml
@@ -150,7 +150,8 @@ token_env = "ORDERS_01_AGENT_TOKEN"
 | --- | --- |
 | GET / | Web 看板，支持令牌登录、分组筛选、事件及历史查看 |
 | GET /health | Server 本身存活，空清单或节点离线仍返回 200 |
-| GET /v1/session | 当前用户的 name 和 role。未配置用户时，name 为 null，role 为 viewer |
+| GET /v1/session | 当前用户的 name 和 role，限定账号另有 groups。未配置用户时，name 为 null，role 为 viewer |
+| GET /v1/report | 当前授权范围的运营快照，支持单组过滤，例如 `?group=east` |
 | GET /v1/nodes | 节点摘要、最近成功时间、连接状态及错误类别。managed、builtin_updater 和 push 分别标识可管理节点、内置升级器和推送模式 |
 | GET /v1/nodes/{name} | 最近一次成功的 overview 或 pushed、最近成功时间及当前错误。未知节点返回 404 |
 | GET /v1/nodes/{name}/history | limit 取 1 至 720，默认 720。数据库模式支持 before_id 翻页 |
@@ -166,9 +167,54 @@ token_env = "ORDERS_01_AGENT_TOKEN"
 - 失败时保留上次成功值，必须结合状态及 last_success 使用。恢复后自动覆盖。Server 重启清空内存缓存，可选 PostgreSQL 保留指标历史。看板每 5 秒读取缓存，不会额外轮询 Agent。
 - Agent 的 overview 组合最近一次状态、运行指标、硬件和进程采样。不同来源的更新时间可能不同，sampled_at 是硬件采集时间。时间字段沿用 SystemTime 的 secs_since_epoch 和 nanos_since_epoch。
 
+## 服务恢复和退出核对
+
+节点显示「待就绪」时，打开概况查看优先列出的异常目标，再进入「监控目标」核对当前 PID、等待依赖、重试时间、窗口预算及最近一次意外退出。签名推送提供聚合计数，按服务核查退出码与采样需要拉取模式或直接查询 Agent。详见[退出诊断](USAGE.md#exit-diagnostics)。
+
+事件列表记录待就绪数的变化和连续在线样本间新增的意外退出次数。首次接入、离线恢复或计数下降时不推断新增次数。节点已恢复时，过去的意外退出记录仍可查询。节点离线时请核对最近成功时间。
+
+## 按 IP 核对节点
+
+Web 和桌面看板支持按 IPv4、IPv6 片段搜索。Web 列表优先展示命中的地址，点击节点查看全部上报地址。拉取节点的「资源」页还能按网卡核对。离线节点保留上次成功值，请同时核对 `state` 和 `last_success`。批量操作仍按节点名执行。
+
+以下示例适用于本机无鉴权的 Server。启用用户认证时沿用 Bearer 令牌。
+
+```bash
+curl -fsS 'http://127.0.0.1:9180/v1/nodes?ip=192.0.2.10'
+curl -fsS 'http://127.0.0.1:9180/v1/nodes?ip=2001:db8::1'
+```
+
+- `ip` 按地址值精确匹配，返回所有匹配节点，无匹配返回空数组，格式错误返回 400。旧版 Server 可能忽略查询参数，请先升级 Server。
+- Agent 状态页和 `monitorctl metrics` 显示本机地址摘要。Server 列表字段为 `node_ips`，详情对应 `overview.metrics.node_ips` 或 `pushed.node_ips`。旧 Agent 或无可用地址时摘要为空，页面显示「—」。`monitorctl dump-snapshot` 的 `hardware.networks[].ips` 包含各网卡原始地址。
+- 地址来自 Agent 所在网络环境，可能包含容器、VPN、虚拟网卡或链路本地地址。摘要排序去重，排除回环、未指定、多播和 IPv4 有限广播地址。不能据此推断公网出口、管理地址或唯一身份。
+- 签名推送到路径以 `/v1/heartbeat/{name}` 结尾的接收端时，最多发送排序后的前 256 个地址，以控制心跳大小。代理改写路径时请保留该后缀。其他指标推送、指标历史和 Prometheus 标签不携带新增地址字段。
+
+## 主机资源与服务历史
+
+Agent 的 `/v1/overview` 返回逐核 CPU、逐盘和逐网卡数据。Web 看板的「目标」页按 PID 与非零启动时间匹配进程，沿用 Agent 的 2 秒容差，展示 CPU、RSS、运行时长和恢复状态。匹配失败时等待下一次采样。推送模式只提供摘要。
+
+| 查询位置 | 字段 | 时间含义 |
+|---|---|---|
+| Agent 的 /metrics 和签名心跳 | host | sampled_at 是硬件采集时间，host.uptime_secs 是主机运行秒数，顶层 uptime_secs 是 Agent 运行秒数 |
+| Agent 的 /metrics/history 与 JSONL | report.host | 外层 at 分别表示评估时间与写入任务消费时间 |
+| Server 的 /v1/nodes/{name}/history 与 PostgreSQL | host、services | at 是中心接收时间，多条记录可能复用同一次采样 |
+
+- load_average 按 1、5、15 分钟排列。内存和 Swap 使用字节。温度取本轮有效读数中的最高摄氏度。磁盘占用按 100 × (总量 − 可用量) / 总量计算，跳过容量无效的盘。
+- 每秒速率用累计字节差除以两次采集的单调时钟间隔。首次采集、新设备、设备消失后重新出现或计数回退时，对应方向为空。磁盘读写累计值同时为零时，无法区分平台不支持和未发生 I/O，保守标为缺失。单次 dump-snapshot 无速率基线。
+- 磁盘读写各取有效设备最大值，可能来自不同设备。网络对有有效速率的接口求和，包含回环、网桥及虚拟接口，可能重复统计同一流量。任一方向完全缺测时显示「—」。容器部署看到的资源范围取决于系统暴露给 Agent 的视图。
+- services 记录服务总数、存活、待就绪、启动尝试（含首次）、意外退出和启动失败。累计值会随 Agent 重启或目标配置变化回退。事件只记录相邻成功观测间的正增量，首次连接、断线恢复和计数回退不补算。
+- 旧记录没有 host 或 services，读取时保留缺失。历史摘要不含设备名称、进程命令行和地址。原有 JSONL 轮转阈值不变，单条记录变大后同等磁盘空间保留的样本数会减少。所有已配置的指标接收端都会收到新增主机摘要。
+
+本机无鉴权时，可在两个采集周期后对照以下输出。
+
+```bash
+curl -fsS http://127.0.0.1:9170/v1/overview | jq '.metrics.host'
+curl -fsS 'http://127.0.0.1:9180/v1/nodes/local/history?limit=2' | jq '.[] | {at,host,services}'
+```
+
 ## Prometheus
 
-直接抓取 Agent 的 `/metrics?format=prometheus`。新增的 `service_watch_` 指标覆盖主机 CPU 和内存、磁盘容量及可用空间、网卡收发字节、温度、风扇、电压和已监控进程的 CPU 与内存。缺失值不输出。网卡 interval_bytes 是两轮采集之间的增量，不是累计计数器。设备标签包含采集序号和名称，排序变化会改变序号。进程标签为 PID，重启或复用时可能变化。原 JSON /metrics 及推送协议保持不变。
+直接抓取 Agent 的 `/metrics?format=prometheus`。新增的 `service_watch_` 指标覆盖主机运行时间、负载、全局与逐核 CPU、可用内存、Swap、磁盘容量及读写速率、网卡收发字节及速率（bytes_per_second）、温度、风扇、电压和已监控进程的 CPU 与内存。缺失值不输出。网卡 interval_bytes 是两轮采集之间的增量，不是累计计数器。设备标签包含采集序号和名称，排序变化会改变序号。进程标签为 PID，重启或复用时可能变化。JSON /metrics 和签名心跳的可选地址字段见上节。
 
 ## 节点登记及分组
 
@@ -176,7 +222,7 @@ token_env = "ORDERS_01_AGENT_TOKEN"
 
 1. Server 顶层设置 `enroll_from_env = true` 和 `interval_secs = 10`。启动前为每台节点单独设置环境变量 `SW_ENROLL_east__edge01` 这样的随机密钥，其中双下划线分隔组名和节点名。Server 启动时读取授权名单，最多 256 个节点，含静态清单。也可用没有 url 的 `[[nodes]]` 指定 name、group 和 push_secret_env。不同上报节点不可共用密钥。
 2. Agent 复用原有指标推送任务。将下例中的 secret 替换为与该节点对应的密钥，限制配置文件的读取权限。跨主机由可信 HTTPS 反向代理转发到 Server 的回环端口。请仅转发所需接口。
-3. 首次签名正确且时间有效的推送会自动登记该节点。它会出现在分组看板中，详情的 pushed 字段包含运行指标。此模式无硬件详情、业务目标明细或远程写权限。Agent 原有指标推送只有一个目的地址。
+3. 首次签名正确且时间有效的推送会自动登记该节点。它会出现在分组看板中，详情的 pushed 字段包含运行指标。此模式提供主机摘要，无逐设备详情、业务目标明细或远程写权限。Agent 原有指标推送只有一个目的地址。
 
 ```toml
 [collect]
@@ -194,7 +240,7 @@ secret = "replace-with-a-unique-random-secret"
 
 ## 用户、批量管理与审计
 
-以下配置是独立示例，顶层选项应放在所有表之前。用户令牌、Agent 控制令牌和签名密钥应分别生成。配置 users 后，数据 API 要求 Bearer 令牌，页面框架和健康检查仍公开，心跳独立验签。看板令牌只保存在当前页面内存中。权限作用于整个清单，group 仅用于筛选。
+以下配置是独立示例，顶层选项应放在所有表之前。用户令牌、Agent 控制令牌和签名密钥应分别生成。配置 users 后，数据 API 要求 Bearer 令牌，页面框架和健康检查仍公开，心跳独立验签。看板令牌只保存在当前页面内存中。省略 `groups` 的账号保留全清单权限。
 
 ```toml
 listen = "127.0.0.1:9180"
@@ -211,11 +257,13 @@ blue = "/etc/service-watch/blue.toml"
 name = "observer"
 role = "viewer"
 token_env = "SW_VIEW_TOKEN"
+groups = ["east"]
 
 [[users]]
 name = "oncall"
 role = "operator"
 token_env = "SW_OPERATOR_TOKEN"
+groups = ["east"]
 
 [[users]]
 name = "release"
@@ -236,7 +284,11 @@ managed = true
 | operator | 另可执行 check 和 restart |
 | admin | 另可执行 reset、deploy 和 upgrade |
 
-未配置用户时禁止所有管理动作。管理员和操作员需要 audit_path。目标必须显式配置 managed 和 token_env。管理节点名及升级版本不能以连字符开头。请在首次操作前准备好可写审计目录。systemd 示例通过 StateDirectory 提供 /var/lib/monitor-server。按实际容量安排外部归档。
+显式分组列表只能填写已配置的非空组名，区分大小写。空列表、重复、未知组和通配符会导致配置检查失败。限定账号看不到未分组节点。升级 Server 后请核对 `/v1/session` 的分组。
+
+授权范围同时约束列表、IP 检索、详情、历史、事件、报告和管理动作。组外详情或历史返回 404，混合授权批次整批返回 403。限定分组的只读用户和操作员看不到版本目录。管理员仍能使用全局版本目录，配置路径、升级适配器、审计和数据库在同一 Server 内共享。严格隔离的客户请分别部署。
+
+未配置用户时禁止所有管理动作。管理员和操作员需要 audit_path。目标必须显式配置 managed 和 token_env，且至少有一个覆盖该节点的操作员或管理员。若仅预留管理权限，请先补齐授权或关闭 managed。管理节点名及升级版本不能以连字符开头。请在首次操作前准备好可写审计目录。systemd 示例通过 StateDirectory 提供 /var/lib/monitor-server。按实际容量安排外部归档。
 
 `GET /v1/versions` 返回已登记的配置及外部适配器版本名。向 `POST /v1/actions` 提交 JSON，例如在管理机上触发立即检查。
 
@@ -254,13 +306,26 @@ curl --fail-with-body -H "Authorization: Bearer $SW_OPERATOR_TOKEN" \
 - 升级前确认节点就绪及现有版本，版本一致则跳过。外部部署程序限时 120 秒，退出成功后最多再等 60 秒，直接回查就绪状态和版本。失败、超时或未验证会停止后续升级，剩余节点返回 not_attempted。超时后应核查外部部署任务是否仍在执行。
 - 每批 1 至 32 个不同节点，整批先校验再串行执行。并发批次返回 409。审计先写意图并同步落盘，再按节点写结果。审计写失败返回 503，已执行的动作不会撤销。客户端断开后已接收的任务仍可继续。queued 只表示 Agent 已入队，unknown 表示请求结果未知。请核对状态和 Agent 日志后再决定是否重试。
 
+## 运营报告与用量核对
+
+Web 的“运营报告”默认沿用当前分组。列表搜索、状态和分页不影响报告。可另选分组、更新快照、下载 JSON 或打印为 PDF。向单个团队交付前核对标题与分组。报告不含节点名、IP、令牌或进程明细。
+
+```bash
+curl -fsS -H "Authorization: Bearer $SW_VIEW_TOKEN" 'http://127.0.0.1:9180/v1/report?group=east'
+```
+
+- 省略 `group` 查询全部授权分组。全局账号用 `?group=` 查未分组节点。不存在或未授权的分组返回 404。未知查询参数返回 400。
+- `configured` 包括未收到首次有效心跳的授权清单项，可能大于页面可见节点数。`connected_once` 表示 Server 本次运行期间至少接入一次。`online + offline + pending = configured`，其中 pending 为等待首次结果。服务、异常和锁定数只汇总当前在线节点。
+- 断连和重连统计首次接入后的连接变化。意外退出和启动失败只累计连续在线样本的非负增量。Server 重启会重置观测期，Agent 计数回退、失联或轮询间隔内的变化可能造成漏记。不据此计算业务 SLA。
+- 托管试点另用本地 `--usage-group` 和 `--usage-month` 按归档时间核对 UTC 节点日，示例见[试用与交付](PILOT.md)。只需含 `postgres_env` 的独立配置和可读归档的数据库账户。命令直接访问数据库，不经过 Web 用户授权，运行环境和输出仅限受信运维人员。无记录时无法区分未接入、错误组名及数据缺失。查询限时 30 秒，建议在低峰或专用只读副本执行。
+
 ## 事件与历史存储
 
 事件与历史查询均可传 `?limit=N`，只取最新 N 条，按旧到新返回。超出各自范围返回 400。数据库查询同时提供 before_id 时先排除该 ID 及更新的记录，再截取最新 N 条。
 
 `GET /v1/events` 按时间顺序返回最近 1024 条连接状态、严重检查数和 Fatal 数变化，供看板显示。计数相同的不同故障需要查看 Agent 明细。事件保存在内存，告警通知及重试继续由 Agent 负责。
 
-`GET /v1/nodes/{name}/history` 默认返回最近 720 个成功样本。看板绘制 CPU 和严重检查数，显示可用采样点，不对离线时段补零。
+`GET /v1/nodes/{name}/history` 默认返回最近 720 个成功样本。Web 看板绘制主机资源、服务运行与恢复计数、严重检查数，显示可用采样点，不对离线时段补零。
 
 需要跨重启历史时，使用含 postgres 功能的 Server。没有数据库时省略 postgres_env 即可。Agent 不依赖数据库客户端。
 
@@ -270,7 +335,7 @@ cargo build --release -p monitor-agent --bin monitor-server --no-default-feature
 
 在 Server 顶层增加 `postgres_env = "SW_DATABASE"`。该变量使用 PostgreSQL 连接字符串，例如 `host=127.0.0.1 port=5432 user=service_watch dbname=service_watch`。仅允许单个回环 IP，连接不使用 TLS，需要远端存储时通过本机受保护的代理连接。请使用专用数据库和账户。首次使用创建 service_watch_samples 表及索引，需相应权限。
 
-启用后接口读取数据库，按 archive_id 升序返回最近 720 个样本。使用最早一条的 archive_id 作为 `?before_id=1234` 可向前翻页。历史以节点名区分，不要将旧节点名分配给其他机器。保留期由数据库管理员按 recorded_at 管理。归档使用独立的 1024 项有界队列，故障或过载可能丢样本；历史查询不可用时返回 503，实时看板和本机恢复继续工作。审计、用户、事件和节点清单不在此表中。
+启用后接口读取数据库，按 archive_id 升序返回最近 720 个样本。使用最早一条的 archive_id 作为 `?before_id=1234` 可向前翻页。命名分组的新记录在 node 列使用 `组名/节点名`，未分组仍使用节点名。限定账号只读当前组键，全局账号还可读同名旧记录。换组后原组记录不会转给新组。不要复用节点名。请更新依赖旧键的外部查询，回退旧 Server 时将看不到新组键数据。保留期由数据库管理员按 recorded_at 管理。归档使用独立的 1024 项有界队列，故障或过载可能丢样本；历史查询不可用时返回 503，实时看板和本机恢复继续工作。审计、用户、事件和节点清单不在此表中。
 
 ## 故障排查
 

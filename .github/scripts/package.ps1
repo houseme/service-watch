@@ -53,7 +53,7 @@ try {
                         Copy-Item docs/deploy/windows/install-service.ps1,config/windows.server.example.toml $dir
                     }
                 }
-                'monitor-server' { Copy-Item config/server.example.toml,docs/FLEET.md $dir }
+                'monitor-server' { Copy-Item config/server.example.toml,docs/FLEET.md,docs/PILOT.md $dir }
                 'monitor-updater' { Copy-Item config/updater.example.toml,docs/UPDATER.md $dir }
                 'monitorctl' { Copy-Item docs/USAGE.md $dir }
             }
@@ -84,6 +84,10 @@ try {
                 $relative = 'Service Watch.app/Contents/MacOS/monitor-desktop'
             }
             $unpacked = "$($stage.FullName)/check-$component/$name"
+            if ($member -eq 'monitor-server' -and ($members -contains $member) -and
+                !(Test-Path -LiteralPath "$unpacked/PILOT.md" -PathType Leaf)) {
+                throw "Missing pilot guide in $component"
+            }
             $file = "$unpacked/$relative"
             if ((Test-Path -LiteralPath $file -PathType Leaf) -ne ($members -contains $member)) {
                 throw "Unexpected package contents for $file"

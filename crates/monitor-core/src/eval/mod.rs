@@ -79,8 +79,8 @@ use crate::eval::state::{CheckStateMachine, Thresholds};
 use crate::model::alert::RECOVER_CHECK;
 use crate::model::alert::{AlertEvent, Category, Severity};
 use crate::model::control::{
-    ControlCommand, HealthLevel, MetricsSample, RecoveryState, StatusReport, TargetMode,
-    TargetStatus,
+    ControlCommand, ExitReason, ExitSample, HealthLevel, MetricsSample, RecoveryState, ServiceExit,
+    ServiceStatus, StatusReport, TargetMode, TargetStatus,
 };
 use crate::model::control::{METRICS_HISTORY_CAP, MetricsHistoryRing};
 use crate::model::ids::ProcessIdentity;
@@ -226,8 +226,17 @@ struct CheckRt {
     last_transition_wall: Option<SystemTime>,
 }
 
+/// Bound to one instance and discarded with the service on reload.
+struct PlannedStop {
+    reason: ExitReason,
+    identity: Option<ProcessIdentity>,
+    deadline: Option<Instant>,
+}
+
 /// 单个 supervise 服务的运行时条目。
 struct SvcRt {
+    // Diagnostic only. Keep the last nonempty sample if the shell outlives its children.
+    observed_children: Vec<ProcessIdentity>,
     cfg: ServiceCfg,
     policy: RestartPolicy,
     fsm: RecoveryFsm,
@@ -239,11 +248,10 @@ struct SvcRt {
     checks: Vec<usize>,
     /// 最近一次成功 spawn 的单调时刻 (startup_grace / 快照证据成熟判定)。
     last_spawn: Option<Instant>,
-    /// 控制平面 restart 的兜底强杀截止 (signal_stop 后 stop_grace 内未退出)。
-    restart_stop_deadline: Option<Instant>,
-    /// signal_stop 时的进程身份:deadline 到期仅当仍在运行**同一身份**才强杀
-    /// (第三轮 P0-2:否则优雅退出 → 新进程拉起后会被过期 deadline 强杀)。
-    restart_stop_identity: Option<ProcessIdentity>,
+    planned_stop: Option<PlannedStop>,
+    last_sample: Option<ExitSample>,
+    last_unexpected_exit: Option<Box<ServiceExit>>,
+    spawn_error: Option<String>,
     /// ForceKill 的 kill 截止：到期仍存活 → on_stop_result(false) → Fatal
     /// (Unix D 状态进程对 SIGKILL 免疫的兜底，SRE 评审 P0 配套)。
     kill_deadline: Option<Instant>,
@@ -256,6 +264,40 @@ struct SvcRt {
     /// monitorctl reset 解除 (显式承认未知实例已被人工处置)。
     orphan_suspected: bool,
     persisted_observed_identity: Option<ProcessIdentity>,
+}
+
+impl SvcRt {
+    /// Retain the last sample for this instance even if the final snapshot
+    /// arrives after the process has disappeared.
+    fn observe_process(&mut self, snap: &CollectOutput, identity: Option<ProcessIdentity>) {
+        if let Some(parent) = identity
+            && self
+                .last_spawn
+                .is_some_and(|start| snap.collected_at >= start)
+            && let Some(root) = find_by_identity(snap, &parent)
+        {
+            self.last_sample = Some(ExitSample {
+                at: snap.hardware.timestamp,
+                cpu_usage_percent: root.cpu_usage_percent,
+                memory_bytes: root.memory_bytes,
+            });
+            if !root.children.is_empty()
+                && !self
+                    .observed_children
+                    .iter()
+                    .copied()
+                    .eq(root.children.iter().map(|p| p.identity))
+            {
+                self.observed_children.clear();
+                for child in &root.children {
+                    self.observed_children.push(child.identity);
+                    tracing::info!(target = %self.cfg.name, parent_pid = parent.pid.0,
+                        pid = child.identity.pid.0, start_time = child.identity.start_time,
+                        image = child.name.as_deref(), "service child observed");
+                }
+            }
+        }
+    }
 }
 
 /// 单个 watch(attach) 目标的运行时条目。
@@ -304,6 +346,8 @@ struct Scheduler {
     /// Stub 必带 CollectorInit) 不计入事件，避免幻象降级 —— 评审 P2)。
     degradations_prev_present: Option<bool>,
     degradations_events: u64,
+    unexpected_exits_total: u64,
+    spawn_failures_total: u64,
     /// 上一次做 liveness 判定的单调采样时刻 (同一份快照在多个 tick 被
     /// 重复评估会让 confirmations 按 tick 而非按采集节奏累积 —— 第三轮 P2)。
     last_gone_eval_sample: Option<Instant>,
@@ -312,13 +356,6 @@ struct Scheduler {
     /// F20 停止顺序：控制面 restart X 时，先停 X 的 (传递) 被依赖方;
     /// X 回到 Running 后按此表拉回。key = 被依赖服务名。
     cascade_restart_after: std::collections::HashMap<String, Vec<String>>,
-    /// 计划内级联停止的 dependent(F20;第六轮评审 P3):其退出经
-    /// [`RecoveryFsm::on_planned_stop`] 收口 —— 不计预算、不排程，由依赖门控拉回。
-    /// 覆盖两条死亡入口：亲生退出 (on_child_exit) 与 SCM Stopped(liveness gone)。
-    planned_stops: std::collections::HashSet<String>,
-    /// P1(第七轮):planned 停止的强杀升级截止 —— dependent 无视 SIGTERM 时
-    /// 到期 force_kill(否则 planned_stops 永久滞留、编排静默失败)。
-    planned_stop_deadlines: std::collections::HashMap<String, Instant>,
     /// 当前生效配置 (F14:热重载 diff 的 old 侧。非拓扑段不热应用 ——
     /// collect_interval 与 tracker/thresholds 保持构建时值)。
     active_cfg: Config,
@@ -509,8 +546,11 @@ impl Scheduler {
                     activate: None,
                     checks: Vec::new(),
                     last_spawn: None,
-                    restart_stop_deadline: None,
-                    restart_stop_identity: None,
+                    planned_stop: None,
+                    last_sample: None,
+                    last_unexpected_exit: None,
+                    spawn_error: None,
+                    observed_children: Vec::new(),
                     kill_deadline: None,
                     reload_stop_deadline: None,
                     orphan: None,
@@ -564,8 +604,8 @@ impl Scheduler {
             last_gone_eval_sample: None,
             tick_count: 0,
             cascade_restart_after: std::collections::HashMap::new(),
-            planned_stops: std::collections::HashSet::new(),
-            planned_stop_deadlines: std::collections::HashMap::new(),
+            unexpected_exits_total: 0,
+            spawn_failures_total: 0,
             active_cfg: cfg.clone(),
             startup_config_view: Arc::new(serde_json::json!(cfg.redacted())),
             thresholds,
@@ -599,6 +639,8 @@ impl Scheduler {
         h: &mut SchedulerHandles,
     ) {
         let name = self.svcs[sidx].cfg.name.clone();
+        self.svcs[sidx].last_unexpected_exit = replayed.last_unexpected_exits.get(&name).cloned();
+        self.svcs[sidx].spawn_error = replayed.spawn_errors.get(&name).cloned();
         let stamps = replayed.restarts.get(&name).cloned().unwrap_or_default();
         let fatal = replayed.fatal.contains(&name);
         if fatal || !stamps.is_empty() {
@@ -947,9 +989,9 @@ impl Scheduler {
             // supervise 目标尚未首次拉起：本轮不探测 (避免"未启动"误报)。
             if let Some(sidx) = self.checks[idx].bound_service {
                 let svc = &self.svcs[sidx];
-                if svc.reload_stop_deadline.is_some()
-                    || (svc.last_spawn.is_none()
-                        && h.pm.identity(&svc.cfg.name).is_none()
+                if svc.planned_stop.is_some()
+                    || svc.reload_stop_deadline.is_some()
+                    || (h.pm.spawned_at_wall(&svc.cfg.name).is_none()
                         && !svc.orphan.as_ref().is_some_and(OrphanTracker::is_attached))
                 {
                     tracing::debug!(
@@ -1027,7 +1069,7 @@ impl Scheduler {
                 {
                     tracing::error!(target = %name, source = %e, "removed-service force kill failed");
                 }
-                if h.pm.poll_exit(name).await.is_some() || h.pm.identity(name).is_none() {
+                if h.pm.poll_exit(name).await.is_some() || h.pm.spawned_at_wall(name).is_none() {
                     reaped.push(name.clone());
                 }
             }
@@ -1039,6 +1081,7 @@ impl Scheduler {
 
         // 4) 状态上报 (每轮重建;watch send 失败 = 无接收者，忽略)。
         let report = self.build_status(h, now_mono);
+        let mut metrics = self.build_metrics(h, &snap, &report, now_mono);
         if h.status_tx.send(Arc::new(report)).is_err() {
             tracing::debug!("status channel has no receiver; report dropped");
         }
@@ -1046,10 +1089,11 @@ impl Scheduler {
         // 5) 运行指标发布 (监控运行情况;/metrics 的 eval 侧数据源)。
         //    F18:发布前先入环形缓冲 —— 发布出去的报告携带的即是含本轮样本的
         //    缓冲句柄 (control 侧拿到的快照不缺最新一轮)。
-        let mut metrics = self.build_metrics(h, &snap, now_mono);
+        metrics.host = snap.hardware.host.clone();
         self.record_metrics_sample(now_wall, &metrics);
         // 只让发布的报告持有历史环，避免环内样本反向持有自身。
         metrics.history = self.metrics_history.clone();
+        metrics.node_ips = snap.hardware.node_ips();
         if h.metrics_tx.send(Arc::new(metrics)).is_err() {
             tracing::trace!("metrics channel has no receiver; report dropped");
         }
@@ -1082,6 +1126,7 @@ impl Scheduler {
         &mut self,
         h: &SchedulerHandles,
         snap: &CollectOutput,
+        status: &StatusReport,
         now_mono: Instant,
     ) -> crate::model::control::MetricsReport {
         use crate::model::control::{HealthLevel, RecoveryState};
@@ -1105,6 +1150,8 @@ impl Scheduler {
             probe_executed: self.checks.iter().map(|c| c.executed).sum(),
             probe_skipped: self.checks.iter().map(|c| c.skipped).sum(),
             restarts_total: self.svcs.iter().map(|s| s.fsm.restarts_total()).sum(),
+            unexpected_exits_total: self.unexpected_exits_total,
+            spawn_failures_total: self.spawn_failures_total,
             state_transitions_total: self.svcs.iter().map(|s| s.fsm.transitions_total()).sum(),
             fatal_targets: self.svcs.iter().filter(|s| s.fsm.is_fatal()).count() as u64,
             journal_dropped: js.dropped,
@@ -1128,7 +1175,7 @@ impl Scheduler {
                 HealthLevel::Critical => m.checks_critical += 1,
             }
         }
-        m.targets_total = (self.checks.len() + self.svcs.len() + self.watches.len()) as u64;
+        m.targets_total = status.targets.len() as u64;
         m.services_total = self.svcs.len() as u64;
         m.services_running = self
             .svcs
@@ -1138,8 +1185,14 @@ impl Scheduler {
                     || s.orphan.as_ref().is_some_and(OrphanTracker::is_attached)
             })
             .count() as u64;
-        for s in &self.svcs {
-            match s.fsm.state() {
+        for target in &status.targets {
+            let Some(state) = target.recovery else {
+                continue;
+            };
+            if !matches!(state, RecoveryState::Running | RecoveryState::Fatal) {
+                m.services_pending += 1;
+            }
+            match state {
                 RecoveryState::Running => m.recovery_running += 1,
                 RecoveryState::Suspect => m.recovery_suspect += 1,
                 RecoveryState::Recovering => m.recovery_recovering += 1,
@@ -1182,6 +1235,9 @@ impl Scheduler {
         // 永不抑制 (健康恢复必须能流入状态机驱动 Starting→Running)。
         if let Some(sidx) = self.checks[idx].bound_service {
             let svc = &self.svcs[sidx];
+            if svc.planned_stop.is_some() || svc.reload_stop_deadline.is_some() {
+                return;
+            }
             let in_recovery_state = matches!(
                 svc.fsm.state(),
                 RecoveryState::Recovering
@@ -1289,6 +1345,7 @@ impl Scheduler {
                     if let Err(e) = h
                         .journal_tx
                         .send(JournalEvent::ProcessIdentity {
+                            exit: None,
                             at: now_wall,
                             target: name.clone(),
                             identity: None,
@@ -1311,6 +1368,7 @@ impl Scheduler {
                         if let Err(e) = h
                             .journal_tx
                             .send(JournalEvent::ProcessIdentity {
+                                exit: None,
                                 at: now_wall,
                                 target: name.clone(),
                                 identity: Some(identity),
@@ -1332,10 +1390,11 @@ impl Scheduler {
         // 新定义保持等待，直到旧 child 真正退出并被收割。保留旧 Job/Child 句柄
         // 也覆盖 Windows 无 SIGTERM 和 Unix SIGKILL 后仍在退出的窗口。
         if let Some(deadline) = self.svcs[sidx].reload_stop_deadline {
-            if h.pm.poll_exit(&name).await.is_some() || !h.pm.is_running(&name) {
+            if h.pm.poll_exit(&name).await.is_some() || h.pm.spawned_at_wall(&name).is_none() {
                 if let Err(e) = h
                     .journal_tx
                     .send(JournalEvent::ProcessIdentity {
+                        exit: None,
                         at: now_wall,
                         target: name.clone(),
                         identity: None,
@@ -1360,6 +1419,122 @@ impl Scheduler {
             }
         }
 
+        // Reap before treating an owned handle as liveness evidence. In particular,
+        // a dead process must not reset its backoff at the min_uptime boundary.
+        let svc = &mut self.svcs[sidx];
+        svc.observe_process(snap, h.pm.identity(&name));
+        let stop_requested = h.pm.stop_requested_at(&name).is_some();
+        if let Some(exit) = h.pm.poll_exit(&name).await {
+            let identity = svc.cfg.windows_service.is_none().then_some(exit.identity);
+            let planned = svc
+                .planned_stop
+                .take()
+                .filter(|stop| stop.identity == identity);
+            let reason = match &planned {
+                Some(stop) => stop.reason,
+                None if stop_requested => ExitReason::Recovery,
+                None => ExitReason::Unexpected,
+            };
+            let evidence = Box::new(ServiceExit {
+                at: now_wall,
+                reason,
+                identity,
+                code: exit.code,
+                signal: exit.signal,
+                core_dumped: exit.core_dumped,
+                uptime_ms: exit.uptime.as_millis() as u64,
+                fast_exit: exit.uptime < svc.policy.min_uptime,
+                sample: svc.last_sample.take(),
+                observed_children: std::mem::take(&mut svc.observed_children),
+            });
+            tracing::info!(
+                target = %name, pid = exit.identity.pid.0, start_time = exit.identity.start_time,
+                exit_code = exit.code, exit_hex = exit.code.map(|c| format!("0x{:08X}", c as u32)).as_deref(),
+                signal = exit.signal, core_dumped = exit.core_dumped, stop_requested, ?reason,
+                fast_exit = evidence.fast_exit, uptime = ?exit.uptime,
+                last_observed_children = ?evidence.observed_children, "child process exited"
+            );
+            if reason == ExitReason::Unexpected {
+                svc.last_unexpected_exit = Some(evidence.clone());
+                self.unexpected_exits_total += 1;
+            }
+            if let Err(e) = h
+                .journal_tx
+                .send(JournalEvent::ProcessIdentity {
+                    at: now_wall,
+                    target: name.clone(),
+                    identity: None,
+                    verified: false,
+                    exit: Some(evidence),
+                })
+                .await
+            {
+                tracing::error!(target = %name, source = %e, "child exit identity persistence failed");
+                return;
+            }
+            // An old hook or probe must not report success against the replacement.
+            if let Some(hook) = svc.activate.take() {
+                hook.abort();
+            }
+            for &idx in &svc.checks {
+                if let Some(job) = self.checks[idx].in_flight.take() {
+                    job.abort();
+                }
+            }
+            // SCM needs fresh Stopped observations before budget accounting.
+            // Retain the session marker so dependency gating cannot shortcut this wait.
+            if identity.is_some() || reason != ExitReason::Unexpected {
+                svc.last_spawn = None;
+            }
+            svc.kill_deadline = None;
+            let actions = if planned.is_some() {
+                // Dependents are released by the normal dependency gate.
+                svc.spawn_due =
+                    (reason == ExitReason::Manual && !svc.fsm.is_fatal()).then_some(now_mono);
+                svc.fsm.on_planned_stop(now_mono)
+            } else if identity.is_none() && stop_requested {
+                svc.fsm.on_stop_result(now_mono, true)
+            } else {
+                svc.fsm.on_child_exit(now_mono, exit.identity)
+            };
+            self.exec_actions(sidx, actions, now_mono, now_wall, h)
+                .await;
+        } else if let Some(stop) = &mut svc.planned_stop {
+            // Only the original instance may be escalated. Keep waiting after
+            // escalation until the child is reaped or SCM confirms Stopped.
+            if stop.deadline.is_some_and(|d| now_mono >= d) {
+                stop.deadline = None;
+                if h.pm.identity(&name) != stop.identity {
+                    tracing::error!(target = %name, "instance changed during stop; refusing escalation");
+                    return;
+                }
+                svc.kill_deadline = Some(now_mono + svc.policy.stop_grace);
+                match h.pm.force_kill(&name) {
+                    Ok(()) => journal(
+                        h,
+                        JournalEvent::Audit {
+                            at: now_wall,
+                            message: format!(
+                                "planned stop timed out for {name}, force stop requested"
+                            ),
+                        },
+                    ),
+                    Err(e) => {
+                        tracing::error!(target = %name, source = %e, "planned force stop failed")
+                    }
+                }
+            } else if stop.deadline.is_none()
+                && svc.kill_deadline.is_some_and(|d| now_mono >= d)
+                && !svc.fsm.is_fatal()
+            {
+                svc.kill_deadline = None;
+                let actions = svc.fsm.on_planned_stop_timeout(now_mono);
+                self.exec_actions(sidx, actions, now_mono, now_wall, h)
+                    .await;
+            }
+            return;
+        }
+
         // liveness 存活：亲生 child 在手即存活 —— 但绑定 check 为 Critical 时不喂
         // (评审 P1 修复：无条件喂会在 Suspect 进入的同一 tick 把挂死进程"治愈",
         // 健康类挂死的二次确认永远无法累积)。无绑定 check 时 child 即唯一证据。
@@ -1367,7 +1542,7 @@ impl Scheduler {
             .checks
             .iter()
             .any(|&ci| self.checks[ci].state.level() == HealthLevel::Critical);
-        if h.pm.is_running(&name) && !bound_critical {
+        if h.pm.identity(&name).is_some() && !bound_critical {
             let actions = self.svcs[sidx].fsm.on_liveness_ok(now_mono);
             self.exec_actions(sidx, actions, now_mono, now_wall, h)
                 .await;
@@ -1392,14 +1567,23 @@ impl Scheduler {
         if self.svcs[sidx].cfg.windows_service.is_some() {
             match h.pm.scm_state(&name) {
                 Some(crate::recover::process::windows::ScmServiceState::Running) => {
-                    if self.svcs[sidx].fsm.state() != RecoveryState::Fatal {
+                    if h.pm.spawned_at_wall(&name).is_none()
+                        && self.svcs[sidx].last_spawn.is_some()
+                        && !self.svcs[sidx].fsm.is_fatal()
+                    {
+                        // SCM recovered externally. Idempotent Start re-establishes monitoring.
+                        self.svcs[sidx].spawn_due.get_or_insert(now_mono);
+                    }
+                    if !bound_critical && self.svcs[sidx].fsm.state() != RecoveryState::Fatal {
                         let actions = self.svcs[sidx].fsm.on_liveness_ok(now_mono);
                         self.exec_actions(sidx, actions, now_mono, now_wall, h)
                             .await;
                     }
                 }
                 Some(crate::recover::process::windows::ScmServiceState::Stopped)
-                    if fresh_snapshot =>
+                    if fresh_snapshot
+                        && self.svcs[sidx].last_spawn.is_some()
+                        && self.svcs[sidx].spawn_due.is_none() =>
                 {
                     tracing::debug!(target = %name, "scm target stopped (query status)");
                     let actions = self.svcs[sidx].fsm.on_liveness_gone(now_mono);
@@ -1436,6 +1620,7 @@ impl Scheduler {
                                 if let Err(e) = h
                                     .journal_tx
                                     .send(JournalEvent::ProcessIdentity {
+                                        exit: None,
                                         at: now_wall,
                                         target: name.clone(),
                                         identity: Some(observed.identity),
@@ -1469,12 +1654,10 @@ impl Scheduler {
                             // 每探必败 + 本分支每 tick 刷屏。
                             if h.pm.adopt_identity(&name, other.identity) {
                                 self.svcs[sidx].fsm.adopt_identity(ident, other.identity);
-                                if self.svcs[sidx].restart_stop_identity == Some(ident) {
-                                    self.svcs[sidx].restart_stop_identity = Some(other.identity);
-                                }
                                 if let Err(e) = h
                                     .journal_tx
                                     .send(JournalEvent::ProcessIdentity {
+                                        exit: None,
                                         at: now_wall,
                                         target: name.clone(),
                                         identity: Some(other.identity),
@@ -1488,73 +1671,20 @@ impl Scheduler {
                                 self.svcs[sidx].persisted_observed_identity = Some(other.identity);
                             }
                         } else if fresh_snapshot {
-                            if self.planned_stops.contains(&name) {
-                                // 计划内级联停止在途：快照缺失不是死亡证据，
-                                // 退出事实由 poll_exit/on_child_exit 收口 (P3)。
-                                tracing::debug!(
-                                    target = %name,
-                                    "identity missing in snapshot: planned cascade stop in flight"
-                                );
-                            } else {
-                                tracing::debug!(target = %name, pid = ident.pid.0, "identity missing in snapshot");
-                                let actions = self.svcs[sidx].fsm.on_liveness_gone(now_mono);
-                                self.exec_actions(sidx, actions, now_mono, now_wall, h)
-                                    .await;
-                            }
+                            tracing::debug!(target = %name, pid = ident.pid.0, "identity missing in snapshot");
+                            let actions = self.svcs[sidx].fsm.on_liveness_gone(now_mono);
+                            self.exec_actions(sidx, actions, now_mono, now_wall, h)
+                                .await;
                         }
                     }
                 }
             }
         }
 
-        // 亲生退出 (确定性死亡，reaper 兜底防僵尸)。
-        if let Some(exit) = h.pm.poll_exit(&name).await {
-            if let Err(e) = h
-                .journal_tx
-                .send(JournalEvent::ProcessIdentity {
-                    at: now_wall,
-                    target: name.clone(),
-                    identity: None,
-                    verified: false,
-                })
-                .await
-            {
-                tracing::error!(target = %name, source = %e, "child exit identity persistence failed");
-                return;
-            }
-            // 控制面 restart 的停止已由本次退出兑现：清除兜底强杀 (第三轮 P0-2)
-            self.svcs[sidx].restart_stop_deadline = None;
-            self.svcs[sidx].restart_stop_identity = None;
-            let fast = exit.uptime < self.svcs[sidx].policy.min_uptime;
-            tracing::info!(
-                target = %name,
-                pid = exit.identity.pid.0,
-                uptime = ?exit.uptime,
-                fast_exit = fast,
-                "child process exited"
-            );
-            // 计划内级联停止 (F20/P3):dependent 的退出经 on_planned_stop 收口
-            // —— 不计预算、不排程，由依赖门控拉回;否则 deterministic_death 会把
-            // "计划内停止"计为一次自动重启，依赖反复 restart 可把 dependent 推向
-            // 误 Fatal。
-            let planned = self.planned_stops.remove(&name);
-            self.planned_stop_deadlines.remove(&name);
-            let actions = if planned {
-                // P2(第七轮):计划内停止不走自动重启 —— eval 侧残留的 backoff
-                // spawn_due 必须清除 (拉回由 F20 门控/级联注册驱动)。
-                self.svcs[sidx].spawn_due = None;
-                self.svcs[sidx].fsm.on_planned_stop(now_mono)
-            } else {
-                self.svcs[sidx].fsm.on_child_exit(now_mono, exit.identity)
-            };
-            self.exec_actions(sidx, actions, now_mono, now_wall, h)
-                .await;
-        }
-
         // ForceKill kill 截止 (SRE 评审 P0 配套):SIGKILL 后到期仍存活 (Unix D 状态
         // 对 SIGKILL 免疫)→ on_stop_result(false) → Fatal，不留僵尸恢复循环。
         if self.svcs[sidx].fsm.state() == RecoveryState::ForceKill {
-            if h.pm.is_running(&name) {
+            if h.pm.spawned_at_wall(&name).is_some() {
                 let grace = self.svcs[sidx].policy.stop_grace;
                 let deadline = *self.svcs[sidx]
                     .kill_deadline
@@ -1586,24 +1716,9 @@ impl Scheduler {
         self.exec_actions(sidx, actions, now_mono, now_wall, h)
             .await;
 
-        // P1(第七轮):planned 停止的强杀升级 —— dependent 无视 SIGTERM 且
-        // 超过 stop_grace → force_kill(退出仍走 on_planned_stop 收口，不计预算)。
-        if let Some(deadline) = self.planned_stop_deadlines.get(&name)
-            && now_mono >= *deadline
-        {
-            if h.pm.is_running(&name) {
-                tracing::warn!(target = %name, "planned cascade stop timed out; forcing kill");
-                if let Err(e) = h.pm.force_kill(&name) {
-                    tracing::error!(target = %name, source = %e, "planned cascade force kill failed");
-                }
-            }
-            self.planned_stop_deadlines.remove(&name);
-        }
-
         // F20 级联拉回:target 回 Running(存活过 min_uptime)→ 拉回此前
         // 因其 restart 而级联停止的被依赖方 (spawn_due=now;FSM 保持，重启语义)。
         if self.svcs[sidx].fsm.state() == RecoveryState::Running
-            && self.svcs[sidx].restart_stop_deadline.is_none()
             && h.pm.is_running(&name)
             && let Some(deps) = self.cascade_restart_after.remove(&name)
         {
@@ -1660,7 +1775,8 @@ impl Scheduler {
         // F20 启动编排：有依赖且尚未排程的服务，依赖全部 Running 后排程拉起。
         // 依赖永不满足 (如依赖 Fatal)→ 永不自动启动 (失败不级联，人工介入)。
         if self.svcs[sidx].spawn_due.is_none()
-            && !h.pm.is_running(&name)
+            && h.pm.spawned_at_wall(&name).is_none()
+            && self.svcs[sidx].last_spawn.is_none()
             && !self.svcs[sidx].cfg.depends_on.is_empty()
             && !self.svcs[sidx].fsm.is_fatal()
             && !self.svcs[sidx].orphan_suspected
@@ -1676,7 +1792,7 @@ impl Scheduler {
 
         // spawn 到点 (ScheduleSpawn 由 exec_actions 记录)。
         if self.svcs[sidx].spawn_due.is_some_and(|d| d <= now_mono)
-            && !h.pm.is_running(&name)
+            && h.pm.spawned_at_wall(&name).is_none()
             && self.deps_satisfied(&self.svcs[sidx], h)
             && !self
                 .cascade_restart_after
@@ -1717,6 +1833,7 @@ impl Scheduler {
                             target: name.clone(),
                             identity: Some(identity),
                             pid_confirmed: true,
+                            error_kind: None,
                         };
                         if let Err(e) = h.journal_tx.send(outcome).await {
                             tracing::error!(target = %name, source = %e, "spawn outcome persistence failed");
@@ -1734,6 +1851,7 @@ impl Scheduler {
                         if let Err(e) = h
                             .journal_tx
                             .send(JournalEvent::ProcessIdentity {
+                                exit: None,
                                 at: now_wall,
                                 target: name.clone(),
                                 identity: persisted,
@@ -1746,6 +1864,10 @@ impl Scheduler {
                         }
                         self.svcs[sidx].persisted_observed_identity = None;
                         self.svcs[sidx].last_spawn = Some(now_mono);
+                        self.svcs[sidx].spawn_error = None;
+                        for &idx in &self.svcs[sidx].checks {
+                            self.checks[idx].next_due = now_mono;
+                        }
                         // SCM 目标 (G 线):无 (pid,start_time) 身份链 —— 走
                         // on_scm_spawn_ok(→ Starting，不落 identity);liveness
                         // 由 QueryStatus 证据驱动 (见 service_tick)。
@@ -1760,17 +1882,23 @@ impl Scheduler {
                             .await;
                     }
                     Err(e) => {
+                        self.svcs[sidx].spawn_error = Some(match &e {
+                            CoreError::Io(io) => format!("{:?}", io.kind()),
+                            _ => "LaunchFailed".into(),
+                        });
                         // 拿不到身份 (失败) 也写结果 (pid_confirmed=false),关闭窗口。
                         let outcome = JournalEvent::SpawnOutcome {
                             at: now_wall,
                             target: name.clone(),
                             identity: None,
                             pid_confirmed: false,
+                            error_kind: self.svcs[sidx].spawn_error.clone(),
                         };
                         if let Err(se) = h.journal_tx.send(outcome).await {
                             tracing::error!(target = %name, source = %se, "spawn outcome persistence failed");
                             return;
                         }
+                        self.spawn_failures_total += 1;
                         tracing::error!(target = %name, source = %e, "spawn failed");
                         let actions = self.svcs[sidx].fsm.on_spawn_result(now_mono, None);
                         self.exec_actions(sidx, actions, now_mono, now_wall, h)
@@ -1795,34 +1923,6 @@ impl Scheduler {
             let actions = self.svcs[sidx].fsm.on_activate_result(now_mono, ok);
             self.exec_actions(sidx, actions, now_mono, now_wall, h)
                 .await;
-        }
-
-        // 控制平面 restart 的兜底:graceful stop 后 stop_grace 内未退出 → 强杀。
-        // 仅当仍是 signal_stop 时的同一身份 (第三轮 P0-2:新进程绝不背旧账)。
-        if let Some(deadline) = self.svcs[sidx].restart_stop_deadline
-            && now_mono >= deadline
-        {
-            self.svcs[sidx].restart_stop_deadline = None;
-            // 身份守卫：仅当运行的仍是 signal_stop 时登记的那个进程才强杀;
-            // 已退出并被新 spawn 替换 → 新进程不背旧账，守卫自动放行。
-            let guard_ok = self.svcs[sidx]
-                .restart_stop_identity
-                .is_none_or(|id| h.pm.identity(&name) == Some(id));
-            if h.pm.is_running(&name) && guard_ok {
-                tracing::warn!(target = %name, "restart: graceful stop timed out, forcing kill");
-                match h.pm.force_kill(&name) {
-                    Ok(()) => journal(
-                        h,
-                        JournalEvent::Audit {
-                            at: now_wall,
-                            message: format!(
-                                "restart for {name}: graceful stop timed out, force killed"
-                            ),
-                        },
-                    ),
-                    Err(e) => tracing::error!(target = %name, source = %e, "force kill failed"),
-                }
-            }
         }
     }
 
@@ -1909,8 +2009,8 @@ impl Scheduler {
                     tracing::info!(target = %name, "running activate hook");
                     self.svcs[sidx].activate = Some(tokio::spawn(run_activate_hook(activate)));
                 }
-                RecoverAction::MarkFatal => {
-                    let reason = format!("target {name} latched fatal (restart budget exhausted)");
+                RecoverAction::MarkFatal { reason } => {
+                    let reason = format!("target {name} latched fatal: {reason}");
                     tracing::error!(target = %name, "fatal latched");
                     // Fatal 采用有界等待，失败计数并请求停机。
                     if let Err(e) = h
@@ -2111,6 +2211,12 @@ impl Scheduler {
                     );
                     return;
                 };
+                if self.svcs[sidx].planned_stop.is_some()
+                    || h.pm.stop_requested_at(&target).is_some()
+                {
+                    tracing::info!(%target, "restart already in progress");
+                    return;
+                }
                 if self.svcs[sidx].orphan.is_some()
                     || self.svcs[sidx].reload_stop_deadline.is_some()
                 {
@@ -2177,18 +2283,20 @@ impl Scheduler {
                 let dependent_order = self.dependents_stop_order(&target);
                 for dep_name in &dependent_order {
                     if let Some(didx) = self.svcs.iter().position(|s| &s.cfg.name == dep_name)
+                        && h.pm.spawned_at_wall(dep_name).is_some()
                         && h.pm.is_running(dep_name)
+                        && self.svcs[didx].planned_stop.is_none()
+                        && self.svcs[didx].reload_stop_deadline.is_none()
+                        && h.pm.stop_requested_at(dep_name).is_none()
                     {
                         let grace = self.svcs[didx].policy.stop_grace;
                         match h.pm.signal_stop(dep_name, grace) {
                             Ok(()) => {
-                                // 计划内停止：退出不计 dependent 预算 (第六轮评审
-                                // P3),由 on_planned_stop 收口、F20 门控拉回。
-                                self.planned_stops.insert(dep_name.clone());
-                                self.planned_stop_deadlines.insert(
-                                    dep_name.clone(),
-                                    now_mono + self.svcs[didx].policy.stop_grace,
-                                );
+                                self.svcs[didx].planned_stop = Some(PlannedStop {
+                                    reason: ExitReason::Dependency,
+                                    identity: h.pm.identity(dep_name),
+                                    deadline: Some(now_mono + grace),
+                                });
                                 journal(
                                     h,
                                     JournalEvent::Audit {
@@ -2209,8 +2317,7 @@ impl Scheduler {
                     self.cascade_restart_after
                         .insert(target.clone(), dependent_order.clone());
                 }
-                if h.pm.is_running(&target) {
-                    self.svcs[sidx].restart_stop_identity = h.pm.identity(&target);
+                if h.pm.spawned_at_wall(&target).is_some() {
                     match h.pm.signal_stop(&target, self.svcs[sidx].policy.stop_grace) {
                         Ok(()) => {
                             tracing::info!(target = %target, "restart requested: graceful stop signaled");
@@ -2223,10 +2330,11 @@ impl Scheduler {
                                     ),
                                 },
                             );
-                            // 退出事件经 poll_exit → on_child_exit 驱动恢复;
-                            // 未响应 SIGTERM 的进程由 stop_grace 兜底强杀。
-                            let grace = self.svcs[sidx].policy.stop_grace;
-                            self.svcs[sidx].restart_stop_deadline = Some(now_mono + grace);
+                            self.svcs[sidx].planned_stop = Some(PlannedStop {
+                                reason: ExitReason::Manual,
+                                identity: h.pm.identity(&target),
+                                deadline: Some(now_mono + self.svcs[sidx].policy.stop_grace),
+                            });
                         }
                         Err(e) => {
                             tracing::warn!(target = %target, source = %e, "restart: signal stop failed");
@@ -2292,7 +2400,7 @@ impl Scheduler {
                     // 崩溃启动事务:reset = 人工承认未知实例已处置，解除 suspected
                     // 标记并允许拉起 (journal Reset 在重放侧同步清除未决意图)。
                     self.svcs[sidx].orphan_suspected = false;
-                    if child.is_none() && self.svcs[sidx].orphan.is_none() {
+                    if h.pm.spawned_at_wall(&target).is_none() && self.svcs[sidx].orphan.is_none() {
                         self.svcs[sidx].spawn_due = Some(now_mono);
                     }
                     tracing::info!(target = %target, "reset via control plane");
@@ -2300,7 +2408,6 @@ impl Scheduler {
                         let (t, c) = self.labels(i);
                         self.tracker.clear(&t, &c);
                     }
-                    self.svcs[sidx].restart_stop_deadline = None;
                     self.exec_actions(sidx, actions, now_mono, now_wall, h)
                         .await;
                 } else if let Some(i) = self.checks.iter().position(|c| c.cfg.name == target) {
@@ -2682,7 +2789,7 @@ impl Scheduler {
                         fresh.orphan = old_rt.orphan.take();
                         if fresh.orphan.is_some() {
                             fresh.spawn_due = None;
-                        } else if h.pm.is_running(&cfg.name) {
+                        } else if h.pm.spawned_at_wall(&cfg.name).is_some() {
                             fresh.spawn_due = None;
                             fresh.reload_stop_deadline = Some(now_mono + old_rt.policy.stop_grace);
                         } else {
@@ -2716,7 +2823,7 @@ impl Scheduler {
                     fresh.orphan = self.retired_orphans.remove(&cfg.name);
                     if fresh.orphan.is_some() {
                         fresh.spawn_due = None;
-                    } else if h.pm.is_running(&cfg.name) {
+                    } else if h.pm.spawned_at_wall(&cfg.name).is_some() {
                         // 同名服务在上次 reload 删除后又被添加，旧 child 仍由 pm 持有。
                         fresh.spawn_due = None;
                         let grace =
@@ -2919,19 +3026,10 @@ impl Scheduler {
         reap: bool,
     ) {
         let name = rt.cfg.name.clone();
-        // reload 删除/重定义与级联停止叠加：本条目的计划内标记随旧实例一并作废
-        // (删除路径 FSM 已随条目丢弃;重定义路径 fresh FSM 从零开始)。
-        // P2 (round 8): drop the force-kill deadline as well — once the entry
-        // is discarded its exit events are dropped via pending_reap, so nobody
-        // consumes these tables anymore; a stale expired deadline could
-        // spuriously force-kill a same-named new instance created by reload
-        // (a hit charges the restart budget and can escalate to Fatal).
-        self.planned_stops.remove(&name);
-        self.planned_stop_deadlines.remove(&name);
         if let Some(activate) = &rt.activate {
             activate.abort();
         }
-        if h.pm.is_running(&name) {
+        if h.pm.spawned_at_wall(&name).is_some() {
             if reap && !self.pending_reap.contains(&name) {
                 self.pending_reap.push(name.clone());
             }
@@ -2994,8 +3092,11 @@ impl Scheduler {
             activate: None,
             checks: Vec::new(),
             last_spawn: None,
-            restart_stop_deadline: None,
-            restart_stop_identity: None,
+            planned_stop: None,
+            last_sample: None,
+            last_unexpected_exit: None,
+            spawn_error: None,
+            observed_children: Vec::new(),
             kill_deadline: None,
             reload_stop_deadline: None,
             orphan: None,
@@ -3104,6 +3205,8 @@ impl Scheduler {
                 .find(|s| &s.cfg.name == dep)
                 .is_some_and(|s| {
                     s.fsm.state() == RecoveryState::Running
+                        && s.planned_stop.is_none()
+                        && s.reload_stop_deadline.is_none()
                         && (h.pm.is_running(&s.cfg.name)
                             || s.orphan.as_ref().is_some_and(OrphanTracker::is_attached))
                 })
@@ -3119,6 +3222,12 @@ impl Scheduler {
             }
         }
         for s in &self.svcs {
+            // While draining, don't wait a full collection interval to reap.
+            if let Some(deadline) = s.planned_stop.as_ref().and_then(|stop| stop.deadline) {
+                earliest = earliest
+                    .min(deadline.max(now))
+                    .min(now + Duration::from_millis(100));
+            }
             if let Some(d) = s.spawn_due
                 && d > now
                 && d < earliest
@@ -3351,6 +3460,7 @@ impl Scheduler {
             targets.push(TargetStatus {
                 name: name.clone(),
                 mode: TargetMode::Check,
+                service: None,
                 health: c.state.level(),
                 recovery: None,
                 checks: vec![name.clone()],
@@ -3373,28 +3483,73 @@ impl Scheduler {
             };
             let (mut health, incident, last_transition, check_names) =
                 self.aggregate_checks(&s.cfg.name, &s.checks, initial);
-            if s.fsm.is_fatal() {
+            let started_at = h.pm.spawned_at_wall(&s.cfg.name);
+            let stopping = s.planned_stop.as_ref().map(|stop| stop.reason).or_else(|| {
+                h.pm.stop_requested_at(&s.cfg.name)
+                    .map(|_| ExitReason::Recovery)
+            });
+            let waiting = started_at.is_none()
+                && s.orphan.is_none()
+                && !s.orphan_suspected
+                && !s.fsm.is_fatal()
+                && !self.deps_satisfied(s, h);
+            let recovery = if s.fsm.is_fatal() {
+                Some(RecoveryState::Fatal)
+            } else if s.orphan.is_some() {
+                None
+            } else if s.orphan_suspected
+                || (s.cfg.windows_service.is_some()
+                    && s.last_spawn.is_some()
+                    && started_at.is_none()
+                    && s.spawn_due.is_none())
+            {
+                Some(RecoveryState::Suspect)
+            } else if s
+                .planned_stop
+                .as_ref()
+                .is_some_and(|stop| stop.deadline.is_none())
+            {
+                Some(RecoveryState::ForceKill)
+            } else if s.planned_stop.is_some() || waiting || s.reload_stop_deadline.is_some() {
+                Some(RecoveryState::Restarting)
+            } else {
+                Some(s.fsm.state())
+            };
+            if recovery == Some(RecoveryState::Fatal) {
                 health = HealthLevel::Critical;
+            } else if health == HealthLevel::Ok
+                && !matches!(
+                    recovery,
+                    None | Some(RecoveryState::Running | RecoveryState::Starting)
+                )
+            {
+                health = HealthLevel::Warning;
             }
             targets.push(TargetStatus {
                 name: s.cfg.name.clone(),
+                service: Some(ServiceStatus {
+                    started_at,
+                    uptime_secs: started_at
+                        .and(s.last_spawn)
+                        .map(|at| now_mono.saturating_duration_since(at).as_secs()),
+                    stopping,
+                    waiting_for_dependencies: waiting,
+                    retry_in_ms: s
+                        .spawn_due
+                        .filter(|_| !waiting && !s.fsm.is_fatal() && started_at.is_none())
+                        .map(|d| d.saturating_duration_since(now_mono).as_millis() as u64),
+                    restart_limit: s.policy.max_restarts,
+                    restart_window_secs: s.policy.restart_window.as_secs(),
+                    spawn_error: s.spawn_error.clone(),
+                    last_unexpected_exit: s.last_unexpected_exit.clone(),
+                }),
                 mode: if s.orphan.is_some() {
                     TargetMode::Attach
                 } else {
                     TargetMode::Supervise
                 },
                 health,
-                recovery: if s.fsm.is_fatal() {
-                    Some(RecoveryState::Fatal)
-                } else if s.orphan.is_some() {
-                    None
-                } else if s.orphan_suspected {
-                    // 崩溃启动事务：未知实例窗口对 /status 呈现 Suspect
-                    // (FSM 已在 confirmations>1 时标记;此处兜底覆盖其余配置)。
-                    Some(RecoveryState::Suspect)
-                } else {
-                    Some(s.fsm.state())
-                },
+                recovery,
                 checks: check_names,
                 identity: h
                     .pm
@@ -3414,6 +3569,7 @@ impl Scheduler {
             targets.push(TargetStatus {
                 name: w.name.clone(),
                 mode: TargetMode::Attach,
+                service: None,
                 health,
                 recovery: None,
                 checks: check_names,
@@ -3984,6 +4140,179 @@ mod tests {
         assert!(sched.dependents_stop_order("worker").is_empty());
     }
 
+    #[tokio::test]
+    async fn planned_scm_restart_waits_for_stop_and_coalesces_requests() {
+        use crate::recover::process::windows::FakeScmOps;
+        let cfg = Config::from_toml_str(
+            r#"
+            [[service]]
+            name="web"
+            windows_service="W3SVC"
+            [service.restart]
+            max_restarts=1
+        "#,
+        )
+        .unwrap();
+        let (mut h, _jr, status, metrics) = reload_handles();
+        let scm = Arc::new(FakeScmOps::new(true));
+        h.pm = ProcessManager::with_scm_ops(scm.clone());
+        h.pm.register(cfg.services[0].clone());
+        let mut sched = Scheduler::build(&cfg);
+        sched.svcs[0].spawn_due = Some(Instant::now());
+        sched.tick(&mut h).await;
+        assert!(h.pm.spawned_at_wall("web").is_some());
+        for _ in 0..2 {
+            sched
+                .handle_control(
+                    ControlCommand::Restart {
+                        target: "web".into(),
+                    },
+                    Instant::now(),
+                    SystemTime::now(),
+                    &mut h,
+                )
+                .await;
+        }
+        assert_eq!(scm.stops(), 1);
+        scm.set_transitioning();
+        sched.tick(&mut h).await;
+        assert_eq!(metrics.borrow().services_pending, 1);
+        assert_eq!(
+            status.borrow().targets[0]
+                .service
+                .as_ref()
+                .unwrap()
+                .stopping,
+            Some(ExitReason::Manual)
+        );
+        assert_eq!(scm.starts(), 0);
+        scm.fail_query(true);
+        sched.tick(&mut h).await;
+        assert_eq!(scm.starts(), 0);
+        scm.fail_query(false);
+        scm.set_running(false);
+        sched.tick(&mut h).await;
+        assert_eq!(scm.starts(), 1, "one replacement");
+        assert_eq!(status.borrow().targets[0].restarts_in_window, 0);
+        assert_eq!(metrics.borrow().unexpected_exits_total, 0);
+        assert_eq!(
+            status.borrow().targets[0].recovery,
+            Some(RecoveryState::Starting)
+        );
+    }
+
+    #[tokio::test]
+    async fn planned_stop_without_confirmation_latches_instead_of_starting_a_second_instance() {
+        use crate::recover::process::windows::FakeScmOps;
+        let cfg = Config::from_toml_str(
+            r#"
+            [[service]]
+            name="web"
+            windows_service="W3SVC"
+            [service.restart]
+            stop_grace="1s"
+        "#,
+        )
+        .unwrap();
+        let (mut h, mut jr, _status, _metrics) = reload_handles();
+        let scm = Arc::new(FakeScmOps::new(false));
+        h.pm = ProcessManager::with_scm_ops(scm.clone());
+        h.pm.register(cfg.services[0].clone());
+        let mut sched = Scheduler::build(&cfg);
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let snap = StubCollector::default().collect(&[]);
+        sched.svcs[0].spawn_due = Some(now);
+        sched.service_tick(0, &snap, now, wall, &mut h).await;
+        sched
+            .handle_control(
+                ControlCommand::Restart {
+                    target: "web".into(),
+                },
+                now,
+                wall,
+                &mut h,
+            )
+            .await;
+        scm.fail_query(true);
+        for secs in [1, 2, 3] {
+            sched
+                .service_tick(0, &snap, now + Duration::from_secs(secs), wall, &mut h)
+                .await;
+        }
+        assert!(sched.svcs[0].fsm.is_fatal());
+        assert_eq!(scm.stops(), 2);
+        assert_eq!(scm.starts(), 1);
+        assert!(drain_journal(&mut jr).await.iter().any(|e| matches!(e,
+            JournalEvent::Fatal{reason,..} if reason.contains("未确认退出"))));
+        scm.fail_query(false);
+        sched
+            .service_tick(0, &snap, now + Duration::from_secs(4), wall, &mut h)
+            .await;
+        assert_eq!(scm.starts(), 1);
+        assert!(sched.svcs[0].fsm.is_fatal());
+    }
+
+    #[tokio::test]
+    async fn scm_stopped_waits_for_two_fresh_confirmations() {
+        use crate::recover::process::windows::FakeScmOps;
+        let cfg = Config::from_toml_str(
+            r#"
+            [[service]]
+            name="web"
+            windows_service="W3SVC"
+            [service.restart]
+            immediate_restart=true
+            confirmations=2
+        "#,
+        )
+        .unwrap();
+        let (mut h, _jr, status, metrics) = reload_handles();
+        let scm = Arc::new(FakeScmOps::new(false));
+        h.pm = ProcessManager::with_scm_ops(scm.clone());
+        h.pm.register(cfg.services[0].clone());
+        let mut sched = Scheduler::build(&cfg);
+        sched.svcs[0].spawn_due = Some(Instant::now());
+        sched.tick(&mut h).await;
+        scm.set_running(false);
+        h.snapshot_rx = watch::channel(Arc::new(StubCollector::default().collect(&[]))).1;
+        sched.tick(&mut h).await;
+        sched.tick(&mut h).await;
+        assert_eq!(scm.starts(), 1);
+        assert_eq!(metrics.borrow().unexpected_exits_total, 1);
+        assert_eq!(
+            status.borrow().targets[0].recovery,
+            Some(RecoveryState::Suspect)
+        );
+        h.snapshot_rx = watch::channel(Arc::new(StubCollector::default().collect(&[]))).1;
+        sched.tick(&mut h).await;
+        assert_eq!(scm.starts(), 2);
+        assert_eq!(status.borrow().targets[0].restarts_in_window, 1);
+        assert_eq!(
+            status.borrow().targets[0].recovery,
+            Some(RecoveryState::Starting)
+        );
+    }
+
+    #[test]
+    fn exit_sample_must_belong_to_this_instance() {
+        let mut sched = Scheduler::build(&reload_test_cfg());
+        let svc = &mut sched.svcs[0];
+        let mut snap = snap_of(42, 100);
+        svc.last_spawn = Some(snap.collected_at + Duration::from_secs(1));
+        svc.observe_process(&snap, Some(ProcessIdentity::new(42, 100)));
+        assert!(svc.last_sample.is_none());
+        snap.collected_at += Duration::from_secs(2);
+        svc.observe_process(&snap, Some(ProcessIdentity::new(42, 110)));
+        assert!(svc.last_sample.is_none());
+        svc.observe_process(&snap, Some(ProcessIdentity::new(42, 100)));
+        snap.processes.clear();
+        svc.observe_process(&snap, Some(ProcessIdentity::new(42, 100)));
+        let sample = svc.last_sample.as_ref().unwrap();
+        assert_eq!(sample.memory_bytes, Some(1024));
+        assert_eq!(sample.cpu_usage_percent, Some(1.0));
+    }
+
     /// F20 级联闭环:Restart 登记 → 依赖回 Running 后拉回 + 审计。
     #[cfg(unix)]
     #[tokio::test]
@@ -4032,7 +4361,7 @@ mod tests {
             "级联登记必须存在"
         );
 
-        // 经正常 service_tick 收割真实退出、记录预算并安排 backoff。
+        // 收割真实退出，同一轮拉起，不记自动重启预算。
         tokio::time::sleep(Duration::from_millis(300)).await;
         let snap = StubCollector::default().collect(&[]);
         sched
@@ -4044,8 +4373,18 @@ mod tests {
                 &mut h,
             )
             .await;
-        assert!(sched.svcs[0].restart_stop_deadline.is_none());
-        assert!(!h.pm.is_running("db"));
+        assert!(sched.svcs[0].planned_stop.is_none());
+        assert!(
+            h.pm.is_running("db"),
+            "manual restart must spawn in the same tick"
+        );
+        assert_ne!(h.pm.identity("db"), Some(identity));
+        assert_eq!(
+            sched.svcs[0]
+                .fsm
+                .restarts_in_window(now_mono + Duration::from_secs(1)),
+            0
+        );
         assert!(
             sched.cascade_restart_after.contains_key("db"),
             "依赖真正恢复前保持级联门控"
@@ -4144,7 +4483,7 @@ mod tests {
             )
             .await;
         assert!(
-            sched.planned_stops.contains("api"),
+            sched.svcs[1].planned_stop.is_some(),
             "运行中的 dependent 必须登记计划内停止"
         );
 
@@ -4175,7 +4514,10 @@ mod tests {
             sched.svcs[1].spawn_due.is_none(),
             "计划内停止不得排程 spawn"
         );
-        assert!(sched.planned_stops.is_empty(), "退出事件消费计划内标记");
+        assert!(
+            sched.svcs[1].planned_stop.is_none(),
+            "退出事件消费计划内标记"
+        );
 
         // db backoff 后拉活、回 Running → 拉回 api 排程 (依赖门控满足)
         for secs in [2usize, 5, 10, 15, 20, 30, 40, 50, 62] {
@@ -4213,6 +4555,7 @@ mod tests {
     fn snap_of(pid: u32, start: u64) -> CollectOutput {
         CollectOutput {
             hardware: crate::model::snapshot::HardwareSnapshot {
+                host: None,
                 timestamp: SystemTime::UNIX_EPOCH,
                 cpu_usage_percent: None,
                 per_core_usage: Vec::new(),
@@ -4228,6 +4571,9 @@ mod tests {
             requested: vec![ProcessIdentity::new(pid, start)],
             collected_at: Instant::now(),
             processes: vec![ProcessSnapshot {
+                name: None,
+                uptime_secs: None,
+                children: vec![],
                 identity: ProcessIdentity::new(pid, start),
                 cpu_usage_percent: Some(1.0),
                 memory_bytes: Some(1024),
@@ -5744,6 +6090,37 @@ mod tests {
             Arc::downgrade(&sched.metrics_history)
         };
         assert!(history.upgrade().is_none());
+    }
+
+    #[tokio::test]
+    async fn node_ips_follow_current_interfaces_only() {
+        let (mut h, _jr, _sr, metrics) = reload_handles();
+        let mut sched = Scheduler::build(&reload_test_cfg());
+        let mut snap = StubCollector::default().collect(&[]);
+        let mut net: crate::model::snapshot::NetIo =
+            serde_json::from_str(r#"{"name":"eth0","received_bytes":0,"transmitted_bytes":0}"#)
+                .unwrap();
+        assert!(net.ips.is_empty(), "legacy interface");
+        assert!(net.rx_bytes_per_sec.is_none());
+        snap.hardware.host = Some(crate::model::snapshot::HostMetrics {
+            uptime_secs: Some(321),
+            ..Default::default()
+        });
+        for address in [Some("192.0.2.10"), Some("2001:db8::1"), None] {
+            net.ips = address.into_iter().map(|s| s.parse().unwrap()).collect();
+            snap.hardware.networks = vec![net.clone()];
+            h.snapshot_rx = watch::channel(Arc::new(snap.clone())).1;
+            sched.tick(&mut h).await;
+            assert_eq!(metrics.borrow().node_ips, net.ips);
+        }
+        let history = sched.metrics_history.lock().unwrap();
+        assert_eq!(history.len(), 3);
+        assert!(history.iter().all(|s| s.report.node_ips.is_empty()));
+        assert!(
+            history
+                .iter()
+                .all(|s| s.report.host.as_ref().unwrap().uptime_secs == Some(321))
+        );
     }
 
     /// tick 发布即入环：发布的 metrics 报告携带同一缓冲句柄，且含本轮样本。

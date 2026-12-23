@@ -9,6 +9,7 @@ interval_secs = 10
 # name = "observer"
 # role = "viewer"
 # token_env = "SW_VIEW_TOKEN"
+# groups = ["local"]   # Optional exact allowlist. Omitting groups grants inventory-wide access.
 
 [[nodes]]
 name = "local"

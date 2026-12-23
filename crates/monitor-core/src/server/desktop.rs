@@ -175,7 +175,12 @@ fn contains_query(field: &str, query: &str) -> bool {
 fn priority(n: &Node) -> u8 {
     if n.state == "offline" {
         0
-    } else if n.ready == Some(false) || n.critical.unwrap_or(0) > 0 || n.fatal.unwrap_or(0) > 0 {
+    } else if n.needs_attention == Some(true)
+        || n.ready == Some(false)
+        || n.critical.unwrap_or(0) > 0
+        || n.fatal.unwrap_or(0) > 0
+        || n.services_pending.unwrap_or(0) > 0
+    {
         1
     } else if n.state == "pending" {
         2
@@ -318,7 +323,7 @@ impl Dashboard {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索节点或分组"));
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索节点、分组或 IP"));
         let token = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
@@ -409,6 +414,9 @@ fn details(data: &Data) -> Div {
                 "主动拉取"
             },
         ));
+    for ip in &node.node_ips {
+        card = card.child(pair("节点 IP", ip.to_string()));
+    }
     let Some(detail) = &data.detail else {
         return card.child(label("节点详情暂不可用", GOLD));
     };
@@ -438,9 +446,35 @@ fn details(data: &Data) -> Div {
         .map(|d| &d.metrics)
         .or(detail.pushed.as_ref())
     {
+        if let Some(h) = &m.host {
+            if detail.overview.is_none() {
+                card = card
+                    .child(pair("CPU", cpu(h.cpu_percent)))
+                    .child(pair("已用内存", gib(h.memory_used_bytes)));
+            }
+            card = card
+                .child(pair(
+                    "可用内存 / 已用 Swap",
+                    format!(
+                        "{} / {}",
+                        gib(h.memory_available_bytes),
+                        gib(h.swap_used_bytes)
+                    ),
+                ))
+                .child(pair(
+                    "最高磁盘占用",
+                    h.disk_max_used_percent
+                        .map_or_else(|| "—".to_owned(), |v| format!("{v:.1}%")),
+                ))
+                .child(pair(
+                    "最高温度",
+                    h.max_temperature_celsius
+                        .map_or_else(|| "—".to_owned(), |v| format!("{v:.1} °C")),
+                ));
+        }
         card = card
             .child(pair(
-                "服务运行",
+                "服务存活",
                 format!("{} / {}", m.services_running, m.services_total),
             ))
             .child(pair(
@@ -451,8 +485,12 @@ fn details(data: &Data) -> Div {
                 ),
             ))
             .child(pair(
-                "重启 / 锁定",
-                format!("{} / {}", m.restarts_total, m.fatal_targets),
+                "待就绪 / 锁定",
+                format!("{} / {}", m.services_pending, m.fatal_targets),
+            ))
+            .child(pair(
+                "意外退出 / 启动失败",
+                format!("{} / {}", m.unexpected_exits_total, m.spawn_failures_total),
             ));
     }
     if let Some(samples) = &data.history {
@@ -494,7 +532,9 @@ fn details(data: &Data) -> Div {
     if let Some(d) = &detail.overview {
         if !d.status.targets.is_empty() {
             card = card.child(label("监控目标", TEAL).font_weight(FontWeight::BOLD));
-            for target in &d.status.targets {
+            let mut targets: Vec<_> = d.status.targets.iter().collect();
+            targets.sort_by_key(|t| std::cmp::Reverse(t.health.rank()));
+            for target in targets {
                 card = card.child(pair(
                     target.name.clone(),
                     match target.health {
@@ -503,6 +543,23 @@ fn details(data: &Data) -> Div {
                         crate::model::control::HealthLevel::Critical => "严重",
                     },
                 ));
+                if let Some(s) = &target.service {
+                    if let Some(state) = target.recovery {
+                        card = card.child(pair("恢复状态", format!("{state:?}")));
+                    }
+                    if let Some(ms) = s.retry_in_ms {
+                        card = card.child(pair("重试等待", format!("{ms} ms")));
+                    }
+                    if let Some(error) = &s.spawn_error {
+                        card = card.child(pair("启动失败", error.clone()));
+                    }
+                    if let Some(exit) = &s.last_unexpected_exit {
+                        card = card.child(pair(
+                            "上次意外退出",
+                            format!("{} · {}", age(Some(exit.at)), exit),
+                        ));
+                    }
+                }
             }
         }
         for disk in &d.disks {
@@ -626,7 +683,13 @@ impl Render for Dashboard {
         let mut rows = v_flex().id("nodes").flex_1().overflow_y_scroll().gap_1();
         let mut count = 0;
         for (i, n) in data.nodes.iter().enumerate() {
-            if !contains_query(&n.name, query) && !contains_query(&n.group, query) {
+            if !contains_query(&n.name, query)
+                && !contains_query(&n.group, query)
+                && !n
+                    .node_ips
+                    .iter()
+                    .any(|ip| contains_query(&ip.to_string(), query))
+            {
                 continue;
             }
             if !match self.filter {
@@ -748,7 +811,16 @@ impl Render for Dashboard {
             for e in log.iter().rev().take(RECENT_EVENTS) {
                 let message = e.error.clone().unwrap_or_else(|| {
                     format!(
-                        "严重 {} · 锁定 {}",
+                        "{}退出 +{} · 启动失败 +{} · 待就绪 {} · 警告 {} · 严重 {} · 锁定 {}",
+                        if e.ready == Some(false) {
+                            "Agent 未就绪 · "
+                        } else {
+                            ""
+                        },
+                        e.unexpected_exits,
+                        e.spawn_failures,
+                        e.services_pending.unwrap_or(0),
+                        e.warning.unwrap_or(0),
                         e.critical.unwrap_or(0),
                         e.fatal.unwrap_or(0)
                     )
@@ -757,6 +829,11 @@ impl Render for Dashboard {
                     label(
                         message,
                         if e.error.is_some()
+                            || e.ready == Some(false)
+                            || e.warning.unwrap_or(0) > 0
+                            || e.unexpected_exits > 0
+                            || e.spawn_failures > 0
+                            || e.services_pending.unwrap_or(0) > 0
                             || e.critical.unwrap_or(0) > 0
                             || e.fatal.unwrap_or(0) > 0
                         {

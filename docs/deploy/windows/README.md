@@ -264,3 +264,46 @@ monitorctl restart 的"优雅停 → 拉起"语义不变。
   与服务自身日志;
 - 停机边界:agent 优雅停机只停**本会话启动过**的 SCM 服务 (500ms 轮询，
   上限 stop_grace);外部预先在运行的服务不由 agent 停机 (观察者外置原则)。
+
+## 业务服务崩溃排查
+
+安装脚本注册的 Agent 将 INFO 日志追加到数据目录下的 `agent.log`。保留 INFO 级别。
+搜索 `service child observed` 可查服务名、启动器 PID、业务 PID、映像名和启动时间（Unix 秒）。
+搜索 `child process exited` 可查受监管 PID 的退出码、十六进制值、运行时长、是否请求过停止及最后一次非空子进程样本。
+使用 `cmd.exe /c start /wait` 时，退出码属于 cmd。非零退出和快速退出都不能单独证明崩溃。
+采样间隔内启动又退出的进程可能没有关联记录。此时优先查 Windows Application Error 事件。
+
+### 启用转储
+
+在目标 Windows 上以管理员身份运行 64 位 PowerShell。先准备本地目录
+`C:\service-watch\dumps`，限制为管理员、SYSTEM 和需要写入的服务账号可访问。
+转储可能包含密钥、玩家数据及其他进程内存，禁止放在 Web 根目录或公开上传。
+先核实可用空间、目录 ACL 及现有 WER 策略，再在本脚本目录执行：
+
+```powershell
+Get-Acl C:\service-watch\dumps | Format-List
+.\service-dumps.ps1 -Enable -WhatIf
+.\service-dumps.ps1 -Enable
+```
+
+脚本按当前部署的六个 EXE 名配置 [WER LocalDumps](https://learn.microsoft.com/windows/win32/wer/collecting-user-mode-dumps)，
+不修改全局默认值。规则影响本机所有同名程序，gs 和 sns 共用 GameServerD.exe 规则。
+可通过 `-Images GameServerD.exe` 限定范围。默认 Mini、DumpCount 5，数量不等于磁盘容量上限。
+需要完整堆时可在首次配置时指定 `-Type Full -Count 2`。已有冲突配置会中止，执行中失败需核查已写入项。
+回退时仅移除本次新建的 LocalDumps 下对应 EXE 子键，保留其他策略。
+自定义崩溃处理、自动调试、强杀、正常退出或卡死可能没有 WER 转储。
+先在预发布环境验证实际写入和恢复耗时。
+
+### 查询与定位
+
+```powershell
+Select-String -Path C:\service-watch\data\agent.log -Pattern 'service child observed|child process exited'
+.\service-dumps.ps1 -Hours 48 | Tee-Object -FilePath C:\service-watch\data\crash-report.jsonl
+```
+
+查询按需导出 Application Error 1000 具名字段和符合 `映像.exe.PID.dmp` 格式的文件元数据。
+自定义目录或映像列表时，查询需传入相同的 `-Folder`、`-Images`。每次导出会覆盖同名报告。
+核对时间、PID、AppPath 和映像版本，尤其注意 PID 复用和两个同名实例的路径差异。
+在 WinDbg 打开对应 DMP，载入该构建的 EXE、DLL 和匹配 PDB，执行 `.reload /f`、
+`!analyze -v`、`.ecxr`、`k`。按版本、故障模块、异常码、偏移和调用栈归类，
+将触发条件转为回归用例，发布后对照相同故障是否再次出现。

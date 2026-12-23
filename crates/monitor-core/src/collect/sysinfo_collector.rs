@@ -5,14 +5,23 @@
 //! - CPU 首采在构造期完成：隔 [`sysinfo::MINIMUM_CPU_UPDATE_INTERVAL`] 双采样
 //!   `refresh_cpu_usage`(睡眠只发生这一次);之后每轮 `collect` 直接读数，绝不睡眠;
 //! - 每轮部分刷新:cpu_usage + memory + disks + networks + components(温度)+
-//!   全量 watched PID 一次传入 `refresh_processes_specifics`，仅刷新 CPU / 内存;
+//!   Windows 有监测目标时刷新进程表以识别 cmd 子进程，其他平台将 watched PID 传入 `refresh_processes_specifics`，仅刷新 CPU / 内存;
 //!   全量 `refresh_all` 禁止 (观测开销);
 //! - 本层上报内核观测的 `(pid, start_time)`，是否复用或死亡交给 eval 判定;
 //! - 温度逐值可信过滤 -20..=150 ℃(闭边界),越界丢弃 +
 //!   [`Degradation::TemperatureImplausible`];`tdev`/`als-temp` 等已知噪声源整条跳过;
 //!   同类 Degradation 每轮最多一条。
 
-use std::collections::HashSet;
+use crate::model::snapshot::HostMetrics;
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+fn rates(previous: Option<[u64; 2]>, current: [u64; 2], seconds: f64) -> [Option<f64>; 2] {
+    let Some(old) = previous.filter(|_| seconds > 0.) else {
+        return [None; 2];
+    };
+    std::array::from_fn(|i| current[i].checked_sub(old[i]).map(|v| v as f64 / seconds))
+}
 use std::time::SystemTime;
 
 use sysinfo::{
@@ -66,6 +75,9 @@ fn init_or_warn<T>(
 
 /// sysinfo 0.40 同步采集器。独占 [`System`],由单一线程驱动 ([`Collector`] 契约)。
 pub struct SysCollector {
+    last_io: Option<Instant>,
+    disk_totals: HashMap<(std::ffi::OsString, std::path::PathBuf), [u64; 2]>,
+    net_totals: HashMap<String, [u64; 2]>,
     system: System,
     /// 温度组件;初始化失败时为 None(每轮记 `TemperatureUnavailable`,不伪造)。
     components: Option<Components>,
@@ -100,6 +112,9 @@ impl SysCollector {
             "sysinfo collector initialized"
         );
         Ok(Self {
+            last_io: None,
+            disk_totals: HashMap::new(),
+            net_totals: HashMap::new(),
             system,
             components,
             disks,
@@ -187,6 +202,13 @@ impl Collector for SysCollector {
         let memory_total_bytes = self.system.total_memory();
         let memory_used_bytes = self.system.used_memory();
 
+        let now = Instant::now();
+        let elapsed = self
+            .last_io
+            .replace(now)
+            .map_or(0., |t| now.duration_since(t).as_secs_f64());
+        let previous_disks = std::mem::take(&mut self.disk_totals);
+        let previous_networks = std::mem::take(&mut self.net_totals);
         // 磁盘 (初始化失败保持空列表，不伪造)。
         if let Some(disks) = self.disks.as_mut() {
             disks.refresh(true);
@@ -196,10 +218,25 @@ impl Collector for SysCollector {
             .as_ref()
             .map(|ds| {
                 ds.iter()
-                    .map(|d| DiskUsage {
-                        name: d.name().to_string_lossy().into_owned(),
-                        total_bytes: d.total_space(),
-                        available_bytes: d.available_space(),
+                    .map(|d| {
+                        let key = (d.name().to_owned(), d.mount_point().to_owned());
+                        let usage = d.usage();
+                        let totals = [usage.total_read_bytes, usage.total_written_bytes];
+                        // Backends without disk statistics return an all-zero pair.
+                        let [read_bytes_per_sec, write_bytes_per_sec] = if totals == [0, 0] {
+                            [None; 2]
+                        } else {
+                            let old = previous_disks.get(&key).copied();
+                            self.disk_totals.insert(key, totals);
+                            rates(old, totals, elapsed)
+                        };
+                        DiskUsage {
+                            read_bytes_per_sec,
+                            write_bytes_per_sec,
+                            name: d.name().to_string_lossy().into_owned(),
+                            total_bytes: d.total_space(),
+                            available_bytes: d.available_space(),
+                        }
                     })
                     .collect()
             })
@@ -214,10 +251,20 @@ impl Collector for SysCollector {
             .as_ref()
             .map(|ns| {
                 ns.iter()
-                    .map(|(name, data)| NetIo {
-                        name: name.to_string_lossy().into_owned(),
-                        received_bytes: data.received(),
-                        transmitted_bytes: data.transmitted(),
+                    .map(|(name, data)| {
+                        let name = name.to_string_lossy().into_owned();
+                        let totals = [data.total_received(), data.total_transmitted()];
+                        let [rx_bytes_per_sec, tx_bytes_per_sec] =
+                            rates(previous_networks.get(&name).copied(), totals, elapsed);
+                        self.net_totals.insert(name.clone(), totals);
+                        NetIo {
+                            rx_bytes_per_sec,
+                            tx_bytes_per_sec,
+                            ips: data.ip_networks().iter().map(|net| net.addr).collect(),
+                            name,
+                            received_bytes: data.received(),
+                            transmitted_bytes: data.transmitted(),
+                        }
                     })
                     .collect()
             })
@@ -235,13 +282,18 @@ impl Collector for SysCollector {
                 pids.push(pid);
             }
         }
-        // sysinfo 的默认进程刷新还会读取可执行文件、磁盘 I/O 和 Linux 线程。
-        // ProcessSnapshot 不使用这些字段，空清单也无需遍历系统进程表。
+        // Windows start /wait keeps cmd.exe as the supervised PID. Discover
+        // direct children in the same sample without adding them to eval.
+        let selection = if cfg!(windows) {
+            ProcessesToUpdate::All
+        } else {
+            ProcessesToUpdate::Some(&pids)
+        };
         let refreshed = if pids.is_empty() {
             0
         } else {
             self.system.refresh_processes_specifics(
-                ProcessesToUpdate::Some(&pids),
+                selection,
                 true,
                 ProcessRefreshKind::nothing()
                     .without_tasks()
@@ -255,16 +307,37 @@ impl Collector for SysCollector {
         // start_time)。PID 复用判定在消费端 (eval):预期身份与观测身份不符
         // → 原进程已死/被复用，由 eval 采纳或判死 (DESIGN §8.3;±2s 容差吸收
         // spawn 侧本地钟与内核记账的跨秒失配)。本层是事实观察者，不做裁决。
+        let sample = |process: &sysinfo::Process| ProcessSnapshot {
+            name: Some(process.name().to_string_lossy().into_owned()),
+            uptime_secs: Some(process.run_time()),
+            children: Vec::new(),
+            identity: ProcessIdentity::new(process.pid().as_u32(), process.start_time()),
+            cpu_usage_percent: Some(process.cpu_usage()),
+            memory_bytes: Some(process.memory()),
+            status: Some(process.status().to_string()),
+        };
         let processes: Vec<ProcessSnapshot> = pids
             .iter()
             .filter_map(|pid| {
                 let process = self.system.processes().get(pid)?;
-                Some(ProcessSnapshot {
-                    identity: ProcessIdentity::new(pid.as_u32(), process.start_time()),
-                    cpu_usage_percent: Some(process.cpu_usage()),
-                    memory_bytes: Some(process.memory()),
-                    status: Some(process.status().to_string()),
-                })
+                let mut root = sample(process);
+                if cfg!(windows)
+                    && process.name().eq_ignore_ascii_case("cmd.exe")
+                    && process.start_time() != 0
+                {
+                    root.children = self
+                        .system
+                        .processes()
+                        .values()
+                        .filter(|child| {
+                            child.parent() == Some(*pid)
+                                && child.start_time() >= process.start_time()
+                        })
+                        .map(sample)
+                        .collect();
+                    root.children.sort_by_key(|child| child.identity.pid);
+                }
+                Some(root)
             })
             .collect();
 
@@ -276,11 +349,64 @@ impl Collector for SysCollector {
             "collect finished"
         );
 
+        let timestamp = SystemTime::now();
+        let uptime_secs = System::uptime().ok();
+        let load_average = System::load_average()
+            .ok()
+            .map(|l| [l.one, l.five, l.fifteen])
+            .filter(|a| a.iter().all(|v| v.is_finite() && *v >= 0.));
+        if uptime_secs.is_none() {
+            degradations.push(Degradation::UptimeUnavailable);
+        }
+        if load_average.is_none() {
+            degradations.push(Degradation::LoadUnavailable);
+        }
+        if self.disk_totals.len() < disks.len() {
+            degradations.push(Degradation::DiskIoUnavailable);
+        }
+        let memory = memory_total_bytes > 0;
+        let host = HostMetrics {
+            sampled_at: Some(timestamp),
+            uptime_secs,
+            load_average,
+            cpu_percent: cpu_usage_percent,
+            memory_total_bytes: memory.then_some(memory_total_bytes),
+            memory_used_bytes: memory.then_some(memory_used_bytes),
+            memory_available_bytes: memory.then(|| self.system.available_memory()),
+            swap_total_bytes: memory.then(|| self.system.total_swap()),
+            swap_used_bytes: memory.then(|| self.system.used_swap()),
+            disk_max_used_percent: disks
+                .iter()
+                .filter(|d| d.total_bytes > 0 && d.available_bytes <= d.total_bytes)
+                .map(|d| 100. * (d.total_bytes - d.available_bytes) as f64 / d.total_bytes as f64)
+                .reduce(f64::max),
+            disk_max_read_bytes_per_sec: disks
+                .iter()
+                .filter_map(|d| d.read_bytes_per_sec)
+                .reduce(f64::max),
+            disk_max_write_bytes_per_sec: disks
+                .iter()
+                .filter_map(|d| d.write_bytes_per_sec)
+                .reduce(f64::max),
+            net_rx_bytes_per_sec: networks
+                .iter()
+                .filter_map(|n| n.rx_bytes_per_sec)
+                .reduce(|a, b| a + b),
+            net_tx_bytes_per_sec: networks
+                .iter()
+                .filter_map(|n| n.tx_bytes_per_sec)
+                .reduce(|a, b| a + b),
+            max_temperature_celsius: temperatures
+                .iter()
+                .filter_map(|t| t.celsius)
+                .reduce(f32::max),
+        };
         CollectOutput {
             collected_at: std::time::Instant::now(),
             requested: watched.to_vec(),
             hardware: HardwareSnapshot {
-                timestamp: SystemTime::now(),
+                timestamp,
+                host: Some(host),
                 cpu_usage_percent,
                 per_core_usage,
                 memory_total_bytes,
@@ -332,6 +458,11 @@ mod tests {
             out.hardware.memory_used_bytes > 0,
             "memory_used_bytes must be > 0"
         );
+        let host = out.hardware.host.as_ref().unwrap();
+        assert_eq!(host.sampled_at, Some(out.hardware.timestamp));
+        assert_eq!(host.memory_used_bytes, Some(out.hardware.memory_used_bytes));
+        assert!(host.net_rx_bytes_per_sec.is_none());
+        assert!(host.disk_max_read_bytes_per_sec.is_none());
         assert!(out.processes.is_empty(), "空 watched 不得产出进程快照");
         let cpu = out
             .hardware
@@ -397,6 +528,8 @@ mod tests {
         assert_eq!(out.processes.len(), 1, "watched 进程必须产出快照");
         let snap = &out.processes[0];
         assert_eq!(snap.identity.pid.0, my_pid);
+        assert!(snap.name.as_deref().is_some_and(|name| !name.is_empty()));
+        assert!(snap.uptime_secs.is_some());
         assert_eq!(
             snap.identity.start_time, start_time,
             "上报观测身份 (内核记账)"
@@ -428,4 +561,15 @@ mod tests {
             "快照身份是内核观测值，不是传入的预期值"
         );
     }
+}
+
+#[test]
+fn rates_require_consecutive_monotonic_counters() {
+    assert_eq!(rates(None, [100, 200], 2.), [None, None]);
+    assert_eq!(
+        rates(Some([100, 200]), [110, 200], 2.),
+        [Some(5.), Some(0.)]
+    );
+    assert_eq!(rates(Some([100, 200]), [0, 201], 2.), [None, Some(0.5)]);
+    assert_eq!(rates(Some([100, 200]), [110, 200], 0.), [None, None]);
 }

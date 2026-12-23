@@ -53,6 +53,13 @@ pub async fn run_metrics_pusher(
     let mut shutdown = shutdown;
     let mut fail_streak: u64 = 0;
     let mut journal_audit_active = false;
+    let fleet = secret.is_some()
+        && url
+            .path()
+            .trim_end_matches('/')
+            .rsplit_once('/')
+            .is_some_and(|(base, _)| base.ends_with("/v1/heartbeat"));
+    let ip_limit = if fleet { 256 } else { 0 };
 
     loop {
         tokio::select! {
@@ -67,7 +74,12 @@ pub async fn run_metrics_pusher(
                 }
             }
         }
-        let report = metrics_rx.borrow().clone();
+        let mut report = metrics_rx.borrow().clone();
+        // Only send addresses to signed Fleet heartbeats. Keep the 16 KiB
+        // intake budget even on hosts with hundreds of virtual interfaces.
+        if report.node_ips.len() > ip_limit {
+            Arc::make_mut(&mut report).node_ips.truncate(ip_limit);
+        }
         // F34:先序列化出**最终发送字节** —— 签名与请求体用同一份字节 (等价
         // 于 reqwest `.json()` 内部的 serde_json::to_vec，行为等价),接收方按
         // 收到的原始 body 重算 HMAC 验签必然一致 (与 F29 webhook 同款口径)。
@@ -221,8 +233,9 @@ mod tests {
             axum::routing::post(move |body: axum::body::Bytes| {
                 let hits = hits_c.clone();
                 async move {
-                    let _ = serde_json::from_slice::<MetricsReport>(&body)
+                    let report = serde_json::from_slice::<MetricsReport>(&body)
                         .expect("body must deserialize as MetricsReport");
+                    assert!(report.node_ips.is_empty());
                     hits.fetch_add(1, Ordering::Relaxed);
                     axum::http::StatusCode::OK
                 }
@@ -246,6 +259,7 @@ mod tests {
         // eval 侧持续发布 (首拍在 interval 后)
         metrics_tx.send_replace(Arc::new(MetricsReport {
             probe_executed: 7,
+            node_ips: vec!["192.0.2.5".parse().unwrap()],
             ..Default::default()
         }));
         for _ in 0..40 {

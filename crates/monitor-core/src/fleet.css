@@ -489,6 +489,51 @@ dialog::backdrop {
 body:has(dialog[open]) {
   overflow: hidden;
 }
+#report {
+  width: min(960px, 95vw);
+}
+.report-tools {
+  padding: 0 20px 8px;
+  flex-wrap: wrap;
+}
+.report-tools select { max-width: 100%; margin-right: auto; }
+#reportBody { padding: 12px 20px 22px; }
+.report-heading { padding: 14px 0; border-top: 1px solid var(--edge); overflow-wrap: anywhere; }
+.report-heading strong { font-size: 18px; }
+.report-cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; }
+.report-cards div { background: #edf7f6; padding: 12px 14px; border-radius: 9px; }
+.report-cards strong { color: var(--teal); font-size: 24px; }
+.report-table { overflow-x: auto; }
+.report-table table { border-collapse: collapse; width: 100%; font-size: 13px; }
+.report-table td, .report-table th {
+  text-align: right;
+  white-space: nowrap;
+  padding: 10px;
+  border-bottom: 1px solid var(--edge);
+}
+.report-table th { background: #f4f7f9; }
+.report-table tr > :first-child { text-align: left; overflow-wrap: anywhere; white-space: normal; min-width: 90px; }
+@media screen and (max-width: 800px) {
+  .heading { flex-wrap: wrap; }
+  .heading .tools { flex-wrap: wrap; }
+  .report-cards { grid-template-columns: 1fr 1fr; }
+  .bar { height: auto; flex-wrap: wrap; }
+  .account { overflow-wrap: anywhere; }
+}
+@media print {
+  body:has(#report[open]) > :not(#report),
+  #report .close, #report .report-tools { display: none !important; }
+  body:has(#report[open]), #report[open] {
+    display: block; position: static; width: 100%; max-width: none; height: auto;
+    max-height: none; margin: 0; padding: 0; box-shadow: none; border: 0; overflow: visible;
+  }
+  #report::backdrop { background: transparent; }
+  #reportBody, #report .panelhead { padding: 0; }
+  .report-table { overflow: visible; }
+  .report-table table { font-size: 10px; }
+  .report-table td, .report-table th { padding: 6px 3px; }
+  .report-table tr { break-inside: avoid; }
+}
 #detail {
   margin: 0 0 0 auto;
   height: 100dvh;
@@ -555,6 +600,15 @@ pre {
   padding: 12px;
   border-radius: 10px;
 }
+.attention {
+  padding: 14px 16px;
+  margin-top: 12px;
+  background: #fff7e9;
+  border-radius: 8px;
+  border-left: 3px solid var(--amber);
+}
+.attention .link { margin-top: 8px; }
+.attention strong, .health.pending { color: var(--amber); }
 .pair {
   display: flex;
   justify-content: space-between;

@@ -48,8 +48,8 @@ use crate::model::ids::ProcessIdentity;
 pub struct ProcessExit {
     pub identity: ProcessIdentity,
     pub code: Option<i32>,
-    #[cfg(unix)]
     pub signal: Option<i32>,
+    pub core_dumped: Option<bool>,
     /// 本次运行时长 (供 min_uptime / crash loop 判定)。
     pub uptime: Duration,
 }
@@ -271,6 +271,10 @@ impl ProcessManager {
         let (child, identity) = unix::spawn_group_leader(&entry.cfg)?;
         #[cfg(windows)]
         let (child, job, identity) = windows::spawn_job_managed(&entry.cfg)?;
+        // A recycled group ID must never inherit an older instance's kill timer.
+        #[cfg(unix)]
+        self.pending_kills
+            .retain(|(pgid, _)| *pgid != identity.pid.0);
         entry.child = Some(child);
         entry.identity = Some(identity);
         entry.spawned_at = Some((Instant::now(), SystemTime::now()));
@@ -299,9 +303,9 @@ impl ProcessManager {
             .ok_or_else(|| CoreError::Recover(format!("未知 supervise 目标 {name:?}")))?;
         // SCM 分派 (在 identity 检查之前:SCM 目标恒无身份)
         if let Some(svc) = entry.scm_service().map(str::to_owned) {
-            entry.stop_requested_at = Some(Instant::now());
             return match self.scm_ops.stop(&svc) {
                 Ok(()) => {
+                    entry.stop_requested_at = Some(Instant::now());
                     tracing::info!(
                         target = %name, scm = %svc, grace = ?grace,
                         "SCM Stop 已发送;stop_grace 内由 QueryStatus 确认停止 (幂等：已停止/停止中视为成功)"
@@ -318,14 +322,12 @@ impl ProcessManager {
                 "{name:?}: 无运行中进程，无法 stop"
             )));
         };
-        entry.stop_requested_at = Some(Instant::now());
         let pid = identity.pid.0;
-        #[cfg(unix)]
-        self.pending_kills.push((pid, Instant::now() + grace));
         #[cfg(unix)]
         {
             // 目标已退出 (ESRCH) 在 signal_group 内折算为 Ok;其余错误如实上报
             unix::signal_group(pid, unix::SIGTERM)?;
+            self.pending_kills.push((pid, Instant::now() + grace));
         }
         #[cfg(windows)]
         {
@@ -346,6 +348,7 @@ impl ProcessManager {
                 );
             }
         }
+        entry.stop_requested_at = Some(Instant::now());
         Ok(())
     }
 
@@ -474,8 +477,8 @@ impl ProcessManager {
                         // 保持机械自洽;身份链不使用。
                         identity: ProcessIdentity::new(0, 0),
                         code: None,
-                        #[cfg(unix)]
                         signal: None,
+                        core_dumped: None,
                         uptime,
                     })
                 }
@@ -524,6 +527,12 @@ impl ProcessManager {
             code: status.code(),
             #[cfg(unix)]
             signal: std::os::unix::process::ExitStatusExt::signal(&status),
+            #[cfg(unix)]
+            core_dumped: Some(std::os::unix::process::ExitStatusExt::core_dumped(&status)),
+            #[cfg(not(unix))]
+            signal: None,
+            #[cfg(not(unix))]
+            core_dumped: None,
             uptime,
         })
     }

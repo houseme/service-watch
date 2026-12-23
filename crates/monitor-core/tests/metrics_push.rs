@@ -35,7 +35,7 @@ impl VerifyPushStub {
         let app = {
             let hits = hits.clone();
             axum::Router::new().route(
-                "/metrics",
+                "/{*path}",
                 axum::routing::post(
                     move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
                         let hits = hits.clone();
@@ -136,17 +136,24 @@ async fn signed_push_carries_verifiable_signature_header() {
     let stub = VerifyPushStub::spawn(Some("Jefe".into())).await;
     let (metrics_tx, metrics_rx) = watch::channel(Arc::new(MetricsReport::default()));
     let (shutdown_tx, shutdown) = watch::channel(false);
-    let task = spawn_pusher(stub.url.clone(), Some("Jefe".into()), metrics_rx, shutdown);
+    let task = spawn_pusher(
+        stub.url.join("/v1/heartbeat/edge").unwrap(),
+        Some("Jefe".into()),
+        metrics_rx,
+        shutdown,
+    );
     metrics_tx.send_replace(Arc::new(MetricsReport {
         probe_executed: 3,
+        node_ips: vec!["2001:db8::1".parse().unwrap()],
         ..Default::default()
     }));
 
     let hits = wait_hits(&stub, 2).await;
     assert!(hits.len() >= 2, "必须按周期重复投递");
     for hit in &hits {
-        serde_json::from_slice::<MetricsReport>(&hit.body)
+        let report = serde_json::from_slice::<MetricsReport>(&hit.body)
             .expect("签名推送的 body 仍是 MetricsReport JSON");
+        assert_eq!(report.node_ips[0].to_string(), "2001:db8::1");
         assert_eq!(
             hit.signature.as_deref(),
             Some(expected_signature("Jefe", &hit.body).as_str()),

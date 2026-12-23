@@ -35,7 +35,7 @@ pub enum RecoverAction {
     /// 执行激活钩子 ( HungAction::Activate )。
     RunActivate,
     /// 进入 Fatal(调度器发 journal + Critical 告警)。
-    MarkFatal,
+    MarkFatal { reason: &'static str },
     /// 每次预算计数对应一条 journal 记录。仅由 FSM 计数点产生，
     /// child 退出和手动停止本身不额外产生预算记录。
     JournalRestart { fast_exit: bool },
@@ -194,11 +194,11 @@ impl RecoveryFsm {
                 // stop 待确认:reaper 先于轮询发现退出 → 视同 stop 完成。
                 self.stop_confirmed(now)
             }
-            RecoveryState::Recovering if self.verify_deadline.is_some() => {
-                // activate 观察期内进程死亡：恢复失败 → 计入 budget，直接排重启。
+            RecoveryState::Recovering if self.spawn_due.is_none() => {
+                // The process can also die while the activation hook is still running.
                 self.verify_deadline = None;
                 self.last_spawn = None;
-                self.fail_recover_and_respawn(now, "activate 观察期内进程退出")
+                self.fail_recover_and_respawn(now, "activate 执行或观察期间进程退出")
             }
             RecoveryState::ForceKill => {
                 // SIGKILL 已送达且进程死亡：等同 stop 完成 (评审 P0 修复 —— 此前
@@ -225,10 +225,13 @@ impl RecoveryFsm {
         self.clear_recovery();
         self.last_spawn = None;
         self.enter(RecoveryState::Restarting, now);
-        vec![self.audit(
-            now,
-            "计划内级联停止确认 (依赖重启中):不计预算，由 F20 依赖门控拉回".into(),
-        )]
+        vec![self.audit(now, "计划内停止确认，不计自动重启预算".into())]
+    }
+
+    /// The old instance still owns the service. Never start a replacement
+    /// while the OS has not confirmed termination.
+    pub(crate) fn on_planned_stop_timeout(&mut self, now: Instant) -> Vec<RecoverAction> {
+        self.enter_fatal(now, vec![], "计划停止升级后仍未确认退出")
     }
 
     /// attach/liveness 报告目标消失一次 (内部累计到 confirmations 才触发)。
@@ -684,10 +687,10 @@ impl RecoveryFsm {
         self.verify_deadline = None;
         self.last_spawn = None;
         self.enter(RecoveryState::Restarting, now);
-        let delay = self.backoff.next_delay();
+        let delay = self.backoff.next_exit_delay(self.policy.immediate_restart);
         self.spawn_due = Some(now + delay);
         vec![
-            self.audit(now, "停止完成，backoff 后重启".into()),
+            self.audit(now, format!("停止完成，{delay:?} 后重启")),
             RecoverAction::ScheduleSpawn { delay },
         ]
     }
@@ -703,7 +706,7 @@ impl RecoveryFsm {
             return self.enter_fatal(now, actions, "重启预算耗尽 (恢复失败)");
         }
         self.enter(RecoveryState::Restarting, now);
-        let delay = self.backoff.next_delay();
+        let delay = self.backoff.next_exit_delay(self.policy.immediate_restart);
         self.spawn_due = Some(now + delay);
         actions.push(RecoverAction::ScheduleSpawn { delay });
         actions
@@ -751,14 +754,14 @@ impl RecoveryFsm {
         &mut self,
         now: Instant,
         mut actions: Vec<RecoverAction>,
-        reason: &str,
+        reason: &'static str,
     ) -> Vec<RecoverAction> {
         self.clear_recovery();
         self.last_spawn = None;
         self.enter(RecoveryState::Fatal, now);
         self.fatal = true;
         actions.push(self.audit(now, format!("进入 Fatal:{reason}")));
-        actions.push(RecoverAction::MarkFatal);
+        actions.push(RecoverAction::MarkFatal { reason });
         actions
     }
 
@@ -1060,7 +1063,7 @@ mod tests {
             assert!(
                 actions
                     .iter()
-                    .any(|action| matches!(action, RecoverAction::MarkFatal))
+                    .any(|action| matches!(action, RecoverAction::MarkFatal { .. }))
             );
             assert!(
                 !actions
@@ -1475,6 +1478,22 @@ mod tests {
 
     // ---- §8.2 边:Recovering --graceful 成功--> Restarting ----
     #[test]
+    fn immediate_recovery_and_exit_during_hook_do_not_stall() {
+        let t0 = Instant::now();
+        for action in [HungAction::Restart, HungAction::Activate] {
+            let mut fsm = fsm_at(t0, 1, 5, action);
+            fsm.policy.immediate_restart = true;
+            running(&mut fsm, t0, 100);
+            fsm.on_health(t_at(t0, 110), HealthLevel::Critical);
+            let actions = fsm.on_child_exit(t_at(t0, 111), ident(100));
+            assert_eq!(fsm.state(), RecoveryState::Restarting);
+            assert_eq!(fsm.restarts_in_window(t_at(t0, 111)), 1);
+            assert_eq!(find_schedule(&actions), Some(Duration::ZERO));
+            assert!(fsm.on_activate_result(t_at(t0, 112), true).is_empty());
+        }
+    }
+
+    #[test]
     fn stop_confirmed_goes_restarting_with_backoff() {
         let t0 = Instant::now();
         let mut fsm = fsm_at(t0, 2, 5, HungAction::Restart);
@@ -1590,7 +1609,7 @@ mod tests {
         assert!(
             actions
                 .iter()
-                .any(|a| matches!(a, RecoverAction::MarkFatal))
+                .any(|a| matches!(a, RecoverAction::MarkFatal { .. }))
         );
         assert_audit(&actions);
     }
@@ -1759,7 +1778,10 @@ mod tests {
         }
         assert_eq!(fsm.state(), RecoveryState::Fatal);
         assert!(fsm.is_fatal());
-        assert!(last.iter().any(|a| matches!(a, RecoverAction::MarkFatal)));
+        assert!(
+            last.iter()
+                .any(|a| matches!(a, RecoverAction::MarkFatal { .. }))
+        );
         assert_audit(&last);
     }
 

@@ -7,6 +7,7 @@ use super::ids::ProcessIdentity;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HardwareSnapshot {
+    pub host: Option<HostMetrics>,
     /// 事件时间戳 (仅展示;一切时长判定用单调时钟)。
     pub timestamp: SystemTime,
     /// 全局 CPU 使用率;`None` = 首采尚未生效 (不伪造 0，配 Degradation)。
@@ -60,6 +61,10 @@ pub enum SensorUnavailableReason {
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct DiskUsage {
+    #[serde(default)]
+    pub read_bytes_per_sec: Option<f64>,
+    #[serde(default)]
+    pub write_bytes_per_sec: Option<f64>,
     pub name: String,
     pub total_bytes: u64,
     pub available_bytes: u64,
@@ -67,9 +72,36 @@ pub struct DiskUsage {
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct NetIo {
+    #[serde(default)]
+    pub rx_bytes_per_sec: Option<f64>,
+    #[serde(default)]
+    pub tx_bytes_per_sec: Option<f64>,
+    #[serde(default)]
+    pub ips: Vec<std::net::IpAddr>,
     pub name: String,
     pub received_bytes: u64,
     pub transmitted_bytes: u64,
+}
+
+impl HardwareSnapshot {
+    pub fn node_ips(&self) -> Vec<std::net::IpAddr> {
+        let mut ips: Vec<_> = self
+            .networks
+            .iter()
+            .flat_map(|net| &net.ips)
+            .copied()
+            .map(|ip| ip.to_canonical())
+            .filter(|ip| {
+                !ip.is_loopback()
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && !matches!(ip, std::net::IpAddr::V4(v4) if v4.is_broadcast())
+            })
+            .collect();
+        ips.sort_unstable();
+        ips.dedup();
+        ips
+    }
 }
 
 /// 单个温度传感器读数;`None` = 该传感器本次不可用 (不伪造)。
@@ -82,6 +114,13 @@ pub struct Temperature {
 /// 进程级快照 (部分刷新协议产出，DESIGN.md §6.2)。
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct ProcessSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime_secs: Option<u64>,
+    /// Direct Windows command-shell children, for display only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<ProcessSnapshot>,
     pub identity: ProcessIdentity,
     /// `None` = 本轮未刷新到该进程 (可能已死亡，死亡判定见 §6.2)。
     pub cpu_usage_percent: Option<f32>,
@@ -93,6 +132,9 @@ pub struct ProcessSnapshot {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "kind", content = "detail")]
 pub enum Degradation {
+    LoadUnavailable,
+    UptimeUnavailable,
+    DiskIoUnavailable,
     TemperatureUnavailable {
         platform: &'static str,
     },
@@ -122,6 +164,9 @@ impl Degradation {
     /// 日志/告警用短标识 (结构化字段 `degraded`)。
     pub fn kind(&self) -> &'static str {
         match self {
+            Self::LoadUnavailable => "load_unavailable",
+            Self::UptimeUnavailable => "uptime_unavailable",
+            Self::DiskIoUnavailable => "disk_io_unavailable",
             Self::TemperatureUnavailable { .. } => "temperature_unavailable",
             Self::TemperatureImplausible { .. } => "temperature_implausible",
             Self::CpuFirstSample { .. } => "cpu_first_sample",
@@ -130,4 +175,25 @@ impl Degradation {
             Self::SensorRead { .. } => "sensor_read",
         }
     }
+}
+
+/// Fixed-size projection for history and signed push. No device names or addresses.
+#[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct HostMetrics {
+    pub sampled_at: Option<SystemTime>,
+    pub uptime_secs: Option<u64>,
+    pub load_average: Option<[f64; 3]>,
+    pub cpu_percent: Option<f32>,
+    pub memory_total_bytes: Option<u64>,
+    pub memory_used_bytes: Option<u64>,
+    pub memory_available_bytes: Option<u64>,
+    pub swap_total_bytes: Option<u64>,
+    pub swap_used_bytes: Option<u64>,
+    pub disk_max_used_percent: Option<f64>,
+    pub disk_max_read_bytes_per_sec: Option<f64>,
+    pub disk_max_write_bytes_per_sec: Option<f64>,
+    pub net_rx_bytes_per_sec: Option<f64>,
+    pub net_tx_bytes_per_sec: Option<f64>,
+    pub max_temperature_celsius: Option<f32>,
 }

@@ -2,7 +2,7 @@
 //! Unix 专用 (/bin/sleep、kill -9);Windows runner 由 cfg 门排除。
 //!
 //! 覆盖:① 冷启动 spawn + /status 身份;② kill -9 → 确定性死亡 → 自动拉活;
-//! ③ crash loop(/bin/false)→ 预算耗尽 → Fatal 闩锁。
+//! ③ crash loop(exit 23)→ 预算耗尽 → Fatal 闩锁。
 
 #![cfg(unix)]
 
@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, watch};
 
 struct Harness {
     status_rx: watch::Receiver<Arc<StatusReport>>,
-    _journal_dir: tempfile_guard::TempDir,
+    journal_dir: tempfile_guard::TempDir,
     task: tokio::task::JoinHandle<()>,
     /// 控制命令出口 (F20 级联测试注入 restart;既有测试未用即自然丢弃)。
     cmd_tx: tokio::sync::mpsc::Sender<monitor_core::model::control::ControlCommand>,
@@ -90,7 +90,9 @@ async fn spawn_agent(services: Vec<ServiceCfg>) -> Harness {
             loop {
                 let list = watched.lock().map(|g| g.clone()).unwrap_or_default();
                 let out = collector.collect(&list);
-                let _ = snap_tx.send(Arc::new(out));
+                if snap_tx.send(Arc::new(out)).is_err() {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(200));
             }
         });
@@ -141,7 +143,7 @@ async fn spawn_agent(services: Vec<ServiceCfg>) -> Harness {
     });
     Harness {
         status_rx,
-        _journal_dir: tmp,
+        journal_dir: tmp,
         task,
         cmd_tx,
     }
@@ -214,14 +216,69 @@ async fn kill9_child_is_restarted() {
     let t = report.targets.iter().find(|t| t.name == "sleeper").unwrap();
     assert_ne!(t.identity.unwrap().pid.0, first_pid, "必须拉起新进程");
     assert_eq!(t.restarts_in_window, 1, "一次确定性死亡 = 一次自动重启计数");
+    let exit = t
+        .service
+        .as_ref()
+        .unwrap()
+        .last_unexpected_exit
+        .as_ref()
+        .unwrap();
+    assert_eq!(exit.signal, Some(libc::SIGKILL));
+    assert_eq!(exit.code, None);
+    assert_eq!(exit.core_dumped, Some(false));
+    assert_eq!(exit.identity.unwrap().pid.0, first_pid);
+
+    // Manual replacement must neither consume the remaining budget nor
+    // overwrite the earlier diagnostic, even with a 30s backoff configured.
+    let second = t.identity.unwrap();
+    h.cmd_tx
+        .send(monitor_core::model::control::ControlCommand::Restart {
+            target: "sleeper".into(),
+        })
+        .await
+        .unwrap();
+    let after = wait_for(&mut h.status_rx, Duration::from_secs(8), |r| {
+        r.targets[0].identity.is_some_and(|id| id != second)
+    })
+    .await;
+    assert_eq!(after.targets[0].restarts_in_window, 1);
+    assert_eq!(
+        after.targets[0]
+            .service
+            .as_ref()
+            .unwrap()
+            .last_unexpected_exit
+            .as_ref()
+            .unwrap()
+            .at,
+        exit.at
+    );
+    let replay =
+        monitor_core::recover::journal::replay_checked(&h.journal_dir.0.join("journal.jsonl"))
+            .unwrap();
+    assert_eq!(
+        replay.last_unexpected_exits["sleeper"].identity,
+        exit.identity
+    );
+    assert_eq!(replay.restarts["sleeper"].len(), 1);
+    assert_eq!(
+        replay.processes["sleeper"].identity.pid,
+        after.targets[0].identity.unwrap().pid
+    );
     h.task.abort();
 }
 
-/// ③ crash loop(/bin/false 秒退)→ 滑动窗口预算耗尽 → Fatal 闩锁。
+/// ③ crash loop(exit 23 秒退)→ 滑动窗口预算耗尽 → Fatal 闩锁。
 #[tokio::test(flavor = "multi_thread")]
 async fn crash_loop_latches_fatal() {
-    // max_restarts=2:/bin/false 快退 ×2 → Fatal
-    let mut h = spawn_agent(vec![service_cfg("falsey", "/bin/false", &[], 2)]).await;
+    // max_restarts=2:exit 23 快退 ×2 → Fatal
+    let mut h = spawn_agent(vec![service_cfg(
+        "falsey",
+        "/bin/sh",
+        &["-c", "exit 23"],
+        2,
+    )])
+    .await;
     let report = wait_for(&mut h.status_rx, Duration::from_secs(20), |r| {
         r.targets
             .iter()
@@ -229,10 +286,41 @@ async fn crash_loop_latches_fatal() {
     })
     .await;
     let t = report.targets.iter().find(|t| t.name == "falsey").unwrap();
+    let service = t.service.as_ref().unwrap();
+    let exit = service.last_unexpected_exit.as_ref().unwrap();
+    assert_eq!(exit.code, Some(23));
+    assert_eq!(t.restarts_in_window, 2);
+    assert_eq!(exit.signal, None);
+    assert!(service.retry_in_ms.is_none());
+    assert_eq!(service.restart_limit, 2);
     assert_eq!(
         t.recovery,
         Some(RecoveryState::Fatal),
         "crash loop 必须 Fatal 闩锁"
+    );
+    h.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn launch_failure_exposes_category_and_retry_without_command_or_fake_exit() {
+    let mut service = service_cfg("missing", "/nonexistent/sw-private-path", &[], 3);
+    service.restart.backoff_initial = Duration::from_secs(20);
+    service.restart.backoff_max = Duration::from_secs(20);
+    let mut h = spawn_agent(vec![service]).await;
+    let report = wait_for(&mut h.status_rx, Duration::from_secs(5), |r| {
+        r.targets
+            .first()
+            .is_some_and(|t| t.recovery == Some(RecoveryState::CrashLoop))
+    })
+    .await;
+    let s = report.targets[0].service.as_ref().unwrap();
+    assert!(s.last_unexpected_exit.is_none());
+    assert_eq!(s.spawn_error.as_deref(), Some("NotFound"));
+    assert!(s.retry_in_ms.is_some_and(|v| v > 0 && v <= 20000));
+    assert!(
+        !serde_json::to_string(&*report)
+            .unwrap()
+            .contains("sw-private-path")
     );
     h.task.abort();
 }
@@ -341,12 +429,12 @@ async fn control_restart_cascades_stop_and_pullback() {
     let api_new = report.targets.iter().find(|t| t.name == "api").unwrap();
     let db_new = report.targets.iter().find(|t| t.name == "db").unwrap();
     // 预算语义锁定 (第六轮 P3):计划内级联停止**不计 api 预算**(初始 spawn 与
-    // 拉回也非自动重启)→ 0;db 的确定性死亡计 1。
+    // 拉回也非自动重启)，手工重启的 db 同样不占故障预算。
     assert_eq!(
         api_new.restarts_in_window, 0,
         "计划内停止/拉回不计 api 预算"
     );
-    assert_eq!(db_new.restarts_in_window, 1, "db 确定性死亡计入预算");
+    assert_eq!(db_new.restarts_in_window, 0, "手动重启不计入预算");
     // api 跨过 stop_grace(2s) 存活拉回后的稳定期
     tokio::time::sleep(Duration::from_secs(3)).await;
     let api_alive = h.status_rx.borrow().targets.iter().any(|t| {

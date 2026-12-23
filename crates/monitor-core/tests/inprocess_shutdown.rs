@@ -37,6 +37,7 @@ fn temp_data_dir(tag: &str) -> std::path::PathBuf {
 fn minimal_config() -> Config {
     let mut cfg = Config::from_toml_str("").unwrap();
     cfg.agent.data_dir = temp_data_dir("cfg");
+    cfg.control.listen.set_port(0);
     cfg
 }
 

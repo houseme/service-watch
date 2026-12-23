@@ -2,7 +2,7 @@
 
 Cross-platform service and hardware monitoring tool built with Rust 2024. Core logic lives in `monitor-core`; `monitor-agent` runs the scheduling loop and the control plane; `monitorctl` provides the query and operations CLI.
 
-- CPU, memory, disk, network, temperature and process metrics collection — missing data is surfaced via `Option` with machine-readable degradation reasons.
+- [Host and service history](docs/FLEET.md#主机资源与服务历史) covers CPU, load, available memory, swap, disk and network rates, temperature, service health and recovery counters. Current snapshots include per-core and per-device readings.
 - HTTP, TCP, process-metrics and process-liveness checks, with incident deduplication, escalation, recovery notification, flap suppression and webhook retries.
 - supervise-style process recovery: consecutive confirmations, startup grace, backoff, sliding restart budget, Fatal latch and dependency startup ordering.
 - Control plane hardened for remote use: optional Bearer token, HTTPS and mTLS client certificates. Target-level alert silencing, recurring maintenance windows, journal tail query, effective-config view, webhook HMAC signing, custom delivery headers, JSONL metrics-history persistence, read-only web status page with history sparklines, Prometheus exposition, terminal watch, and hot reload of the target topology.
@@ -47,13 +47,21 @@ When a check shares a name with a service, its health verdict feeds that service
 ./target/release/monitorctl status
 ./target/release/monitorctl watch --interval 2
 ./target/release/monitorctl metrics --prom
+./target/release/monitorctl journal --target my-app --type process_exit --json
 ./target/release/monitorctl restart my-app
 ./target/release/monitorctl reset my-app
 ```
 
 Open the [local status page](http://127.0.0.1:9170/) in a browser. A Fatal target requires handling the fault first and then a `reset`. `restart`, `check` and `reset` returning 202 means the command was queued; verify the outcome via `status` and the journal.
 
+Manual restarts wait for termination and start the replacement as soon as dependencies allow.
+Manual and cascading stops do not charge the automatic restart budget. A failed start still counts.
+Enable `immediate_restart = true` under `[service.restart]` for a first automatic retry without backoff.
+See [exit diagnostics and recovery](docs/USAGE.md#exit-diagnostics) for the evidence available after a service recovers.
+
 ## Deployment packages
+
+Use the [pilot checklist](docs/PILOT.md) to evaluate self-service monitoring, private deployment with support, a hosted pilot or enterprise delivery. The software remains Apache-2.0. Pricing and support terms are separate from installation.
 
 Use the [release workflow](.github/workflows/release.yml) to build a standalone Server, individual binaries or platform bundles for Linux, macOS and Windows on x86_64 and ARM64. See [packaging and verification](docs/RELEASE.md).
 
@@ -80,6 +88,13 @@ cargo build --release -p monitor-agent --bin monitor-server --no-default-feature
 Open [the dashboard](http://127.0.0.1:9180/). Without `--config` it starts
 with an empty inventory. See the [deployment guide](docs/FLEET.md) for remote
 agents, authentication, metrics and failure behavior.
+
+Search by node name, group or IP in the web and desktop dashboards. For an exact
+match, use `GET /v1/nodes?ip=192.0.2.10`. Check `state` and `last_success` before
+acting on a result. Offline nodes retain their last reported addresses.
+See [IP lookup and reporting limits](docs/FLEET.md#按-ip-核对节点).
+
+Limit an account to named groups with `groups = ["east"]` under `[[users]]`. Accounts without this option retain access across the inventory. The dashboard exports group reports. A PostgreSQL-enabled Server can produce provisional monthly usage locally with `--config server.toml --usage-group east --usage-month 2026-11`. See [scope and reporting](docs/FLEET.md#运营报告与用量核对).
 
 ## Scope & boundaries
 

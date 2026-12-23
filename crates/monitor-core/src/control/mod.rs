@@ -2,7 +2,7 @@
 //!
 //! 端点：
 //! - `GET /`        内嵌只读状态页 (F22:`include_str!` 零外部依赖，内联
-//!   CSS/JS;JS 每 2s fetch `/status` 与 `/metrics` 渲染;不提供 reload 入口)
+//!   CSS/JS;JS 每 2s fetch `/v1/overview` 渲染;不提供 reload 入口)
 //! - `GET /health`  浅存活 (进程在即可，200 空体)
 //! - `GET /ready`   配置加载成功 + 调度循环已启动 (**降级采集不影响 ready**):
 //!   ready → 200，否则 503;响应体 `{"ready":bool}`
@@ -525,7 +525,7 @@ async fn health() -> StatusCode {
 const STATUS_PAGE_HTML: &str = include_str!("status_page.html");
 
 /// `GET /`(F22 Web 状态页):`Html` 以 `text/html; charset=utf-8` 返回。
-/// 页内 JS 每 2s fetch `/status` 与 `/metrics` 渲染 (见 status_page.html)。
+/// 页内 JS 每 2s fetch `/v1/overview` 渲染 (见 status_page.html)。
 #[cfg(feature = "control-http")]
 async fn status_page() -> axum::response::Html<&'static str> {
     axum::response::Html(STATUS_PAGE_HTML)
@@ -562,10 +562,15 @@ async fn overview(
     let hw = &snap.hardware;
     let memory = hw.memory_total_bytes > 0;
     let status = shared.status_rx.borrow().clone();
+    let mut metrics = merged_metrics(&shared);
+    // Keep the IP summary consistent with the interface sample, even between eval ticks.
+    metrics.node_ips = hw.node_ips();
+    metrics.host = hw.host.clone();
     Json(crate::model::control::Overview {
+        per_core_usage: hw.per_core_usage.clone(),
         agent_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         status: (*status).clone(),
-        metrics: merged_metrics(&shared),
+        metrics,
         sampled_at: hw.timestamp,
         cpu_percent: hw.cpu_usage_percent,
         memory_total_bytes: memory.then_some(hw.memory_total_bytes),
@@ -603,6 +608,34 @@ fn append_snapshot(out: &mut String, snap: &CollectOutput) {
             hw.memory_used_bytes
         );
     }
+    for (i, value) in hw.per_core_usage.iter().enumerate() {
+        if let Some(v) = value {
+            let _ = writeln!(
+                out,
+                r#"service_watch_host_core_cpu_percent{{core="{i}"}} {v}"#
+            );
+        }
+    }
+    if let Some(host) = &hw.host {
+        for (name, value) in [
+            ("uptime_seconds", host.uptime_secs),
+            ("memory_available_bytes", host.memory_available_bytes),
+            ("swap_total_bytes", host.swap_total_bytes),
+            ("swap_used_bytes", host.swap_used_bytes),
+        ] {
+            if let Some(v) = value {
+                let _ = writeln!(out, "service_watch_host_{name} {v}");
+            }
+        }
+        if let Some(load) = host.load_average {
+            for (minutes, v) in [1, 5, 15].into_iter().zip(load) {
+                let _ = writeln!(
+                    out,
+                    r#"service_watch_host_load_average{{minutes="{minutes}"}} {v}"#
+                );
+            }
+        }
+    }
     // Device names need not be unique (e.g. repeated sensor labels).
     fn labels(index: usize, name: &str) -> String {
         let name = name
@@ -613,6 +646,17 @@ fn append_snapshot(out: &mut String, snap: &CollectOutput) {
     }
     for (i, d) in hw.disks.iter().enumerate() {
         let tag = labels(i, &d.name);
+        for (name, value) in [
+            ("read", d.read_bytes_per_sec),
+            ("write", d.write_bytes_per_sec),
+        ] {
+            if let Some(v) = value {
+                let _ = writeln!(
+                    out,
+                    "service_watch_disk_{name}_bytes_per_second{{{tag}}} {v}"
+                );
+            }
+        }
         let _ = writeln!(
             out,
             "service_watch_disk_total_bytes{{{tag}}} {}",
@@ -626,6 +670,17 @@ fn append_snapshot(out: &mut String, snap: &CollectOutput) {
     }
     for (i, n) in hw.networks.iter().enumerate() {
         let tag = labels(i, &n.name);
+        for (name, value) in [
+            ("received", n.rx_bytes_per_sec),
+            ("transmitted", n.tx_bytes_per_sec),
+        ] {
+            if let Some(v) = value {
+                let _ = writeln!(
+                    out,
+                    "service_watch_network_{name}_bytes_per_second{{{tag}}} {v}"
+                );
+            }
+        }
         let _ = writeln!(
             out,
             "service_watch_network_received_interval_bytes{{{tag}}} {}",
@@ -785,6 +840,24 @@ fn render_prometheus(m: &MetricsReport) -> String {
             "Supervised process spawn attempts.",
             "counter",
             m.restarts_total,
+        ),
+        (
+            "unexpected_exits_total",
+            "Unrequested exits in this agent session, including clean exits.",
+            "counter",
+            m.unexpected_exits_total,
+        ),
+        (
+            "spawn_failures_total",
+            "Failed supervised starts.",
+            "counter",
+            m.spawn_failures_total,
+        ),
+        (
+            "services_pending",
+            "Services awaiting start, confirmation or recovery, excluding Fatal.",
+            "gauge",
+            m.services_pending,
         ),
         (
             "state_transitions_total",
@@ -1121,10 +1194,16 @@ fn journal_tail_lines(
             {
                 continue;
             }
-            if let Some(ty) = event_type
-                && v.get("type").and_then(|x| x.as_str()) != Some(ty)
-            {
-                continue;
+            if let Some(ty) = event_type {
+                // Exit evidence shares the identity release's single durable write.
+                let kind = v.get("type").and_then(|x| x.as_str());
+                let matches = match ty {
+                    "process_exit" => kind == Some("process_identity") && v["exit"].is_object(),
+                    _ => kind == Some(ty),
+                };
+                if !matches {
+                    continue;
+                }
             }
             if let Some(s) = since {
                 let at = v
@@ -1375,6 +1454,21 @@ mod tests {
         let (lines, truncated) = journal_tail_lines(&path, 100, None, None, None);
         assert_eq!(lines.len(), 10, "坏行与空行不计入");
         assert!(!truncated, "命中数 ≤ tail 不截断");
+
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"process_identity","target":"svc"}"#,
+                "\n",
+                r#"{"type":"process_identity","target":"svc","exit":{"code":23}}"#,
+                "\n",
+                r#"{"type":"process_identity","target":"other","exit":{"code":0}}"#,
+            ),
+        )
+        .unwrap();
+        let (lines, _) = journal_tail_lines(&path, 10, Some("svc"), Some("process_exit"), None);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["exit"]["code"], 23);
 
         // 文件不存在
         let (lines, truncated) =
@@ -1631,6 +1725,7 @@ mod tests {
         let base = spawn_server(shared).await;
 
         let targets = vec![TargetStatus {
+            service: None,
             name: "web-1".into(),
             mode: TargetMode::Supervise,
             health: HealthLevel::Warning,
@@ -2171,6 +2266,9 @@ mod tests {
         assert!(text.contains("# TYPE service_watch_alerts_sent counter"));
         assert!(text.contains("# TYPE service_watch_fatal_targets gauge"));
         assert!(text.contains("service_watch_alerts_sent 3"));
+        assert!(text.contains("# TYPE service_watch_unexpected_exits_total counter"));
+        assert!(text.contains("# TYPE service_watch_spawn_failures_total counter"));
+        assert!(text.contains("# TYPE service_watch_services_pending gauge"));
         assert!(
             text.starts_with("# HELP "),
             "exposition format 以 HELP 开头"
@@ -2468,7 +2566,22 @@ mod tests {
     #[cfg(feature = "server")]
     #[tokio::test]
     async fn fleet_polls_real_agent_and_isolates_unauthorized_peer() {
-        let (shared, ..) = shared_with(16);
+        let (mut shared, ..) = shared_with(16);
+        let mut sample = StubCollector::failed("test".into()).collect(&[]);
+        let interface = |name: &str, ips: &[&str]| crate::model::snapshot::NetIo {
+            rx_bytes_per_sec: None,
+            tx_bytes_per_sec: None,
+            name: name.into(),
+            ips: ips.iter().map(|s| s.parse().unwrap()).collect(),
+            received_bytes: 0,
+            transmitted_bytes: 0,
+        };
+        sample.hardware.networks = vec![
+            interface("lo", &["::1", "127.0.0.1", "::", "224.0.0.1"]),
+            interface("eth0", &["2001:db8::1", "192.0.2.10"]),
+            interface("eth1", &["::ffff:192.0.2.10"]),
+        ];
+        Arc::get_mut(&mut shared).unwrap().snapshot_rx = watch::channel(Arc::new(sample)).1;
         let first = spawn_server(shared).await;
         let (locked, ..) = shared_with_token(16, Some("private"));
         let second = spawn_server(locked).await;
@@ -2505,6 +2618,37 @@ mod tests {
         })
         .await
         .unwrap();
+        for (ip, expected) in [
+            ("192.0.2.10", 1),
+            ("2001:0db8::1", 1),
+            ("192.0.2.1", 0),
+            ("127.0.0.1", 0),
+        ] {
+            let matches = client
+                .get(format!("{base}?ip={ip}"))
+                .send()
+                .await
+                .unwrap()
+                .json::<Vec<serde_json::Value>>()
+                .await
+                .unwrap();
+            assert_eq!(matches.len(), expected);
+            if expected == 1 {
+                assert_eq!(
+                    matches[0]["node_ips"],
+                    serde_json::json!(["192.0.2.10", "2001:db8::1"])
+                );
+            }
+        }
+        assert_eq!(
+            client
+                .get(format!("{base}?ip=invalid"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
         let data = client
             .get(format!("{base}/a"))
             .send()
@@ -2514,6 +2658,7 @@ mod tests {
             .await
             .unwrap();
         assert!(data["overview"]["status"]["targets"].is_array());
+        assert_eq!(data["overview"]["networks"][1]["ips"][0], "2001:db8::1");
         assert!(data["last_success"].is_object());
         assert_eq!(
             client
@@ -2544,6 +2689,12 @@ mod tests {
         snap.hardware.memory_total_bytes = 1024;
         snap.hardware.memory_used_bytes = 0;
         snap.hardware.cpu_usage_percent = Some(12.5);
+        snap.hardware.per_core_usage = vec![None, Some(0.)];
+        snap.hardware.host = Some(crate::model::snapshot::HostMetrics {
+            swap_used_bytes: Some(0),
+            load_average: Some([1., 2., 3.]),
+            ..Default::default()
+        });
         snap.hardware
             .temperatures
             .push(crate::model::snapshot::Temperature {
@@ -2552,6 +2703,9 @@ mod tests {
             });
         snap.processes
             .push(crate::model::snapshot::ProcessSnapshot {
+                name: None,
+                uptime_secs: None,
+                children: vec![],
                 identity: crate::model::ids::ProcessIdentity::new(42, 1),
                 cpu_usage_percent: None,
                 memory_bytes: Some(128),
@@ -2562,6 +2716,10 @@ mod tests {
         assert!(out.contains("service_watch_host_memory_used_bytes 0\n"));
         assert!(out.contains("service_watch_process_memory_bytes{pid=\"42\"} 128\n"));
         assert!(!out.contains("process_cpu_percent"));
+        assert!(out.contains(r#"host_core_cpu_percent{core="1"} 0"#));
+        assert!(out.contains("host_swap_used_bytes 0"));
+        assert!(out.contains(r#"host_load_average{minutes="15"} 3"#));
+        assert!(!out.contains("host_swap_total_bytes"));
         assert!(out.contains(r#"name="cpu\"\n"} 40"#));
     }
 

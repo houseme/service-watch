@@ -76,6 +76,7 @@ impl Collector for StubCollector {
             source: self.init_error.clone().unwrap_or_else(|| "stub".into()),
         }];
         let mut hardware = HardwareSnapshot {
+            host: None,
             timestamp: std::time::SystemTime::now(),
             cpu_usage_percent: None,
             per_core_usage: Vec::new(),

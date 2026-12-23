@@ -224,6 +224,26 @@ monitorctl:`monitorctl [--url <URL>] <COMMAND>`,子命令 `status [--json]`、`w
 
 ## 10. Recovery semantics / 恢复语义
 
+<a id="exit-diagnostics"></a>
+
+### 服务退出诊断与恢复核对
+
+```bash
+monitorctl status
+monitorctl watch --interval 2
+monitorctl journal --target my-app --type process_exit --tail 10 --json
+monitorctl journal --target my-app --type spawn_outcome --tail 10 --json
+```
+
+1. 单机首页优先显示已锁定、严重和待恢复目标。先看当前 PID、恢复阶段、自动重启次数与上限。存活只表示进程或服务存在，启动验证期间仍可能无法处理业务。Agent 就绪仅指调度器就绪。
+2. 查看 `GET /status` 中的 `targets[].service`。其中 `stopping` 标明停止原因，`waiting_for_dependencies` 表示依赖阻塞，`retry_in_ms` 表示采样时剩余退避，实际拉起还需满足依赖和持久化条件。启动失败时 `spawn_error` 返回错误类别，成功启动后清除。检查可执行文件、工作目录和运行账户权限。
+3. 查看 `last_unexpected_exit`，按观测时间、进程身份、运行毫秒数和最后一次 CPU、RSS 采样核对。Unix 可记录信号和内核 core 标记，退出码以十进制和十六进制展示。快速退出、非零退出、外部终止与服务自行正常退出都可能出现在记录里，单条记录不能判定根因。原生 SCM 目标没有子进程退出码。监控命令解释器时，退出码属于解释器，`observed_children` 只表示最后观测到的子进程身份。
+4. `process_exit` 是查询过滤条件，匹配带 `exit` 的 `process_identity` 原始行。`exit.reason` 分为 `unexpected`（未请求停止）、`manual`（手动）、`dependency`（级联）、`recovery`（自动恢复）。手动重启不会覆盖最近一次意外退出。重放范围限当前及上一代 journal，重新定义或删除服务会清除对应摘要。Agent 不上传内存转储、命令行或标准错误，详细堆栈需结合业务日志或[Windows 转储](deploy/windows/README.md#业务服务崩溃排查)核实。
+
+手动 `restart` 等待旧实例退出后在依赖满足的当轮拉起。执行中的重复请求合并。手动及级联停止不消耗自动重启预算，启动失败仍计数。单实例切换有停止和启动耗时。设置 `[service.restart]` 下的 `immediate_restart = true` 可跳过首次自动退出恢复的退避，连续故障仍退避。默认值为 `false`。Windows 未启用控制台的普通进程可能只能等宽限期结束后强制停止。
+
+JSON 指标及同名 `service_watch_` 前缀的 Prometheus 指标包括 `services_pending`（等待就绪或恢复的服务数，不含 Fatal）、`unexpected_exits_total` 和 `spawn_failures_total`（本次 Agent 运行期累计）。`restarts_total` 沿用启动尝试次数口径，包含首次启动，和窗口内自动重启预算分开统计。
+
 **EN**:
 
 - Supervised processes run in a process group (POSIX) / Job Object (Windows). The agent never daemonizes targets.

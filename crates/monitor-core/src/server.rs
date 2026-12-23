@@ -1,7 +1,7 @@
 //! Fleet polling and signed metrics intake. Management is opt-in.
 use crate::model::control::{MetricsReport, Overview};
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, State},
     http::StatusCode,
     response::{Html, IntoResponse},
@@ -10,7 +10,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, VecDeque},
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
@@ -18,6 +18,8 @@ use url::Url;
 #[cfg(feature = "desktop")]
 pub mod desktop;
 mod operations;
+mod report;
+use operations::Actor;
 #[cfg(feature = "postgres")]
 mod postgres;
 
@@ -99,6 +101,7 @@ struct Source {
 }
 pub struct Server {
     listen: SocketAddr,
+    started_at: SystemTime,
     interval: Duration,
     sources: BTreeMap<String, Source>,
     client: reqwest::Client,
@@ -110,6 +113,7 @@ pub struct Server {
 type Fleet = Arc<Server>;
 #[derive(Default)]
 struct Reading {
+    observed: report::Observations,
     last_success: Option<SystemTime>,
     received: Option<Instant>,
     error: Option<&'static str>,
@@ -118,7 +122,20 @@ struct Reading {
     history: VecDeque<Sample>,
 }
 #[derive(Serialize, Deserialize, Clone)]
+struct ServiceCounts {
+    services_total: u64,
+    services_running: u64,
+    services_pending: u64,
+    restarts_total: u64,
+    unexpected_exits_total: u64,
+    spawn_failures_total: u64,
+}
+#[derive(Serialize, Deserialize, Clone)]
 struct Sample {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    services: Option<ServiceCounts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    host: Option<crate::model::snapshot::HostMetrics>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archive_id: Option<i64>,
     at: SystemTime,
@@ -132,26 +149,79 @@ struct Event<T = &'static str> {
     node: String,
     at: SystemTime,
     error: Option<T>,
+    ready: Option<bool>,
+    warning: Option<u64>,
     critical: Option<u64>,
     fatal: Option<u64>,
+    #[serde(default)]
+    services_pending: Option<u64>,
+    #[serde(default)]
+    unexpected_exits: u64,
+    #[serde(default)]
+    spawn_failures: u64,
 }
+struct Health {
+    error: Option<&'static str>,
+    ready: Option<bool>,
+    warning: Option<u64>,
+    critical: Option<u64>,
+    fatal: Option<u64>,
+    pending: Option<u64>,
+    exits: Option<u64>,
+    failures: Option<u64>,
+}
+impl Health {
+    fn needs_attention(&self) -> bool {
+        self.error.is_none()
+            && (self.ready == Some(false)
+                || [self.warning, self.critical, self.fatal, self.pending]
+                    .into_iter()
+                    .flatten()
+                    .any(|n| n > 0))
+    }
+}
+
 impl Reading {
     fn metrics(&self) -> Option<&MetricsReport> {
         self.pushed
             .as_ref()
             .or_else(|| self.data.as_ref().map(|d| &d.metrics))
     }
-    fn health(&self) -> (Option<&'static str>, Option<u64>, Option<u64>) {
+    fn state(&self) -> &'static str {
+        if self.error.is_some() {
+            "offline"
+        } else if self.metrics().is_some() {
+            "online"
+        } else {
+            "pending"
+        }
+    }
+    fn health(&self) -> Health {
         let m = self.metrics().filter(|_| self.error.is_none());
-        (
-            self.error,
-            m.map(|v| v.checks_critical),
-            m.map(|v| v.fatal_targets),
-        )
+        Health {
+            error: self.error,
+            ready: self
+                .data
+                .as_ref()
+                .filter(|_| self.error.is_none())
+                .map(|d| d.status.ready),
+            warning: m.map(|v| v.checks_warning),
+            critical: m.map(|v| v.checks_critical),
+            fatal: m.map(|v| v.fatal_targets),
+            pending: m.map(|v| v.services_pending),
+            exits: m.map(|v| v.unexpected_exits_total),
+            failures: m.map(|v| v.spawn_failures_total),
+        }
     }
 }
 #[derive(Serialize, Deserialize)]
 struct Summary<T = &'static str> {
+    #[serde(default)]
+    node_ips: Vec<IpAddr>,
+    services_pending: Option<u64>,
+    unexpected_exits_total: Option<u64>,
+    warning: Option<u64>,
+    needs_attention: Option<bool>,
     managed: bool,
     builtin_updater: bool,
     push: bool,
@@ -280,8 +350,10 @@ impl Server {
                 },
             );
         }
+        access.validate_inventory(&sources)?;
         Ok(Self {
             listen,
+            started_at: SystemTime::now(),
             interval: Duration::from_secs(interval),
             sources,
             client,
@@ -295,6 +367,13 @@ impl Server {
                 .transpose()?,
         })
     }
+    fn visible_source(&self, name: &str, actor: &Actor) -> Option<&Source> {
+        self.sources.get(name).filter(|source| {
+            actor.allows(source)
+                && (source.push.is_none() || source.reading.lock().unwrap().received.is_some())
+        })
+    }
+
     pub async fn run(self) -> std::io::Result<()> {
         let listener = tokio::net::TcpListener::bind(self.listen).await?;
         self.serve(listener).await
@@ -352,6 +431,7 @@ impl Server {
         }
         let protected = Router::new()
             .route("/v1/session", get(operations::session))
+            .route("/v1/report", get(report::snapshot))
             .route("/v1/nodes", get(nodes))
             .route("/v1/nodes/{name}", get(detail))
             .route("/v1/nodes/{name}/history", get(history))
@@ -391,16 +471,30 @@ impl Server {
         (app, workers)
     }
 
-    fn record(
-        &self,
-        name: &str,
-        r: &mut Reading,
-        previous: (Option<&'static str>, Option<u64>, Option<u64>),
-    ) {
+    fn record(&self, name: &str, r: &mut Reading, previous: Health) {
         let at = SystemTime::now();
         let current = r.health();
-        if previous != current {
-            let (error, critical, fatal) = current;
+        let (unexpected_exits, spawn_failures) =
+            r.observed
+                .record(&previous, &current, r.last_success.is_some());
+        if previous.error != current.error
+            || previous.ready != current.ready
+            || previous.warning != current.warning
+            || previous.critical != current.critical
+            || previous.fatal != current.fatal
+            || previous.pending != current.pending
+            || unexpected_exits > 0
+            || spawn_failures > 0
+        {
+            let Health {
+                ready,
+                warning,
+                error,
+                critical,
+                fatal,
+                pending,
+                ..
+            } = current;
             let mut events = self.events.lock().unwrap();
             if events.len() >= EVENT_CAP {
                 events.pop_front();
@@ -408,9 +502,14 @@ impl Server {
             events.push_back(Arc::new(Event {
                 node: name.into(),
                 at,
+                ready,
+                warning,
                 error,
                 critical,
                 fatal,
+                services_pending: pending,
+                unexpected_exits,
+                spawn_failures,
             }));
         }
         if r.error.is_some() {
@@ -420,16 +519,36 @@ impl Server {
         r.received = Some(Instant::now());
         let m = r.metrics().unwrap();
         let sample = Sample {
+            services: Some(ServiceCounts {
+                services_total: m.services_total,
+                services_running: m.services_running,
+                services_pending: m.services_pending,
+                restarts_total: m.restarts_total,
+                unexpected_exits_total: m.unexpected_exits_total,
+                spawn_failures_total: m.spawn_failures_total,
+            }),
+            host: m.host.clone(),
             archive_id: None,
             at,
-            cpu_percent: r.data.as_ref().and_then(|d| d.cpu_percent),
-            memory_used_bytes: r.data.as_ref().and_then(|d| d.memory_used_bytes),
+            cpu_percent: r
+                .data
+                .as_ref()
+                .and_then(|d| d.cpu_percent)
+                .or_else(|| m.host.as_ref()?.cpu_percent),
+            memory_used_bytes: r
+                .data
+                .as_ref()
+                .and_then(|d| d.memory_used_bytes)
+                .or_else(|| m.host.as_ref()?.memory_used_bytes),
             critical: m.checks_critical,
             fatal: m.fatal_targets,
         };
         #[cfg(feature = "postgres")]
         if let Some(db) = &self.database {
-            db.enqueue(name, &sample);
+            db.enqueue(
+                &postgres::archive_key(&self.sources[name].group, name),
+                &sample,
+            );
         }
         if r.history.len() >= HISTORY_CAP {
             r.history.pop_front();
@@ -486,6 +605,7 @@ struct EventsQuery {
 
 async fn events(
     State(fleet): State<Fleet>,
+    Extension(actor): Extension<Actor>,
     axum::extract::Query(query): axum::extract::Query<EventsQuery>,
 ) -> Result<axum::response::Response, StatusCode> {
     let limit = query.limit.unwrap_or(EVENT_CAP);
@@ -495,9 +615,21 @@ async fn events(
     // Keep JSON encoding outside the lock that pollers hold during state transitions.
     let recent: Vec<_> = {
         let log = fleet.events.lock().unwrap();
-        log.range(log.len().saturating_sub(limit)..)
+        // Apply scope before the limit. Never lock a reading under the event lock.
+        let mut selected: Vec<_> = log
+            .iter()
+            .rev()
+            .filter(|event| {
+                fleet
+                    .sources
+                    .get(&event.node)
+                    .is_some_and(|source| actor.allows(source))
+            })
+            .take(limit)
             .cloned()
-            .collect()
+            .collect();
+        selected.reverse();
+        selected
     };
     Ok(Json(recent.iter().map(Arc::as_ref).collect::<Vec<_>>()).into_response())
 }
@@ -510,10 +642,13 @@ struct HistoryQuery {
 }
 async fn history(
     State(fleet): State<Fleet>,
+    Extension(actor): Extension<Actor>,
     Path(name): Path<String>,
     axum::extract::Query(query): axum::extract::Query<HistoryQuery>,
 ) -> Result<Json<Vec<Sample>>, StatusCode> {
-    let source = fleet.sources.get(&name).ok_or(StatusCode::NOT_FOUND)?;
+    let source = fleet
+        .visible_source(&name, &actor)
+        .ok_or(StatusCode::NOT_FOUND)?;
     let limit = query.limit.unwrap_or(HISTORY_CAP);
     if !(1..=HISTORY_CAP).contains(&limit) {
         return Err(StatusCode::BAD_REQUEST);
@@ -521,7 +656,13 @@ async fn history(
     #[cfg(feature = "postgres")]
     if let Some(db) = &fleet.database {
         return db
-            .history(&name, query.before_id, limit)
+            .history(
+                &name,
+                &source.group,
+                !actor.scoped(),
+                query.before_id,
+                limit,
+            )
             .await
             .map(Json)
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE);
@@ -560,31 +701,46 @@ async fn fetch(request: reqwest::RequestBuilder) -> Result<Overview, &'static st
     serde_json::from_slice(&body).map_err(|_| "invalid_report")
 }
 
-async fn nodes(State(fleet): State<Fleet>) -> Json<Vec<Summary>> {
+#[derive(Default, Deserialize)]
+struct NodesQuery {
+    ip: Option<IpAddr>,
+}
+
+async fn nodes(
+    State(fleet): State<Fleet>,
+    Extension(actor): Extension<Actor>,
+    axum::extract::Query(query): axum::extract::Query<NodesQuery>,
+) -> Json<Vec<Summary>> {
     Json(
         fleet
             .sources
             .iter()
             .filter_map(|(name, rx)| {
+                if !actor.allows(rx) {
+                    return None;
+                }
                 let r = rx.reading.lock().unwrap();
                 if rx.push.is_some() && r.received.is_none() {
                     return None;
                 }
                 let data = r.data.as_ref();
+                let ips = r.metrics().map_or(&[][..], |m| m.node_ips.as_slice());
+                if query.ip.is_some_and(|ip| !ips.contains(&ip.to_canonical())) {
+                    return None;
+                }
                 Some(Summary {
+                    node_ips: ips.to_vec(),
+                    warning: r.metrics().map(|m| m.checks_warning),
+                    needs_attention: Some(r.health().needs_attention()),
+                    services_pending: r.metrics().map(|m| m.services_pending),
+                    unexpected_exits_total: r.metrics().map(|m| m.unexpected_exits_total),
                     managed: rx.managed,
                     builtin_updater: rx.updater.is_some(),
                     push: rx.push.is_some(),
                     name: name.clone(),
                     group: rx.group.clone(),
                     agent_version: data.and_then(|d| d.agent_version.clone()),
-                    state: if r.error.is_some() {
-                        "offline"
-                    } else if r.metrics().is_some() {
-                        "online"
-                    } else {
-                        "pending"
-                    },
+                    state: r.state(),
                     error: r.error,
                     last_success: r.last_success,
                     ready: data.map(|d| d.status.ready),
@@ -593,17 +749,27 @@ async fn nodes(State(fleet): State<Fleet>) -> Json<Vec<Summary>> {
                         .or_else(|| r.pushed.as_ref().map(|m| m.targets_total as usize)),
                     critical: r.metrics().map(|m| m.checks_critical),
                     fatal: r.metrics().map(|m| m.fatal_targets),
-                    cpu_percent: data.and_then(|d| d.cpu_percent),
-                    memory_used_bytes: data.and_then(|d| d.memory_used_bytes),
-                    memory_total_bytes: data.and_then(|d| d.memory_total_bytes),
+                    cpu_percent: data
+                        .and_then(|d| d.cpu_percent)
+                        .or_else(|| r.metrics()?.host.as_ref()?.cpu_percent),
+                    memory_used_bytes: data
+                        .and_then(|d| d.memory_used_bytes)
+                        .or_else(|| r.metrics()?.host.as_ref()?.memory_used_bytes),
+                    memory_total_bytes: data
+                        .and_then(|d| d.memory_total_bytes)
+                        .or_else(|| r.metrics()?.host.as_ref()?.memory_total_bytes),
                 })
             })
             .collect(),
     )
 }
 
-async fn detail(State(fleet): State<Fleet>, Path(name): Path<String>) -> axum::response::Response {
-    let Some(rx) = fleet.sources.get(&name) else {
+async fn detail(
+    State(fleet): State<Fleet>,
+    Extension(actor): Extension<Actor>,
+    Path(name): Path<String>,
+) -> axum::response::Response {
+    let Some(rx) = fleet.visible_source(&name, &actor) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let (last_success, error, data, pushed) = {
@@ -684,6 +850,48 @@ mod tests {
         ] {
             assert!(Server::from_toml(invalid).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn spawn_failure_alone_emits_one_event_and_survives_history() {
+        let server = Server::from_toml("").unwrap();
+        let mut r = Reading::default();
+        for count in [7, 9, 9, 1] {
+            let prev = r.health();
+            r.pushed = Some(MetricsReport {
+                spawn_failures_total: count,
+                ..Default::default()
+            });
+            server.record("edge", &mut r, prev);
+        }
+        let events = server.events.lock().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[1].spawn_failures, 2);
+        assert_eq!(
+            r.history[1].services.as_ref().unwrap().spawn_failures_total,
+            9
+        );
+    }
+
+    #[tokio::test]
+    async fn events_include_recovered_exits_without_repeating_old_counts() {
+        let server = Server::from_toml("").unwrap();
+        let mut r = Reading::default();
+        for (exits, pending) in [(4, 0), (5, 0), (5, 0), (0, 0), (0, 1), (0, 0)] {
+            let prev = r.health();
+            r.pushed = Some(MetricsReport {
+                unexpected_exits_total: exits,
+                services_pending: pending,
+                ..Default::default()
+            });
+            server.record("edge", &mut r, prev);
+        }
+        let events = server.events.lock().unwrap();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0].unexpected_exits, 0);
+        assert_eq!(events[1].unexpected_exits, 1);
+        assert_eq!(events[2].services_pending, Some(1));
+        assert_eq!(events[3].services_pending, Some(0));
     }
 
     #[tokio::test]
@@ -788,6 +996,13 @@ mod heartbeat_tests {
         let send = |key: &str, t: SystemTime, n: u64| {
             let body = serde_json::to_vec(&MetricsReport {
                 last_collect_at: Some(t),
+                host: Some(crate::model::snapshot::HostMetrics {
+                    sampled_at: Some(t),
+                    cpu_percent: Some(15.),
+                    net_rx_bytes_per_sec: Some(22.),
+                    ..Default::default()
+                }),
+                node_ips: vec!["2001:db8::12".parse().unwrap()],
                 checks_critical: n,
                 ..Default::default()
             })
@@ -813,12 +1028,20 @@ mod heartbeat_tests {
             send("edge-key", now + Duration::from_secs(1), 0).await,
             Ok(StatusCode::NO_CONTENT)
         );
-        let list = nodes(State(fleet.clone())).await.0;
+        let list = nodes(
+            State(fleet.clone()),
+            Extension(Actor::local_viewer()),
+            axum::extract::Query(NodesQuery::default()),
+        )
+        .await
+        .0;
+        assert_eq!(list[0].node_ips[0].to_string(), "2001:db8::12");
         assert_eq!(list[0].group, "east");
         assert_eq!(list[0].state, "online");
         assert_eq!(fleet.events.lock().unwrap().len(), 2);
         let samples = history(
             State(fleet),
+            Extension(Actor::local_viewer()),
             Path("edge".into()),
             axum::extract::Query(HistoryQuery::default()),
         )
@@ -827,5 +1050,18 @@ mod heartbeat_tests {
         .0;
         assert_eq!(samples.len(), 2);
         assert_eq!(samples[0].critical, 1);
+        assert_eq!(list[0].cpu_percent, Some(15.));
+        assert_eq!(samples[0].cpu_percent, Some(15.));
+        let mut json = serde_json::to_value(&samples[0]).unwrap();
+        let restored: Sample = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(restored.host.unwrap().net_rx_bytes_per_sec, Some(22.));
+        json.as_object_mut().unwrap().remove("host");
+        json.as_object_mut().unwrap().remove("services");
+        assert!(
+            serde_json::from_value::<Sample>(json)
+                .unwrap()
+                .host
+                .is_none()
+        );
     }
 }

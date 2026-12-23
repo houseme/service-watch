@@ -45,6 +45,7 @@
             <option value="60">每分钟刷新</option>
             <option value="0">暂停刷新</option>
           </select>
+          <button id="openReport" hidden><i data-icon="grid"></i>运营报告</button>
           <button class="primary" id="refresh"><i data-icon="refresh"></i>刷新</button>
         </div>
       </div>
@@ -54,7 +55,7 @@
         <div class="filters">
           <label class="search"
             ><i data-icon="search"></i
-            ><input type="search" id="search" aria-label="搜索节点" placeholder="搜索节点名称或分组"
+            ><input type="search" id="search" aria-label="搜索节点、分组或 IP" placeholder="搜索节点、分组或 IP"
           /></label>
           <select id="group" aria-label="分组">
             <option value="">全部分组</option>
@@ -123,6 +124,19 @@
         ><button data-view="hardware">资源</button><button data-view="raw">原始数据</button>
       </nav>
       <div id="content"></div>
+    </dialog>
+    <dialog id="report" aria-labelledby="reportTitle">
+      <div class="panelhead">
+        <h2 id="reportTitle">Service Watch · 运营报告</h2>
+        <button class="close" aria-label="关闭报告"><i data-icon="close"></i></button>
+      </div>
+      <div class="report-tools tools">
+        <select id="reportGroup" aria-label="报告分组"></select>
+        <button id="reportReload">更新快照</button>
+        <button id="exportReport" disabled>下载 JSON</button>
+        <button id="printReport" class="primary" disabled>打印 / PDF</button>
+      </div>
+      <div id="reportBody" role="status"></div>
     </dialog>
     <dialog id="actions" aria-labelledby="actionTitle">
       <div class="panelhead">

@@ -147,7 +147,7 @@ enum Cmd {
         /// 按 target 精确名过滤
         #[arg(long, value_name = "NAME")]
         target: Option<String>,
-        /// 按事件类型过滤 (restart/fatal/audit/incident/...)
+        /// 按事件类型过滤 (process_exit/spawn_outcome/restart/fatal/audit/incident/...)
         #[arg(long = "type", value_name = "TYPE")]
         event_type: Option<String>,
         /// 仅显示 epoch 秒之后的事件 (含)
@@ -583,6 +583,15 @@ async fn fetch_journal_reply(
 /// journal 行摘要 (纯函数):按事件类型取字段 —— `reason` (fatal/incident/
 /// spawn_outcome 等) 优先，`message` (audit) 兜底，两者皆无 → `-`。
 fn journal_summary(line: &serde_json::Value) -> String {
+    if let Some(exit) = line.get("exit")
+        && let Ok(exit) =
+            serde_json::from_value::<monitor_core::model::control::ServiceExit>(exit.clone())
+    {
+        return format!("{} {exit}", label(exit.reason));
+    }
+    if let Some(kind) = line.get("error_kind").and_then(|v| v.as_str()) {
+        return format!("spawn failed: {kind}");
+    }
     let reason = line.get("reason").and_then(|v| v.as_str());
     let message = line.get("message").and_then(|v| v.as_str());
     match (reason, message) {
@@ -831,6 +840,36 @@ fn render_status(report: &StatusReport) -> String {
             clip(&t.checks.join(","), 26),
             t.restarts_in_window
         ));
+        if let Some(s) = &t.service {
+            let mut details = Vec::new();
+            if let Some(id) = t.identity {
+                details.push(format!("PID {}", id.pid.0));
+            }
+            if let Some(seconds) = s.uptime_secs {
+                details.push(format!("uptime={seconds}s"));
+            }
+            if let Some(reason) = s.stopping {
+                details.push(format!("stopping={}", label(reason)));
+            }
+            if s.waiting_for_dependencies {
+                details.push("waiting for dependencies".into());
+            }
+            if let Some(error) = &s.spawn_error {
+                details.push(format!("spawn={}", strip_ctrl(error)));
+            }
+            if let Some(ms) = s.retry_in_ms {
+                details.push(format!("retry in {ms}ms"));
+            }
+            if !details.is_empty() {
+                out.push_str(&format!("\n  {}", details.join(" · ")));
+            }
+            if let Some(exit) = &s.last_unexpected_exit {
+                out.push_str(&format!(
+                    "\n  last unexpected exit @ {} · {exit}",
+                    fmt_time(exit.at)
+                ));
+            }
+        }
     }
     out
 }
@@ -991,6 +1030,19 @@ fn status_diff(old: &StatusReport, new: &StatusReport) -> Vec<String> {
                         label(prev.health),
                         label(t.health)
                     ));
+                }
+                if let Some(exit) = t
+                    .service
+                    .as_ref()
+                    .and_then(|s| s.last_unexpected_exit.as_ref())
+                    && prev
+                        .service
+                        .as_ref()
+                        .and_then(|s| s.last_unexpected_exit.as_ref())
+                        .map(|e| e.at)
+                        != Some(exit.at)
+                {
+                    out.push(format!("{}: unexpected exit · {exit}", t.name));
                 }
                 match (prev.recovery, t.recovery) {
                     (Some(a), Some(b)) if a != b => {
@@ -1173,6 +1225,7 @@ mod tests {
         recovery: Option<RecoveryState>,
     ) -> TargetStatus {
         TargetStatus {
+            service: None,
             name: name.to_string(),
             mode,
             health,
@@ -1297,6 +1350,36 @@ mod tests {
     }
 
     // ---- render_status(渲染复用)----
+
+    #[test]
+    fn exit_evidence_is_visible_after_recovery_and_in_watch_and_journal() {
+        let old = report(vec![tgt(
+            "app",
+            TargetMode::Supervise,
+            HealthLevel::Ok,
+            Some(RecoveryState::Running),
+        )]);
+        let mut new = old.clone();
+        let exit = serde_json::json!({
+            "at": UNIX_EPOCH, "reason":"unexpected", "identity":{"pid": 777, "start_time": 1},
+            "code": -1073741819, "uptime_ms":531, "fast_exit":true
+        });
+        new.targets[0].service = Some(
+            serde_json::from_value(serde_json::json!({
+                "last_unexpected_exit":exit, "waiting_for_dependencies":false,
+                "restart_limit":5,"restart_window_secs":60
+            }))
+            .unwrap(),
+        );
+        let text = render_status(&new);
+        assert!(text.contains("PID 777"));
+        assert!(text.contains("0xC0000005"));
+        let changes = status_diff(&old, &new);
+        assert_eq!(changes.len(), 1);
+        assert!(changes[0].contains("unexpected exit"));
+        assert!(status_diff(&new, &new).is_empty());
+        assert!(journal_summary(&serde_json::json!({"exit":exit})).contains("531 ms"));
+    }
 
     #[test]
     fn render_status_empty_targets() {

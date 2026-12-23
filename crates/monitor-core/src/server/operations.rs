@@ -17,11 +17,34 @@ pub(super) struct User {
     name: String,
     token_env: String,
     role: Role,
+    groups: Option<Vec<String>>,
 }
-#[derive(Clone)]
+#[derive(Clone, Serialize)]
 pub(super) struct Actor {
-    name: String,
+    name: Option<String>,
     role: Role,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    groups: Option<BTreeSet<String>>,
+}
+
+impl Actor {
+    pub(super) fn local_viewer() -> Self {
+        Self {
+            name: None,
+            role: Role::Viewer,
+            groups: None,
+        }
+    }
+
+    pub(super) fn allows(&self, source: &Source) -> bool {
+        self.groups
+            .as_ref()
+            .is_none_or(|groups| groups.contains(&source.group))
+    }
+
+    pub(super) fn scoped(&self) -> bool {
+        self.groups.is_some()
+    }
 }
 
 pub(super) struct Access {
@@ -32,6 +55,30 @@ pub(super) struct Access {
     busy: tokio::sync::Mutex<()>,
 }
 impl Access {
+    pub(super) fn validate_inventory(
+        &self,
+        sources: &BTreeMap<String, Source>,
+    ) -> Result<(), String> {
+        let groups: BTreeSet<_> = sources.values().map(|s| s.group.as_str()).collect();
+        for (_, actor) in &self.users {
+            if let Some(scope) = &actor.groups
+                && scope.iter().any(|g| !groups.contains(g.as_str()))
+            {
+                return Err("user references an unknown node group".into());
+            }
+        }
+        if sources.values().any(|s| {
+            s.managed
+                && !self
+                    .users
+                    .iter()
+                    .any(|(_, a)| a.role != Role::Viewer && a.allows(s))
+        }) {
+            return Err("each managed node needs an authorized operator or admin".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn new(
         users: Vec<User>,
         audit: Option<PathBuf>,
@@ -43,13 +90,39 @@ impl Access {
             name,
             token_env,
             role,
+            groups,
         } in users
         {
             let token = secret(&token_env)?;
-            if !valid(&name) || accounts.iter().any(|(k, a)| k == &token || a.name == name) {
+            if !valid(&name)
+                || accounts
+                    .iter()
+                    .any(|(k, a)| k == &token || a.name.as_ref() == Some(&name))
+            {
                 return Err("invalid or duplicate user/token".into());
             }
-            accounts.push((token, Actor { name, role }));
+            let groups = groups
+                .map(|values| {
+                    let count = values.len();
+                    let allowed: BTreeSet<_> = values.into_iter().collect();
+                    if count == 0
+                        || count > 256
+                        || allowed.len() != count
+                        || allowed.iter().any(|g| !valid(g))
+                    {
+                        return Err("groups must contain distinct, nonempty group names");
+                    }
+                    Ok(allowed)
+                })
+                .transpose()?;
+            accounts.push((
+                token,
+                Actor {
+                    name: Some(name),
+                    role,
+                    groups,
+                },
+            ));
         }
         if accounts.iter().any(|(_, a)| a.role != Role::Viewer) && audit.is_none() {
             return Err("operator/admin requires audit_path".into());
@@ -79,10 +152,8 @@ pub(super) async fn authenticate(
     next: Next,
 ) -> Response {
     let users = &fleet.access.users;
-    if users.is_empty() {
-        if req.uri().path() == "/v1/actions" && req.method() == axum::http::Method::POST {
-            return StatusCode::FORBIDDEN.into_response();
-        }
+    let actor = if users.is_empty() {
+        Actor::local_viewer()
     } else {
         let header = req
             .headers()
@@ -94,11 +165,15 @@ pub(super) async fn authenticate(
         else {
             return StatusCode::UNAUTHORIZED.into_response();
         };
-        if actor.role == Role::Viewer && req.method() == axum::http::Method::POST {
-            return StatusCode::FORBIDDEN.into_response();
-        }
-        req.extensions_mut().insert(actor.clone());
+        actor.clone()
+    };
+    if actor.role == Role::Viewer
+        && req.method() == axum::http::Method::POST
+        && (!users.is_empty() || req.uri().path() == "/v1/actions")
+    {
+        return StatusCode::FORBIDDEN.into_response();
     }
+    req.extensions_mut().insert(actor);
     let mut resp = next.run(req).await;
     resp.headers_mut().insert(
         "cache-control",
@@ -106,14 +181,17 @@ pub(super) async fn authenticate(
     );
     resp
 }
-pub(super) async fn session(actor: Option<Extension<Actor>>) -> Json<serde_json::Value> {
-    match actor {
-        Some(Extension(user)) => Json(serde_json::json!({"name":user.name, "role":user.role})),
-        None => Json(serde_json::json!({"name":null,"role":"viewer"})),
-    }
+pub(super) async fn session(Extension(actor): Extension<Actor>) -> Json<Actor> {
+    Json(actor)
 }
 
-pub(super) async fn versions(State(fleet): State<Fleet>) -> Json<serde_json::Value> {
+pub(super) async fn versions(
+    State(fleet): State<Fleet>,
+    Extension(actor): Extension<Actor>,
+) -> Json<serde_json::Value> {
+    if actor.scoped() && actor.role != Role::Admin {
+        return Json(serde_json::json!({"config":[], "agent":[]}));
+    }
     Json(
         serde_json::json!({"config":fleet.access.configs.keys().collect::<Vec<_>>(),"agent":fleet.access.upgrades.keys().collect::<Vec<_>>() }),
     )
@@ -163,6 +241,9 @@ pub(super) async fn batch(
     Json(batch): Json<Batch>,
 ) -> Result<Json<BTreeMap<String, String>>, StatusCode> {
     let policy = &fleet.access;
+    if actor.role == Role::Viewer {
+        return Err(StatusCode::FORBIDDEN);
+    }
     if matches!(
         batch.action,
         Action::Reset | Action::Deploy | Action::Upgrade
@@ -178,7 +259,11 @@ pub(super) async fn batch(
         return Err(StatusCode::BAD_REQUEST);
     }
     for name in &batch.nodes {
-        if !fleet.sources.get(name).is_some_and(|s| s.managed) {
+        if !fleet
+            .sources
+            .get(name)
+            .is_some_and(|s| s.managed && actor.allows(s))
+        {
             return Err(StatusCode::FORBIDDEN);
         }
     }
@@ -426,7 +511,8 @@ mod tests {
         let Json(results) = batch(
             State(Arc::new(server)),
             Extension(Actor {
-                name: "owner".into(),
+                name: Some("owner".into()),
+                groups: None,
                 role: Role::Admin,
             }),
             Json(request),
@@ -493,6 +579,138 @@ mod tests {
         );
     }
     use super::*;
+    #[test]
+    fn scoped_accounts_fail_closed_on_configuration_errors() {
+        let config = |groups: &str| {
+            format!(
+                r#"
+            [[nodes]]
+            name="agent"
+            group="east"
+            url="http://127.0.0.1"
+            [[users]]
+            name="reader"
+            role="viewer"
+            token_env="CARGO_PKG_VERSION"
+            groups={groups}
+        "#
+            )
+        };
+        assert!(Server::from_toml(&config("['east']")).is_ok());
+        for groups in ["[]", "['']", "['east','east']", "['west']", "['*']"] {
+            assert!(Server::from_toml(&config(groups)).is_err(), "{groups}");
+        }
+    }
+
+    #[tokio::test]
+    async fn group_scope_protects_all_reads_and_rejects_mixed_batches_before_dispatch() {
+        let mut server = Server::from_toml(
+            r#"
+            audit_path="unused/scope-audit.jsonl"
+            [[users]]
+            name="oncall"
+            role="operator"
+            token_env="CARGO_PKG_VERSION"
+            groups=["east"]
+            [[nodes]]
+            name="a"
+            group="east"
+            url="http://127.0.0.1"
+            [[nodes]]
+            name="b"
+            group="west"
+            url="http://127.0.0.1"
+            [[nodes]]
+            name="c"
+            group="east"
+            url="http://127.0.0.1"
+        "#,
+        )
+        .unwrap();
+        for name in ["a", "b", "c"] {
+            let src = server.sources.get_mut(name).unwrap();
+            src.url = None;
+            src.push = Some(format!("push-{name}"));
+            if name == "c" {
+                continue;
+            }
+            src.managed = true;
+            let mut reading = server.sources[name].reading.lock().unwrap();
+            let prev = reading.health();
+            reading.pushed = Some(MetricsReport {
+                node_ips: vec!["192.0.2.1".parse().unwrap()],
+                services_total: if name == "b" { 99 } else { 2 },
+                ..Default::default()
+            });
+            server.record(name, &mut reading, prev);
+        }
+        let (app, _workers) = server.start();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let get = |path: &str| {
+            client
+                .get(format!("{url}/{path}"))
+                .bearer_auth(env!("CARGO_PKG_VERSION"))
+        };
+        for path in [
+            "nodes/b",
+            "nodes/b/history",
+            "nodes/c",
+            "nodes/c/history",
+            "report?group=west",
+        ] {
+            assert_eq!(get(path).send().await.unwrap().status(), 404, "{path}");
+        }
+        assert_eq!(
+            client
+                .get(format!("{url}/report"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        let json = async |path: &str| {
+            get(path)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        };
+        assert_eq!(json("session").await["groups"], serde_json::json!(["east"]));
+        assert_eq!(
+            json("nodes?ip=192.0.2.1").await.as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(json("nodes/a/history").await[0]["critical"], 0);
+        assert_eq!(json("events?limit=1").await[0]["node"], "a");
+        let report = json("report").await;
+        assert_eq!(report["total"]["configured"], 2);
+        assert_eq!(report["total"]["online"], 1);
+        assert_eq!(report["total"]["pending"], 1);
+        assert_eq!(report["total"]["services"], 2);
+        assert!(report["groups"].get("west").is_none());
+        assert_eq!(json("report?group=east").await["total"], report["total"]);
+        assert_eq!(
+            get("report?groups=east").send().await.unwrap().status(),
+            400
+        );
+        let response = client
+            .post(format!("{url}/actions"))
+            .bearer_auth(env!("CARGO_PKG_VERSION"))
+            .json(&serde_json::json!({"nodes":["a","b"],"action":"restart","target":"app"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
+    }
+
     #[tokio::test]
     async fn authenticated_actions_are_scoped_audited_and_forwarded() {
         let agent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -537,7 +755,8 @@ mod tests {
             server.access.users.push((
                 format!("{name}-key"),
                 Actor {
-                    name: name.into(),
+                    name: Some(name.into()),
+                    groups: None,
                     role,
                 },
             ));
