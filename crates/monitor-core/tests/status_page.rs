@@ -163,3 +163,45 @@ async fn metrics_history_returns_injected_samples() {
     // 环形缓冲本身未被服务端消费改动 (只读快照)。
     assert_eq!(ring.lock().unwrap().len(), 5);
 }
+
+#[tokio::test]
+async fn chart_projection_preserves_samples_and_reduces_payload() {
+    let (shared, ring) = shared_with_history(600);
+    for s in ring.lock().unwrap().iter_mut() {
+        s.report.host = Some(monitor_core::model::snapshot::HostMetrics {
+            cpu_percent: Some(23.5),
+            ..Default::default()
+        });
+    }
+    ring.lock().unwrap()[1].report.collection =
+        Some(monitor_core::model::control::CollectionStats {
+            interval_ms: 1000,
+            duration_ms: 8,
+            age_ms: 3500,
+            stale: true,
+            unavailable: false,
+        });
+    let base = spawn_server(shared).await;
+    let url = format!("{base}/metrics/history?range=300");
+    let full = reqwest::get(&url).await.unwrap().bytes().await.unwrap();
+    let compact = reqwest::get(format!("{url}&view=charts"))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    println!(
+        "history bytes: full={} charts={}",
+        full.len(),
+        compact.len()
+    );
+    assert!(compact.len() * 2 < full.len());
+    let json: serde_json::Value = serde_json::from_slice(&compact).unwrap();
+    let rows = json["samples"].as_array().unwrap();
+    assert_eq!(rows.len(), 600);
+    assert!(rows[1]["report"]["host"].is_null());
+    assert_eq!(rows[599]["report"]["checks_critical"], 599);
+    assert_eq!(rows[0]["report"]["host"]["cpu_percent"], 23.5);
+    assert!(rows[0]["report"]["host"]["net_rx_bytes_per_sec"].is_null());
+    assert!(rows[0]["report"].get("alerts_sent").is_none());
+}

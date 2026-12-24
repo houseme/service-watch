@@ -11,7 +11,10 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>service-watch</title>
+<title>节点监控 · service-watch</title>
+<link rel="icon" href="data:,">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; form-action 'none'; base-uri 'none'">
 <style>
   :root {
     color-scheme: light dark;
@@ -150,22 +153,65 @@
   @media(max-width:960px){ .overview{ grid-template-columns: repeat(3,minmax(0,1fr)); } }
   @media(max-width:540px){ .overview{ grid-template-columns: repeat(2,minmax(0,1fr)); gap:8px; }
     .overview .value{font-size:20px} .overview .cell{padding:10px} .panel{padding:10px} }
+  .toolbar, .controls { display:flex; align-items:center; gap:10px; flex-wrap:wrap }
+  .toolbar { justify-content:space-between; margin-bottom:12px }
+  .toolbar h2 { margin:0 }
+  button, input, select { font:inherit; font-size:13px; border-radius:8px; padding:7px 10px; border:1px solid var(--border); color:var(--fg); background:var(--panel); max-width:100% }
+  button, select, summary { cursor:pointer }
+  button:hover, select:hover { border-color:var(--ok) }
+  button.primary { background:#087b71; color:white; border-color:transparent }
+  dialog { border:1px solid var(--border); color:var(--fg); background:var(--panel); padding:26px; border-radius:16px; width:min(390px,94vw) }
+  dialog::backdrop { background:#13233788; backdrop-filter:blur(5px) }
+  dialog input, dialog button { width:100%; margin-top:10px }
+  .panel { border-radius:12px }
+  .trends { grid-template-columns:repeat(auto-fit,minmax(min(245px,100%),1fr)) }
+  .trends .cell { min-width:0; padding:12px; border-radius:10px }
+  .trends .label { font-size:13px; color:var(--fg); font-weight:600 }
+  .trends .spark { height:68px; margin:8px 0; color:var(--ok) }
+  .trends .spark-line { stroke:currentColor; vector-effect:non-scaling-stroke; stroke-width:2 }
+  .trends .cell:nth-child(even) .spark { color:#5287db }
+  .trends .spark-meta { font-size:12px }
+  .trends #spark-critical,.trends #spark-fatal { color:var(--crit) }
+  #devices { display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(min(315px,100%),1fr)); margin-top:12px }
+  #devices p { display:flex; justify-content:space-between; gap:14px; overflow-wrap:anywhere; border-bottom:1px solid var(--border); padding:7px 0; margin:0 }
+  #devices span { text-align:right; min-width:0; max-width:78% }
+  .cores { display:grid; grid-template-columns:repeat(auto-fit,minmax(82px,1fr)); gap:6px; margin-top:10px }
+  .cores span { background:var(--bg); font-size:12px; padding:6px; border-radius:6px; text-align:center }
+  summary { font-size:15px; font-weight:600 }
+  body.stale .overview { opacity:.55 }
+  @media(max-width:540px){ .controls{gap:6px} #query{width:140px} .trends{grid-template-columns:1fr 1fr; gap:6px} .trends .cell{padding:8px} .trends .spark{height:48px} }
 </style>
 </head>
 <body>
+<dialog id="login" aria-labelledby="login-title">
+  <form id="connect">
+    <h1 id="login-title">连接 Service Watch Agent</h1>
+    <p class="dim">只读监控 · 访问令牌仅在当前页面使用</p>
+    <label>Agent 访问令牌<input id="agent-token" type="password" required autocomplete="off"></label>
+    <p class="problem" role="alert" id="login-error"></p>
+    <button class="primary" type="submit">连接</button>
+  </form>
+</dialog>
 <header>
   <div class="brand">
-    <h1>service-watch</h1><span class="sub">节点监控 · 只读</span>
+    <h1>Service Watch</h1><span class="sub">节点监控 · 只读</span>
     <div style="overflow-wrap:anywhere">节点 IP · <span id="node-ips">&mdash;</span></div>
   </div>
   <div class="chips">
     <span id="reach" class="chip">正在连接&hellip;</span>
     <span id="ready" class="chip">&mdash;</span>
+    <span id="freshness" class="chip" hidden></span>
     <span id="uptime" class="chip">uptime &mdash;</span>
   </div>
 </header>
 
-<div class="dim" id="sampled"></div>
+<div class="toolbar">
+  <div id="sampled" class="dim" role="status"></div>
+  <div class="controls">
+    <select id="interval" aria-label="刷新间隔"><option value="2000">每 2 秒刷新</option><option value="10000">每 10 秒刷新</option><option value="30000">每 30 秒刷新</option><option value="0">暂停刷新</option></select>
+    <button id="refresh" class="primary">刷新</button><button id="logout" hidden>退出</button>
+  </div>
+</div>
 <div class="overview">
   <div class="cell"><div class="label">服务存活 / 总数</div><div class="value" id="running">—</div></div>
   <div class="cell"><div class="label">待就绪</div><div class="value" id="pending">—</div></div>
@@ -183,16 +229,39 @@
   <div class="cell"><div class="label">网络合计收 / 发</div><div class="value" id="traffic">—</div></div>
 </div>
 <section class="panel">
-  <h2>监控目标 <span class="sub">异常优先 · 重启数按配置窗口统计</span></h2>
+  <div class="toolbar"><h2>资源与告警趋势 <span class="sub" id="history-status"></span></h2>
+    <select id="range" aria-label="趋势时间范围"><option value="300">最近 5 分钟</option><option value="900">最近 15 分钟</option><option value="3600">最近 1 小时</option><option value="7200">最近 2 小时</option></select>
+  </div>
+  <div class="grid trends" id="trends">
+    <div class="cell">
+      <div class="label">严重检查</div>
+      <svg id="spark-critical" class="spark" viewBox="0 0 240 48" preserveAspectRatio="none" role="img" aria-label="checks critical"></svg>
+      <div class="spark-meta dim" id="spark-critical-meta">&mdash;</div>
+    </div>
+    <div class="cell">
+      <div class="label">锁定服务</div>
+      <svg id="spark-fatal" class="spark fatal" viewBox="0 0 240 48" preserveAspectRatio="none" role="img" aria-label="recovery fatal"></svg>
+      <div class="spark-meta dim" id="spark-fatal-meta">&mdash;</div>
+    </div>
+  </div>
+</section>
+<details class="panel" id="hardware">
+<summary>硬件明细 · CPU、磁盘、网络与传感器</summary><p id="platform" class="dim"></p><div id="devices"></div><div class="cores" id="cores"></div></details>
+<section class="panel">
+  <div class="toolbar">
+    <h2>监控目标 <span class="sub" id="target-count"></span></h2>
+    <div class="controls"><input id="query" type="search" placeholder="搜索目标或 PID" aria-label="搜索目标或 PID">
+    <select id="scope" aria-label="筛选目标"><option value="all">全部目标</option><option value="issues">需关注</option><option value="supervise">托管</option><option value="attach">只监控</option><option value="check">独立检查</option></select></div>
+  </div>
   <div style="overflow-x:auto">
   <table>
     <thead>
       <tr>
-        <th>目标 / 模式</th><th>健康</th><th>恢复进度</th><th class="num">自动重启</th><th>进程 · PID</th><th>CPU</th><th>RSS</th><th>进程状态</th><th>运行时长</th><th>启动时间</th>
+        <th>目标 / 模式</th><th>健康</th><th>恢复进度</th><th class="num">自动重启</th><th>进程 · PID</th><th>CPU</th><th>RSS</th><th>虚拟内存</th><th>累计读 / 写</th><th>进程状态</th><th>运行时长</th><th>启动时间</th>
       </tr>
     </thead>
     <tbody id="target-rows">
-      <tr><td colspan="10" class="empty">等待首次采样</td></tr>
+      <tr><td colspan="12" class="empty">等待首次采样</td></tr>
     </tbody>
   </table>
   </div>
@@ -215,30 +284,17 @@
   </div>
 </section>
 
-<section class="panel">
-  <h2>最近 5 分钟</h2>
-  <div class="grid">
-    <div class="cell">
-      <div class="label">严重检查</div>
-      <svg id="spark-critical" class="spark" viewBox="0 0 240 48" preserveAspectRatio="none" role="img" aria-label="checks critical, last 5 minutes"></svg>
-      <div class="spark-meta dim" id="spark-critical-meta">&mdash;</div>
-    </div>
-    <div class="cell">
-      <div class="label">锁定服务</div>
-      <svg id="spark-fatal" class="spark fatal" viewBox="0 0 240 48" preserveAspectRatio="none" role="img" aria-label="recovery fatal, last 5 minutes"></svg>
-      <div class="spark-meta dim" id="spark-fatal-meta">&mdash;</div>
-    </div>
-  </div>
-</section>
 
-<footer>每 2 秒刷新 · 意外退出与启动失败按本次 Agent 运行期累计 · 采样值可能滞后于退出时间</footer>
+
+<footer>意外退出与启动失败按本次 Agent 运行期累计 · 采样值可能滞后于退出时间</footer>
 <noscript><p class="dim">JavaScript is required for live data.</p></noscript>
 
 <script>
 (function () {
   "use strict";
 
-  var REFRESH_MS = 2000;
+  let latest, timer, busy = false, token = "";
+  const login = el("login");
   // F30 历史迷你图窗口 (秒):与 /metrics/history 缺省 range 一致。
   var HISTORY_RANGE = 300;
   var SVG_NS = "http://www.w3.org/2000/svg";
@@ -296,7 +352,7 @@
     });
     if (!root) {
       return "<td>" + (identity ? "PID " + escapeHtml(identity.pid) : "—")
-        + '</td><td colspan="3" class="dim">—</td><td>'
+        + '</td><td colspan="5" class="dim">—</td><td>'
         + (service?.uptime_secs == null ? "—" : formatUptime(service.uptime_secs))
         + "</td><td>" + escapeHtml(date(service?.started_at)) + "</td>";
     }
@@ -309,6 +365,8 @@
     return column(function (p) { return (p.name || "process") + " · " + p.identity.pid; })
       + column(function (p) { return p.cpu_usage_percent == null ? null : p.cpu_usage_percent.toFixed(1) + "%"; })
       + column(function (p) { return p.memory_bytes == null ? null : (p.memory_bytes / 1048576).toFixed(1) + " MiB"; })
+      + column(p => size(p.resources?.virtual_memory_bytes))
+      + column(p => size(p.resources?.read_bytes_total) + " / " + size(p.resources?.written_bytes_total))
       + column(function (p) { return p.status; })
       + column(function (p) { return p.uptime_secs == null ? null : formatUptime(p.uptime_secs); })
       + column(function (p) { return p.identity.start_time ? new Date(p.identity.start_time * 1000).toLocaleString() : null; });
@@ -341,6 +399,7 @@
         sample.cpu_usage_percent != null && "CPU " + sample.cpu_usage_percent.toFixed(1) + "%",
         sample.memory_bytes != null && "RSS " + (sample.memory_bytes / 1048576).toFixed(1) + " MiB"].filter(Boolean).join(" · ")
         : "无退出前进程采样";
+      if (sample?.resources) detail.textContent += " · 累计读 / 写 " + size(sample.resources.read_bytes_total) + " / " + size(sample.resources.written_bytes_total);
       if (e.observed_children?.length) detail.textContent += " · 最后观测子进程 PID " + e.observed_children.map(p => p.pid).join(", ");
       card.append(detail);
       return card;
@@ -356,7 +415,15 @@
     var rank = t => t.recovery === "fatal" ? 0 : t.health === "critical" ? 1 :
       t.health === "warning" ? 2 : t.recovery === "starting" ? 3 : 4;
     targets.sort((a,b) => rank(a) - rank(b));
-    var rows = targets.length ? "" : '<tr><td colspan="10" class="empty">暂无监控目标</td></tr>';
+    renderExits(targets);
+    const scope = el("scope").value, query = el("query").value.trim().toLowerCase();
+    const count = targets.length;
+    targets = targets.filter(t => (scope === "all" || (scope === "issues" ?
+      rank(t) < 4 || (t.recovery && t.recovery !== "running") : t.mode === scope)) &&
+      [t.name, t.identity?.pid, ...t.checks].some(v => String(v ?? "").toLowerCase().includes(query)));
+    el("target-count").textContent = targets.length + " / " + count + " · 异常优先";
+    var rows = targets.length ? "" : '<tr><td colspan="12" class="empty">' +
+      (count ? "没有匹配的监控目标" : "暂无监控目标") + "</td></tr>";
     for (var t of targets) {
       var s = t.service, fatal = t.recovery === "fatal";
       var phase = states[t.recovery] || t.recovery || "—";
@@ -373,83 +440,140 @@
         + processCells(t.identity, processes, s) + "</tr>";
     }
     el("target-rows").innerHTML = rows;
-    renderExits(targets);
   }
 
-  // ---- F30 历史迷你图 (/metrics/history，零依赖 SVG 折线) ----
-
-  // 用折线点集重绘一个迷你图;values 为空 → 清空容器并保留灰 (不渲染)。
-  // 折线坐标全部由 num() 防护后的数字计算，经 setAttribute 写入 —— 无文本插值，
-  // 不需要 escapeHtml (延续 XSS 纪律)。
-  function drawSpark(svgId, metaId, values) {
-    var svg = el(svgId);
-    var meta = el(metaId);
-    if (!svg || !meta) { return; }
-    while (svg.firstChild) { svg.removeChild(svg.firstChild); }
-    if (!values.length) { meta.textContent = "\u2014"; return; }
-    var W = 240, H = 48, PAD = 2;
-    var max = 1;      // 绘图刻度下限 1 (防除零)
-    var dataMax = 0;  // meta 行展示数据真实最大值 (全零序列标 "max 1" 有误导)
-    var min = Infinity;
-    for (var i = 0; i < values.length; i++) {
-      var v = num(values[i]);
-      max = Math.max(max, v);
-      dataMax = Math.max(dataMax, v);
-      min = Math.min(min, v);
-    }
-    // 恒定非零序列 (max===min):整条画中线,避免被误读为"贴顶打满";
-    // 全 0 序列 (max=1,min=0 不相等) 仍落基线。
-    var flat = (max === min);
-    var last = values.length - 1;
-    var points = [];
-    for (var i = 0; i < values.length; i++) {
-      // 样本按时间升序 (环形缓冲快照保序):左旧右新;单点画在中线。
-      var x = (last === 0) ? W / 2 : PAD + (W - 2 * PAD) * (i / last);
-      var y = flat ? (H - 2 * PAD) / 2 + PAD
-                   : H - PAD - (H - 2 * PAD) * (num(values[i]) / max);
-      points.push(x.toFixed(1) + "," + y.toFixed(1));
-    }
-    var baseline = document.createElementNS(SVG_NS, "line");
-    baseline.setAttribute("x1", PAD);
-    baseline.setAttribute("y1", H - PAD);
-    baseline.setAttribute("x2", W - PAD);
-    baseline.setAttribute("y2", H - PAD);
-    baseline.setAttribute("class", "spark-baseline");
-    svg.appendChild(baseline);
-    var line = document.createElementNS(SVG_NS, "polyline");
-    line.setAttribute("points", points.join(" "));
-    line.setAttribute("class", "spark-line");
-    svg.appendChild(line);
-    // 最值标注:max 与最新值 (数字经 num() 防护,textContent 不涉 HTML 插值)。
-    meta.textContent = "峰值 " + num(dataMax) + " · 当前 " + num(values[last])
-      + " · " + values.length + " 个样本";
+  function size(n, suffix) {
+    if (n == null) return "—";
+    var units = ["B","KiB","MiB","GiB","TiB"], i = 0;
+    while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+    return n.toFixed(1) + " " + units[i] + (suffix || "");
   }
+  const rate = n => size(n, "/s");
+  const percent = n => n == null ? "—" : n.toFixed(1) + "%";
+  function devices() {
+    if (!latest || !el("hardware").open) return;
+    // Build device labels with text nodes, including user-defined interface names.
+    const sys = latest.system;
+    el("platform").textContent = sys ? [sys.os, sys.os_version, sys.kernel, sys.arch, sys.cpu_model,
+      sys.physical_cores && sys.physical_cores + " 个物理核心", sys.logical_cpus + " 个逻辑核心"].filter(Boolean).join(" · ") : "";
+    const groups = [];
+    for (const [label, items, describe] of [
+      ["磁盘 · 可用 / 总量 · 读 / 写", latest.disks, d => size(d.available_bytes) + " / " + size(d.total_bytes) + " · " + rate(d.read_bytes_per_sec) + " / " + rate(d.write_bytes_per_sec)],
+      ["文件系统", latest.disks, d => [d.file_system, d.read_only == null ? "" : d.read_only ? "只读" : "可写"].filter(Boolean).join(" · ") || "—"],
+      ["网络 · 地址 · 收 / 发", latest.networks, n => (n.ips?.join(", ") || "—") + " · " + rate(n.rx_bytes_per_sec) + " / " + rate(n.tx_bytes_per_sec)],
+      ["MTU · 累计收包 / 发包", latest.networks, n => textOf(n.mtu) + " · " + textOf(n.rx_packets_total) + " / " + textOf(n.tx_packets_total)],
+      ["累计接收错误 / 发送错误", latest.networks, n => textOf(n.rx_errors_total) + " / " + textOf(n.tx_errors_total)],
+      ["温度", latest.temperatures, t => t.celsius == null ? "—" : t.celsius.toFixed(1) + " °C"],
+      ["风扇", latest.fans, t => t.rpm == null ? "—" : t.rpm + " RPM"],
+      ["电压", latest.voltages, t => t.volts == null ? "—" : t.volts + " V"],
+    ]) {
+      if (!items?.length) continue;
+      const group = document.createElement("div");
+      group.textContent = label;
+      for (const item of items) {
+        const line = document.createElement("p"), value = document.createElement("span");
+        line.textContent = item.name || item.label || "—";
+        value.textContent = describe(item);
+        line.append(value);
+        group.append(line);
+      }
+      groups.push(group);
+    }
+    if (latest.degradations.length) {
+      const reasons = {
+        temperature_unavailable:"温度传感器不可用", disk_io_unavailable:"部分磁盘无读写计数",
+        deep_hardware_unavailable:"部分硬件传感器不可用", load_unavailable:"负载不可用",
+        disks_unavailable:"磁盘采集器不可用", networks_unavailable:"网络采集器不可用",
+        uptime_unavailable:"运行时间不可用", collector_init:"采集器初始化失败",
+      };
+      groups.push("采集降级 · " + [...new Set(latest.degradations)].map(k => reasons[k] || k).join("、"));
+    }
+    el("devices").replaceChildren(...groups);
+    el("cores").replaceChildren(...latest.per_core_usage.map((v,i) => {
+      const cell = document.createElement("span");
+      cell.textContent = "#" + i + " · " + percent(v);
+      if (v >= 90) cell.className = "problem";
+      return cell;
+    }));
+  }
+  el("hardware").ontoggle = devices;
+  el("query").oninput = el("scope").onchange = () => {
+    if (latest) renderTargets(latest.status, latest.processes);
+  };
 
-  // 响应结构 {"samples":[{at, report:{checks_critical, recovery_fatal,...}}], "count":N}
-  // (MetricsHistory/MetricsSample,DESIGN §9.2):抽两条序列画双迷你图。
+  const series = [
+    ["cpu_percent", "CPU", percent], ["memory_used_bytes", "已用内存", size],
+    ["net_rx_bytes_per_sec", "网络接收", rate], ["net_tx_bytes_per_sec", "网络发送", rate],
+    ["disk_max_read_bytes_per_sec", "单盘最大读取", rate], ["disk_max_write_bytes_per_sec", "单盘最大写入", rate],
+    ["critical", "严重检查", String], ["fatal", "锁定服务", String],
+  ];
+  const before = el("trends").firstElementChild;
+  for (const [field, label] of series) {
+    if (el("spark-" + field)) continue;
+    const cell = document.createElement("div");
+    cell.className = "cell";
+    cell.innerHTML = '<div class="label">' + label + '</div><svg class="spark" viewBox="0 0 240 48" preserveAspectRatio="none" role="img" aria-label="' + label + '" id="spark-' + field + '"></svg><div class="spark-meta dim" id="spark-' + field + '-meta"></div>';
+    el("trends").insertBefore(cell, before);
+  }
   function renderHistory(history) {
-    var samples = (history && history.samples) || [];
-    var crit = [];
-    var fatal = [];
-    for (var i = 0; i < samples.length; i++) {
-      var report = (samples[i] && samples[i].report) || {};
-      crit.push(num(report.checks_critical));
-      fatal.push(num(report.recovery_fatal));
+    const samples = history?.samples || [];
+    el("history-status").textContent = history ? samples.length + " 个样本" : "历史暂不可用";
+    const times = samples.map(s => s.at.secs_since_epoch + s.at.nanos_since_epoch / 1e9);
+    const span = times.at(-1) - times[0];
+    for (const [field, label, format] of series) {
+      const id = "spark-" + field, graph = el(id), meta = el(id + "-meta");
+      const values = samples.map(({report:r}) => field === "critical" ? r.checks_critical :
+        field === "fatal" ? r.recovery_fatal : r.host?.[field]);
+      const valid = values.filter(Number.isFinite);
+      graph.replaceChildren();
+      graph.onpointermove = graph.onpointerleave = null;
+      if (!valid.length) {
+        meta.textContent = field.startsWith("disk_") && latest?.degradations.includes("disk_io_unavailable")
+          ? "磁盘未提供读写计数" : "暂无有效采样";
+        continue;
+      }
+      const peak = Math.max(...valid), max = format === percent ? 100 : Math.max(1, peak);
+      const display = v => Number.isFinite(v) ? format(v) : "—";
+      const caption = "当前 " + display(values.at(-1)) + " · 峰值 " + display(peak);
+      meta.textContent = caption;
+      const line = document.createElementNS(SVG_NS,"path");
+      line.setAttribute("class","spark-line");
+      let path = "", cmd = "M";
+      values.forEach((v,i) => {
+        if (!Number.isFinite(v)) { cmd = "M"; return; }
+        const x = span > 0 ? 2 + 236 * (times[i]-times[0]) / span : 120;
+        path += cmd + x.toFixed(2) + " " + (46 - 44*v/max).toFixed(2) + (cmd === "M" ? "h0.1" : "");
+        cmd = "L";
+      });
+      line.setAttribute("d",path);
+      graph.append(line);
+      graph.onpointermove = e => {
+        const box = graph.getBoundingClientRect();
+        const time = times[0] + span * ((e.clientX-box.left)/box.width * 240 - 2)/236;
+        const i = times.reduce((best,t,k) => Math.abs(t-time)<Math.abs(times[best]-time) ? k : best,0);
+        meta.textContent = new Date(times[i]*1000).toLocaleTimeString() + " · " + display(values[i]);
+      };
+      graph.onpointerleave = () => { meta.textContent = caption; };
     }
-    drawSpark("spark-critical", "spark-critical-meta", crit);
-    drawSpark("spark-fatal", "spark-fatal-meta", fatal);
   }
 
-  // 独立链路:历史接口失败/超时不影响 status/metrics 渲染,也不改变可达徽章
-  // (清空折线保留灰,不画误导性的旧数据)。
-  var historyBusy = false;
-  function refreshHistory() {
-    if (historyBusy) return;
-    historyBusy = true;
-    fetchJson("/metrics/history?range=" + HISTORY_RANGE)
-      .then(renderHistory)
-      .catch(function () { renderHistory(null); }).finally(function () { historyBusy = false; });
+  let historyId = 0, loadingHistory = false;
+  async function refreshHistory() {
+    const id = ++historyId;
+    loadingHistory = true;
+    try {
+      const history = await fetchJson("/metrics/history?range=" + HISTORY_RANGE + "&view=charts");
+      if (id === historyId) renderHistory(history);
+    } catch {
+      if (id === historyId) renderHistory(null);
+    } finally {
+      if (id === historyId) loadingHistory = false;
+    }
   }
+  el("range").onchange = () => {
+    HISTORY_RANGE = Number(el("range").value);
+    refreshHistory();
+  };
 
   function render(status, metrics, processes) {
     setChip(
@@ -479,18 +603,29 @@
   }
 
   function fetchJson(path) {
-    return fetch(path, {cache:"no-store", signal:AbortSignal.timeout(8000)}).then(function (r) {
-      if (!r.ok) { throw new Error(path + " -> " + r.status); }
+    const headers = token ? {Authorization:"Bearer " + token} : {};
+    return fetch(path, {headers, redirect:"error", cache:"no-store", signal:AbortSignal.timeout(8000)}).then(function (r) {
+      if (!r.ok) throw r.status;
       return r.json();
     });
   }
 
   function refresh() {
     // F30:历史独立拉取 —— 失败不阻塞 status/metrics 渲染与可达徽章。
-    refreshHistory();
     return fetchJson("/v1/overview")
       .then(function (overview) {
+        latest = overview;
+        if (login.open) login.close();
+        el("logout").hidden = !token;
+        devices();
         var m = overview.metrics || {};
+        const c = m.collection;
+        el("freshness").hidden = !c;
+        if (c) {
+          const state = c.unavailable ? "采集不可用" : c.stale ? "采样已过期" : "采样正常";
+          setChip(el("freshness"), state + " · 耗时 " + c.duration_ms + " ms · 距今 " +
+            (c.age_ms/1000).toFixed(1) + " s", c.stale || c.unavailable ? "chip-crit" : "chip-ok");
+        }
         function stat(id, value, tone) {
           el(id).textContent = value;
           el(id).className = "value " + (tone || "");
@@ -503,12 +638,7 @@
         stat("memory", overview.memory_total_bytes && overview.memory_used_bytes != null ?
           (100 * overview.memory_used_bytes / overview.memory_total_bytes).toFixed(1) + "%" : "—");
         var h = m.host || {};
-        function size(n, suffix) {
-          if (n == null) return "—";
-          var units = ["B","KiB","MiB","GiB","TiB"], i = 0;
-          while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
-          return n.toFixed(1) + " " + units[i] + (suffix || "");
-        }
+
         stat("host-up", h.uptime_secs == null ? "—" : formatUptime(h.uptime_secs));
         stat("load", h.load_average?.map(v => v.toFixed(2)).join(" / ") || "—");
         stat("available", size(h.memory_available_bytes) + " / " + size(h.swap_used_bytes));
@@ -519,16 +649,44 @@
         el("sampled").textContent = "采样时间 " + date(overview.sampled_at) + " · Agent " + textOf(overview.agent_version);
         render(overview.status, m, overview.processes || []);
         setReachable(true);
+        if (!loadingHistory) refreshHistory();
       })
-      .catch(function () {
+      .catch(function (status) {
         setReachable(false);
+        if (status === 401) {
+          if (latest) { location.replace("/ui"); return; }
+          el("login-error").textContent = token ? "令牌无效或已失效" : "";
+          token = "";
+          if (!login.open) login.showModal();
+        } else if (login.open) el("login-error").textContent = "无法连接，请重试";
       });
   }
 
   async function poll() {
+    clearTimeout(timer);
+    if (busy) return;
+    busy = true;
+    el("refresh").disabled = true;
     await refresh();
-    setTimeout(poll, REFRESH_MS);
+    busy = false;
+    el("refresh").disabled = false;
+    const ms = Number(el("interval").value);
+    if (ms && !login.open) timer = setTimeout(poll,ms);
   }
+  el("interval").onchange = () => {
+    clearTimeout(timer);
+    if (Number(el("interval").value)) poll();
+  };
+  el("refresh").onclick = poll;
+  el("logout").onclick = () => location.replace("/ui");
+  login.oncancel = e => e.preventDefault();
+  el("connect").onsubmit = e => {
+    e.preventDefault();
+    if (busy) return;
+    token = el("agent-token").value.trim();
+    el("agent-token").value = "";
+    poll();
+  };
   poll();
 })();
 </script>

@@ -13,7 +13,7 @@
 //!   告警计数器来自 alert counters，探测/恢复/运行概览来自 eval 每轮发布
 //! - `GET /metrics/history?range=<secs>`(F18 历史指标环形缓冲):窗口内样本
 //!   JSON `{"samples":[{at, report}...], "count": N}`;range 缺省 300、上限
-//!   [`METRICS_HISTORY_CAP`](超出收敛到上限);0/负/非数字 → 400;窗口内样本
+//!   `METRICS_HISTORY_CAP`(超出收敛到上限);0/负/非数字 → 400;窗口内样本
 //!   超过 600 点等距降采样 (保留首尾)。与 `/metrics`(瞬时) 并存，Prometheus
 //!   文本端点不受影响
 //! - `POST /v1/restart/{target}` / `POST /v1/check/{target}` / `POST /v1/reset/{target}`
@@ -45,7 +45,7 @@
 //!
 //! ## F23 可选 Bearer 访问令牌
 //!
-//! `ControlShared.token = Some(..)` 时 (配置 `[control] token`),除 `GET /health`
+//! `ControlShared.token = Some(..)` 时 (配置 `[control] token`),除 `GET /health` 和静态登录页 `GET /ui`
 //! 外**全部端点**(状态页 `GET /`、/ready、/status、/metrics*、/v1/*) 要求
 //! `Authorization: Bearer <token>`;缺失/格式错误/值不匹配一律 **401**(JSON
 //! 简短说明，不区分失败原因 —— 不泄漏「头缺失还是值错误」)。比较用手写
@@ -164,7 +164,7 @@ pub struct ControlShared {
 /// 错误/日志。provider 选型与停机语义见模块 doc「F32 控制面 HTTPS」。
 ///
 /// F38:`client_ca = Some(ca)`(config 校验强制与 cert/key 同配) 时以
-/// [`build_mtls_config`] 构建**带客户端证书校验**的 ServerConfig(严格
+/// `build_mtls_config` 构建**带客户端证书校验**的 ServerConfig(严格
 /// WebPkiClientVerifier，见模块 doc「F38 控制面 mTLS」);`None` → F32 现状
 /// 路径零改动。
 #[cfg(feature = "control-http")]
@@ -382,7 +382,9 @@ pub(crate) async fn bind_and_serve(
 ) -> Result<()> {
     // F23:鉴权开启提示 (只报状态，绝不打印 token 值)。
     if shared.token.is_some() {
-        tracing::info!("control plane bearer token auth enabled; GET /health exempt");
+        tracing::info!(
+            "control plane bearer token auth enabled; GET /health and static /ui exempt"
+        );
     }
     let app = router(shared);
     match tls {
@@ -403,13 +405,12 @@ pub(crate) async fn bind_and_serve(
 
 /// axum Router(axum 0.8 路由语法:`{target}`,非 `:target`)。
 ///
-/// F23:路由拆成两个子 Router —— `public` 仅含 `GET /health`(守护进程/负载
-/// 均衡探活契约，**永不鉴权**);其余全部端点进 `protected` 并叠加 Bearer 层
-/// ([`auth_bearer`])。`token = None` 时层内直接放行，行为不变。
+/// Only the liveness probe and static browser shell are public. Data always uses the protected router.
 #[cfg(feature = "control-http")]
 fn router(shared: Arc<ControlShared>) -> Router {
     let public = Router::new()
         .route("/health", get(health))
+        .route("/ui", get(status_page))
         .with_state(shared.clone());
     let protected = Router::new()
         .route("/", get(status_page))
@@ -527,8 +528,11 @@ const STATUS_PAGE_HTML: &str = include_str!("status_page.html");
 /// `GET /`(F22 Web 状态页):`Html` 以 `text/html; charset=utf-8` 返回。
 /// 页内 JS 每 2s fetch `/v1/overview` 渲染 (见 status_page.html)。
 #[cfg(feature = "control-http")]
-async fn status_page() -> axum::response::Html<&'static str> {
-    axum::response::Html(STATUS_PAGE_HTML)
+async fn status_page() -> impl axum::response::IntoResponse {
+    (
+        [("x-frame-options", "DENY"), ("cache-control", "no-store")],
+        axum::response::Html(STATUS_PAGE_HTML),
+    )
 }
 
 /// `GET /ready`:ready → 200，否则 503;响应体 `{"ready":bool}`。
@@ -1060,28 +1064,29 @@ fn parse_range_secs(raw: Option<&str>) -> Option<u64> {
 /// 窗口过滤与等距降采样，保留窗口内首尾点，max <= 1 时只取最新点。
 /// 窗口包含 cutoff 时刻，保留原始入环顺序。
 #[cfg(feature = "control-http")]
-fn window_samples(
+fn window_samples<T>(
     ring: &std::collections::VecDeque<MetricsSample>,
     now: SystemTime,
     range: Duration,
     max: usize,
-) -> Vec<MetricsSample> {
+    project: impl Fn(&MetricsSample) -> T,
+) -> Vec<T> {
     let cutoff = now.checked_sub(range).unwrap_or(SystemTime::UNIX_EPOCH);
     // 墙钟可回拨，按入环顺序筛选引用，最后只克隆响应需要的样本。
     let samples: Vec<_> = ring.iter().filter(|s| s.at >= cutoff).collect();
     let len = samples.len();
     if len <= max {
-        return samples.into_iter().cloned().collect();
+        return samples.into_iter().map(project).collect();
     }
     if max <= 1 {
-        return vec![samples[len - 1].clone()];
+        return vec![project(samples[len - 1])];
     }
     let last = len - 1;
     let span = max - 1;
     (0..max)
         .map(|i| {
             let idx = (i * last + span / 2) / span;
-            samples[idx].clone()
+            project(samples[idx])
         })
         .collect()
 }
@@ -1105,9 +1110,82 @@ async fn metrics_history(
     let range = Duration::from_secs(range_secs);
     let latest = shared.metrics_rx.borrow().clone();
     // 快照 (eval 单写者，毒化恢复与 eval 侧一致：历史可丢、不 panic)。
+    if params.get("view").is_some_and(|v| v == "charts") {
+        // Copy only the plotted numbers while the producer's ring is locked.
+        #[derive(serde::Serialize)]
+        struct Plot {
+            cpu_percent: Option<f32>,
+            memory_used_bytes: Option<u64>,
+            net_rx_bytes_per_sec: Option<f64>,
+            net_tx_bytes_per_sec: Option<f64>,
+            disk_max_read_bytes_per_sec: Option<f64>,
+            disk_max_write_bytes_per_sec: Option<f64>,
+        }
+        #[derive(serde::Serialize)]
+        struct Report {
+            host: Option<Plot>,
+            checks_critical: u64,
+            recovery_fatal: u64,
+        }
+        #[derive(serde::Serialize)]
+        struct Point {
+            at: SystemTime,
+            report: Report,
+        }
+        #[derive(serde::Serialize)]
+        struct Charts {
+            samples: Vec<Point>,
+            count: usize,
+        }
+        let samples = {
+            let ring = latest.history.lock().unwrap_or_else(|e| e.into_inner());
+            window_samples(
+                &ring,
+                SystemTime::now(),
+                range,
+                METRICS_HISTORY_MAX_POINTS,
+                |s| {
+                    let m = &s.report;
+                    Point {
+                        at: s.at,
+                        report: Report {
+                            checks_critical: m.checks_critical,
+                            recovery_fatal: m.recovery_fatal,
+                            host: m
+                                .host
+                                .as_ref()
+                                .filter(|_| {
+                                    m.collection
+                                        .is_none_or(crate::model::control::CollectionStats::healthy)
+                                })
+                                .map(|h| Plot {
+                                    cpu_percent: h.cpu_percent,
+                                    memory_used_bytes: h.memory_used_bytes,
+                                    net_rx_bytes_per_sec: h.net_rx_bytes_per_sec,
+                                    net_tx_bytes_per_sec: h.net_tx_bytes_per_sec,
+                                    disk_max_read_bytes_per_sec: h.disk_max_read_bytes_per_sec,
+                                    disk_max_write_bytes_per_sec: h.disk_max_write_bytes_per_sec,
+                                }),
+                        },
+                    }
+                },
+            )
+        };
+        return Json(Charts {
+            count: samples.len(),
+            samples,
+        })
+        .into_response();
+    }
     let kept = {
         let ring = latest.history.lock().unwrap_or_else(|e| e.into_inner());
-        window_samples(&ring, SystemTime::now(), range, METRICS_HISTORY_MAX_POINTS)
+        window_samples(
+            &ring,
+            SystemTime::now(),
+            range,
+            METRICS_HISTORY_MAX_POINTS,
+            Clone::clone,
+        )
     };
     Json(MetricsHistory::new(kept)).into_response()
 }
@@ -2504,7 +2582,7 @@ mod tests {
     fn window_samples_keeps_only_in_range() {
         let ring = [100, 0, 200, 399].map(sample_at).into();
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(400);
-        let kept = window_samples(&ring, now, Duration::from_secs(300), 600);
+        let kept = window_samples(&ring, now, Duration::from_secs(300), 600, Clone::clone);
         let ats: Vec<u64> = kept
             .iter()
             .map(|s| {
@@ -2520,7 +2598,13 @@ mod tests {
     #[test]
     fn downsample_keeps_all_below_limit_and_evens_above() {
         let downsample = |samples: &std::collections::VecDeque<_>, max| {
-            window_samples(samples, SystemTime::UNIX_EPOCH, Duration::ZERO, max)
+            window_samples(
+                samples,
+                SystemTime::UNIX_EPOCH,
+                Duration::ZERO,
+                max,
+                Clone::clone,
+            )
         };
         assert!(downsample(&Default::default(), 600).is_empty());
 
@@ -2794,6 +2878,12 @@ mod tests {
         let (shared, mut cmd_rx, _status_tx, _metrics_tx) = shared_with_token(16, Some("s3cret"));
         let base = spawn_server(shared).await;
         let client = reqwest::Client::new();
+
+        let shell = client.get(format!("{base}/ui")).send().await.unwrap();
+        assert_eq!(shell.status(), StatusCode::OK);
+        assert_eq!(shell.headers()["x-frame-options"], "DENY");
+        let html = shell.text().await.unwrap();
+        assert!(html.contains("agent-token") && !html.contains("s3cret"));
 
         // 受保护端点：无头 → 401(状态页 GET / 同样受保护;F33 /v1/config 亦然)
         for path in [
