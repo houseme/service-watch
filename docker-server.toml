@@ -2,6 +2,8 @@
 listen = "0.0.0.0:9180"
 allow_non_loopback = true
 interval_secs = 10
+# Concurrent pull requests across nodes (1..256). Push expiry is independent.
+max_concurrent_polls = 32
 enroll_from_env = true
 
 [[users]]

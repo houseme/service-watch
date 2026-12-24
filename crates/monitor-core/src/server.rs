@@ -1,5 +1,5 @@
 //! Fleet polling and signed metrics intake. Management is opt-in.
-use crate::model::control::{MetricsReport, Overview};
+use crate::model::control::{CollectionStats, MetricsReport, Overview};
 use axum::{
     Extension, Json, Router,
     extract::{Path, State},
@@ -32,6 +32,7 @@ struct Config {
     listen: Option<SocketAddr>,
     allow_non_loopback: bool,
     interval_secs: Option<u64>,
+    max_concurrent_polls: Option<usize>,
     nodes: Vec<Node>,
     enroll_from_env: bool,
     users: Vec<operations::User>,
@@ -100,6 +101,7 @@ struct Source {
     reading: Mutex<Reading>,
 }
 pub struct Server {
+    polls: tokio::sync::Semaphore,
     listen: SocketAddr,
     started_at: SystemTime,
     interval: Duration,
@@ -132,6 +134,8 @@ struct ServiceCounts {
 }
 #[derive(Serialize, Deserialize, Clone)]
 struct Sample {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    collection: Option<CollectionStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     services: Option<ServiceCounts>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -146,6 +150,7 @@ struct Sample {
 }
 #[derive(Serialize, Deserialize)]
 struct Event<T = &'static str> {
+    collection: Option<CollectionStats>,
     node: String,
     at: SystemTime,
     error: Option<T>,
@@ -161,6 +166,7 @@ struct Event<T = &'static str> {
     spawn_failures: u64,
 }
 struct Health {
+    collection: Option<CollectionStats>,
     error: Option<&'static str>,
     ready: Option<bool>,
     warning: Option<u64>,
@@ -173,7 +179,8 @@ struct Health {
 impl Health {
     fn needs_attention(&self) -> bool {
         self.error.is_none()
-            && (self.ready == Some(false)
+            && (self.collection.is_some_and(|c| !c.healthy())
+                || self.ready == Some(false)
                 || [self.warning, self.critical, self.fatal, self.pending]
                     .into_iter()
                     .flatten()
@@ -199,6 +206,7 @@ impl Reading {
     fn health(&self) -> Health {
         let m = self.metrics().filter(|_| self.error.is_none());
         Health {
+            collection: m.and_then(|v| v.collection),
             error: self.error,
             ready: self
                 .data
@@ -216,6 +224,7 @@ impl Reading {
 }
 #[derive(Serialize, Deserialize)]
 struct Summary<T = &'static str> {
+    collection: Option<CollectionStats>,
     #[serde(default)]
     node_ips: Vec<IpAddr>,
     services_pending: Option<u64>,
@@ -233,6 +242,9 @@ struct Summary<T = &'static str> {
     error: Option<T>,
     ready: Option<bool>,
     targets: Option<usize>,
+    disk_max_used_percent: Option<f64>,
+    net_rx_bytes_per_sec: Option<f64>,
+    net_tx_bytes_per_sec: Option<f64>,
     critical: Option<u64>,
     fatal: Option<u64>,
     cpu_percent: Option<f32>,
@@ -250,6 +262,10 @@ impl Server {
             );
         }
         let interval = cfg.interval_secs.unwrap_or(10);
+        let limit = cfg.max_concurrent_polls.unwrap_or(32);
+        if !(1..=256).contains(&limit) {
+            return Err("max_concurrent_polls must be in 1..=256".into());
+        }
         // Names and signing keys are provisioned outside the inventory. A node
         // becomes visible only after a first authenticated, fresh report.
         if cfg.enroll_from_env {
@@ -352,6 +368,7 @@ impl Server {
         }
         access.validate_inventory(&sources)?;
         Ok(Self {
+            polls: tokio::sync::Semaphore::new(limit),
             listen,
             started_at: SystemTime::now(),
             interval: Duration::from_secs(interval),
@@ -404,7 +421,13 @@ impl Server {
                         if let Some(token) = &source.token {
                             request = request.bearer_auth(token)
                         }
+                        // Share the limit only across pull requests. Push expiry and
+                        // operator actions must not queue behind unreachable nodes.
+                        let Ok(permit) = fleet.polls.acquire().await else {
+                            break;
+                        };
                         let result = fetch(request).await;
+                        drop(permit);
                         let mut r = source.reading.lock().unwrap();
                         let previous = r.health();
                         match result {
@@ -477,7 +500,9 @@ impl Server {
         let (unexpected_exits, spawn_failures) =
             r.observed
                 .record(&previous, &current, r.last_success.is_some());
-        if previous.error != current.error
+        let state = |c: Option<CollectionStats>| c.map(|v| (v.unavailable, v.stale));
+        if state(previous.collection) != state(current.collection)
+            || previous.error != current.error
             || previous.ready != current.ready
             || previous.warning != current.warning
             || previous.critical != current.critical
@@ -500,6 +525,7 @@ impl Server {
                 events.pop_front();
             }
             events.push_back(Arc::new(Event {
+                collection: current.collection,
                 node: name.into(),
                 at,
                 ready,
@@ -518,7 +544,9 @@ impl Server {
         r.last_success = Some(at);
         r.received = Some(Instant::now());
         let m = r.metrics().unwrap();
+        let usable = m.collection.is_none_or(CollectionStats::healthy);
         let sample = Sample {
+            collection: m.collection,
             services: Some(ServiceCounts {
                 services_total: m.services_total,
                 services_running: m.services_running,
@@ -527,19 +555,21 @@ impl Server {
                 unexpected_exits_total: m.unexpected_exits_total,
                 spawn_failures_total: m.spawn_failures_total,
             }),
-            host: m.host.clone(),
+            host: m.host.clone().filter(|_| usable),
             archive_id: None,
             at,
             cpu_percent: r
                 .data
                 .as_ref()
                 .and_then(|d| d.cpu_percent)
-                .or_else(|| m.host.as_ref()?.cpu_percent),
+                .or_else(|| m.host.as_ref()?.cpu_percent)
+                .filter(|_| usable),
             memory_used_bytes: r
                 .data
                 .as_ref()
                 .and_then(|d| d.memory_used_bytes)
-                .or_else(|| m.host.as_ref()?.memory_used_bytes),
+                .or_else(|| m.host.as_ref()?.memory_used_bytes)
+                .filter(|_| usable),
             critical: m.checks_critical,
             fatal: m.fatal_targets,
         };
@@ -728,7 +758,14 @@ async fn nodes(
                 if query.ip.is_some_and(|ip| !ips.contains(&ip.to_canonical())) {
                     return None;
                 }
+                let collection = r.metrics().and_then(|m| m.collection);
+                let usable = collection.is_none_or(CollectionStats::healthy);
+                let host = r.metrics().and_then(|m| m.host.as_ref()).filter(|_| usable);
                 Some(Summary {
+                    collection,
+                    disk_max_used_percent: host.and_then(|h| h.disk_max_used_percent),
+                    net_rx_bytes_per_sec: host.and_then(|h| h.net_rx_bytes_per_sec),
+                    net_tx_bytes_per_sec: host.and_then(|h| h.net_tx_bytes_per_sec),
                     node_ips: ips.to_vec(),
                     warning: r.metrics().map(|m| m.checks_warning),
                     needs_attention: Some(r.health().needs_attention()),
@@ -751,13 +788,16 @@ async fn nodes(
                     fatal: r.metrics().map(|m| m.fatal_targets),
                     cpu_percent: data
                         .and_then(|d| d.cpu_percent)
-                        .or_else(|| r.metrics()?.host.as_ref()?.cpu_percent),
+                        .or_else(|| host?.cpu_percent)
+                        .filter(|_| usable),
                     memory_used_bytes: data
                         .and_then(|d| d.memory_used_bytes)
-                        .or_else(|| r.metrics()?.host.as_ref()?.memory_used_bytes),
+                        .or_else(|| host?.memory_used_bytes)
+                        .filter(|_| usable),
                     memory_total_bytes: data
                         .and_then(|d| d.memory_total_bytes)
-                        .or_else(|| r.metrics()?.host.as_ref()?.memory_total_bytes),
+                        .or_else(|| host?.memory_total_bytes)
+                        .filter(|_| usable),
                 })
             })
             .collect(),
@@ -842,6 +882,8 @@ mod tests {
             "listen='0.0.0.0:9180'",
             "listen='0.0.0.0:9180'\nallow_non_loopback=true",
             "interval_secs=0",
+            "max_concurrent_polls=0",
+            "max_concurrent_polls=257",
             "node=[]",
             "[[nodes]]\nname='a'\nurl='http://example.org'",
             "[[nodes]]\nname='a'\nurl='https://example.org'",
@@ -850,6 +892,80 @@ mod tests {
         ] {
             assert!(Server::from_toml(invalid).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn pull_workers_share_a_concurrency_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let app = Router::new().route(
+            "/v1/overview",
+            axum::routing::get({
+                let peak = peak.clone();
+                move || {
+                    let (active, peak, tx) = (active.clone(), peak.clone(), tx.clone());
+                    async move {
+                        peak.fetch_max(active.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(40)).await;
+                        active.fetch_sub(1, Ordering::SeqCst);
+                        tx.send(()).await.unwrap();
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }
+            }),
+        );
+        let worker = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut config = String::from("max_concurrent_polls=2\n");
+        for i in 0..4 {
+            config.push_str(&format!("[[nodes]]\nname='n{i}'\nurl='http://{addr}'\n"));
+        }
+        let (_router, _workers) = Server::from_toml(&config).unwrap().start();
+        for _ in 0..4 {
+            tokio::time::timeout(Duration::from_secs(4), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(peak.load(Ordering::SeqCst), 2);
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn stale_data_is_online_but_not_a_new_host_sample() {
+        let server = Server::from_toml("max_concurrent_polls=3").unwrap();
+        assert_eq!(server.polls.available_permits(), 3);
+        let mut r = Reading::default();
+        for stale in [false, true, true, false] {
+            let previous = r.health();
+            r.pushed = Some(MetricsReport {
+                collection: Some(CollectionStats {
+                    stale,
+                    unavailable: false,
+                    age_ms: if stale { 3000 } else { 12 },
+                    duration_ms: 3,
+                    interval_ms: 1000,
+                }),
+                host: Some(crate::model::snapshot::HostMetrics {
+                    cpu_percent: Some(73.),
+                    ..Default::default()
+                }),
+                checks_critical: 0,
+                services_running: 1,
+                ..Default::default()
+            });
+            server.record("local", &mut r, previous);
+            assert_eq!(r.state(), "online");
+            assert_eq!(r.health().needs_attention(), stale);
+            let s = r.history.back().unwrap();
+            assert_eq!(s.host.is_none(), stale);
+            assert_eq!(s.cpu_percent.is_none(), stale);
+            assert_eq!(s.services.as_ref().unwrap().services_running, 1);
+        }
+        assert_eq!(server.events.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]
@@ -1000,6 +1116,7 @@ mod heartbeat_tests {
                     sampled_at: Some(t),
                     cpu_percent: Some(15.),
                     net_rx_bytes_per_sec: Some(22.),
+                    disk_max_used_percent: Some(73.),
                     ..Default::default()
                 }),
                 node_ips: vec!["2001:db8::12".parse().unwrap()],
@@ -1051,6 +1168,9 @@ mod heartbeat_tests {
         assert_eq!(samples.len(), 2);
         assert_eq!(samples[0].critical, 1);
         assert_eq!(list[0].cpu_percent, Some(15.));
+        assert_eq!(list[0].disk_max_used_percent, Some(73.));
+        assert_eq!(list[0].net_rx_bytes_per_sec, Some(22.));
+        assert_eq!(list[0].net_tx_bytes_per_sec, None);
         assert_eq!(samples[0].cpu_percent, Some(15.));
         let mut json = serde_json::to_value(&samples[0]).unwrap();
         let restored: Sample = serde_json::from_value(json.clone()).unwrap();

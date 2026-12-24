@@ -278,7 +278,17 @@ mod tests {
                     archive_id: None,
                     at: SystemTime::now(),
                     cpu_percent: None,
-                    host: None,
+                    collection: Some(crate::model::control::CollectionStats {
+                        interval_ms: 5000,
+                        duration_ms: 23,
+                        age_ms: 220,
+                        stale: false,
+                        unavailable: false,
+                    }),
+                    host: Some(crate::model::snapshot::HostMetrics {
+                        net_tx_errors_total: Some(n),
+                        ..Default::default()
+                    }),
                     services: None,
                     memory_used_bytes: None,
                     critical: n,
@@ -314,6 +324,8 @@ mod tests {
             .history(&node, "", true, None, HISTORY_CAP)
             .await
             .unwrap();
+        assert_eq!(saved[2].collection.unwrap().duration_ms, 23);
+        assert_eq!(saved[2].host.as_ref().unwrap().net_tx_errors_total, Some(2));
         assert_eq!(
             db.history(&node, "", true, None, 2)
                 .await
@@ -437,6 +449,7 @@ async fn unreachable_archive_fails_history_without_blocking_collection() {
             archive_id: None,
             at: SystemTime::now(),
             cpu_percent: Some(1.),
+            collection: None,
             host: None,
             services: None,
             memory_used_bytes: None,
