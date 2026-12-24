@@ -84,12 +84,15 @@
                 <option value="name">名称排序</option>
                 <option value="cpu">CPU 从高到低</option>
                 <option value="memory">内存从高到低</option>
+                <option value="disk">磁盘占用从高到低</option>
+                <option value="rx">接收速率从高到低</option>
+                <option value="tx">发送速率从高到低</option>
                 <option value="last">最近上报</option>
               </select>
             </div>
             <div class="line columns">
               <span>节点 / 分组</span><span>连接</span><span>健康状态</span><span>目标</span><span>CPU</span
-              ><span>内存</span><span>最近成功</span><span></span>
+              ><span>内存</span><span>磁盘</span><span>网络收 / 发</span><span>最近成功</span><span></span>
             </div>
             <div id="rows"></div>
             <footer id="pages"></footer>
@@ -120,9 +123,21 @@
       </div>
       <div id="context"></div>
       <nav id="tabs">
-        <button data-view="summary">概况</button><button data-view="targets">监控目标</button
+        <button data-view="summary">概况</button><button data-view="trends">趋势</button><button data-view="targets">监控目标</button
         ><button data-view="hardware">资源</button><button data-view="raw">原始数据</button>
       </nav>
+      <div class="tools detail-filter" id="trend-tools" hidden>
+        <select id="series" aria-label="指标分组">
+          <option value="host">主机资源</option><option value="io">磁盘与网络</option><option value="services">服务与告警</option><option value="all">全部指标</option>
+        </select>
+        <select id="window" aria-label="趋势时间范围">
+          <option value="0">整页记录</option><option value="300">最近 5 分钟</option><option value="900">最近 15 分钟</option><option value="3600">最近 1 小时</option>
+        </select>
+      </div>
+      <div class="tools detail-filter" id="target-tools" hidden>
+        <input id="target-query" type="search" placeholder="搜索目标或 PID" aria-label="搜索目标或 PID">
+        <select id="target-state" aria-label="筛选监控目标"><option value="all">全部目标</option><option value="issues">需关注</option><option value="supervise">托管</option><option value="attach">只监控</option><option value="check">独立检查</option></select>
+      </div>
       <div id="content"></div>
     </dialog>
     <dialog id="report" aria-labelledby="reportTitle">

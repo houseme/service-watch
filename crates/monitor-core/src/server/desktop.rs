@@ -424,6 +424,19 @@ fn details(data: &Data) -> Div {
         card = card.child(label(format!("连接异常 · {e}，以下为历史快照"), RED));
     }
     if let Some(report) = &detail.overview {
+        if let Some(sys) = &report.system {
+            card = card
+                .child(pair(
+                    "系统",
+                    format!(
+                        "{} {} · {}",
+                        sys.os,
+                        sys.os_version.as_deref().unwrap_or(""),
+                        sys.arch
+                    ),
+                ))
+                .child(pair("逻辑核心", sys.logical_cpus.to_string()));
+        }
         card = card
             .child(pair(
                 "Agent 版本",
@@ -446,6 +459,22 @@ fn details(data: &Data) -> Div {
         .map(|d| &d.metrics)
         .or(detail.pushed.as_ref())
     {
+        if let Some(stats) = m.collection {
+            if !stats.healthy() {
+                card = card.child(label(
+                    if stats.unavailable {
+                        "采集不可用"
+                    } else {
+                        "采样过期 · 上次快照"
+                    },
+                    RED,
+                ));
+            }
+            card = card.child(pair(
+                "采集耗时 / 样本年龄",
+                format!("{} ms / {} ms", stats.duration_ms, stats.age_ms),
+            ));
+        }
         if let Some(h) = &m.host {
             if detail.overview.is_none() {
                 card = card
@@ -812,7 +841,9 @@ impl Render for Dashboard {
                 let message = e.error.clone().unwrap_or_else(|| {
                     format!(
                         "{}退出 +{} · 启动失败 +{} · 待就绪 {} · 警告 {} · 严重 {} · 锁定 {}",
-                        if e.ready == Some(false) {
+                        if e.collection.is_some_and(|c| !c.healthy()) {
+                            "采集异常 · "
+                        } else if e.ready == Some(false) {
                             "Agent 未就绪 · "
                         } else {
                             ""
@@ -829,6 +860,7 @@ impl Render for Dashboard {
                     label(
                         message,
                         if e.error.is_some()
+                            || e.collection.is_some_and(|c| !c.healthy())
                             || e.ready == Some(false)
                             || e.warning.unwrap_or(0) > 0
                             || e.unexpected_exits > 0
