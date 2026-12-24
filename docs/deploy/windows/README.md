@@ -307,3 +307,65 @@ Select-String -Path C:\service-watch\data\agent.log -Pattern 'service child obse
 在 WinDbg 打开对应 DMP，载入该构建的 EXE、DLL 和匹配 PDB，执行 `.reload /f`、
 `!analyze -v`、`.ecxr`、`k`。按版本、故障模块、异常码、偏移和调用栈归类，
 将触发条件转为回归用例，发布后对照相同故障是否再次出现。
+
+## Private Bytes 高水位抓取和低峰回收
+
+用 [PrivateUsage](https://learn.microsoft.com/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex) 判断进程私有提交量的趋势，Working Set 只作驻留量参考。每个实例分别设置 Private Bytes 通知水位和全量转储水位，后者不低于前者。根据高峰业务量、进程位数、提交上限、同机其他实例和剩余空间定值。模板中的 4096/2048 MiB 仅为语法示例。
+
+### 1. 选择实例并生成检查
+
+用 Windows PowerShell 5.1 x64 在目标主机执行。先确认 Agent 正在托管根进程，目标和目录由实际部署决定。下方以部署包中的脚本为例。为两个实例分别运行，不要仅按 EXE 名全局查找。
+
+```powershell
+$guard = 'C:\service-watch\private-memory-guard.ps1'
+$gs = @{
+    Target = 'gs'
+    ImagePath = 'D:\server\GameServer201\GameServerD.exe'
+    AlertMiB = [int](Read-Host 'gs 飞书水位 MiB')
+    DumpMiB = [int](Read-Host 'gs dump 水位 MiB')
+}
+$sns = @{
+    Target = 'sns'
+    ImagePath = 'D:\server\GameServer\SnsServerD.exe'
+    AlertMiB = [int](Read-Host 'sns 飞书水位 MiB')
+    DumpMiB = [int](Read-Host 'sns dump 水位 MiB')
+}
+& $guard -Mode PrintCheck @gs
+& $guard -Mode PrintCheck @sns
+```
+
+若 SNS 现用 GameServerD.exe，只改上面的 SNS 映像路径为实际名称，再生成检查。不要为此重命名程序。把输出合并到现有 Agent TOML，已有同名检查时原位替换，保留原有服务命令、目录、TCP 检查及飞书凭据。先检查配置，升级到带 Private Bytes 功能的 Agent，在维护窗口生效。已运行新版时仅增改检查可热重载，修改 webhook 或采集参数需重启。
+
+```powershell
+C:\service-watch\monitor-agent.exe --check-config C:\service-watch\config.toml
+```
+
+`[alert]` 使用 `webhook_format = 'feishu'`、真实机器人地址及对应签名密钥。若有路由，确认 gs-private 和 sns-private 由飞书接收。达到阈值即失败，警告、升级、重通知、静默与恢复按原有告警配置执行。探针只取指定服务根进程或直接子进程中唯一同名的映像。多匹配、无法读取、跨平台缺测均跳过，不产生虚假恢复。独立检查不进入重启状态机。不要同时使用旧的 mem_threshold_mb 来做这项告警。
+
+### 2. 核对前置条件
+
+- 从 [Microsoft Sysinternals](https://learn.microsoft.com/sysinternals/downloads/procdump) 获取 ProcDump，默认路径为 `C:\service-watch\tools\procdump64.exe`。使用任务账户手动完成首次启动和许可确认。脚本会验证 Microsoft 签名。
+- 创建专用目录 `C:\service-watch\guard\gs` 和 `C:\service-watch\guard\sns`。脚本、工具、输出及父目录仅授予受信任的运维账户和 SYSTEM 所需权限。禁止普通用户写入或替换脚本和工具。全量 dump 可能含用户数据与密钥，限制读取、加密保管、限时销毁，不要上传到飞书。
+- 当前脚本固定访问本机 HTTP 回环 9170。若配置 Bearer，在受限目录 `C:\service-watch\guard\agent-token.txt` 写入一行 Agent 令牌，不放入任务参数。任务使用当前账户 S4U 最高权限，要求允许批处理登录、可访问目标进程及本地文件。不要使用网络盘、EFS 或需要交互的凭据。
+- 低峰重启会中断业务，确认游戏存盘、连接排空、依赖级联和重启宽限期。脚本不执行游戏业务存盘。先在测试实例验证 cmd 启动器退出时子进程也被回收。
+
+### 3. 预览、启用与停用
+
+```powershell
+& $guard -Mode Preview @gs
+& $guard -Mode Preview @sns
+# 核实预览和维护窗口后，按需分别注册
+& $guard -Mode Install @gs
+& $guard -Mode Install @sns
+Get-ScheduledTask -TaskName 'ServiceWatch-PrivateBytes-*' | Get-ScheduledTaskInfo
+```
+
+- 每分钟采样一次，按目标名、映像完整路径、根进程和业务进程 PID、启动时间及父子关系核实。每实例 history.jsonl 记录 Private Bytes 和操作结果，约 10 MiB 轮转一代。
+- 到达高水位执行 `procdump64.exe -ma PID 文件`。单个进程实例成功抓取一次，尝试间隔至少 30 分钟。每实例目录最多 3 份 dmp（含未完成文件），磁盘可用空间至少为当前 Private Bytes 的两倍加 5 GiB。实际全量文件可能更大。空间或数量不满足时记录跳过，不自动删除证据。定期检查并安全归档。抓取可能暂停进程。
+- 每天当地时间 **04:30 至 04:35 之前**执行一次回收，与当天是否超限无关。只处理已运行至少 15 分钟、处于 Running 状态的托管实例。先抓取再复核时间和身份，超出窗口不补重启。经 Agent 的 `POST /v1/restart/{target}` 排队，最长 90 秒核对新身份和 Running。202 仅表示入队。请求前写入日期标记，失败或结果不确定时当天不自动重发，人工检查日志。两个任务默认同一时间，如不能同时重启，单独给 SNS 指定经批准的 `-RecycleAt`。
+- 调整参数时先 Remove 再 Install。停用不会删除转储或趋势，也不会移除 Agent 的飞书检查。
+
+```powershell
+& $guard -Mode Remove -Target gs
+& $guard -Mode Remove -Target sns
+```

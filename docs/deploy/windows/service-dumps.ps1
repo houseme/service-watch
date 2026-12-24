@@ -7,7 +7,7 @@ param(
     [string]$Folder = 'C:\service-watch\dumps',
     [ValidateRange(1, 720)][int]$Hours = 24,
     [string[]]$Images = @('AccountServerD.exe','CenterServerD.exe','DBAgentD.exe',
-                          'GameServerD.exe','GatewayD.exe','LoginServerD.exe')
+                          'GameServerD.exe','SnsServerD.exe','GatewayD.exe','LoginServerD.exe')
 )
 $ErrorActionPreference = 'Stop'
 foreach ($image in $Images) {

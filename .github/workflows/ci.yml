@@ -97,6 +97,10 @@ jobs:
           docker logs "$id"
           exit 1
       - if: runner.os == 'Windows'
+        name: Validate Private Bytes guard scheduling and profiles
+        shell: powershell
+        run: ./scripts/test-private-memory-guard.ps1
+      - if: runner.os == 'Windows'
         # windows-service = agent 自身 SCM 形态 (F15);monitor-core/scm-target
         # = 原生 Windows Service 目标恢复 (RealScmOps 高层 API)。
         run: cargo test --locked -p monitor-agent --features windows-service,collect-deep-hardware,monitor-core/scm-target

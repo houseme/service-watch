@@ -50,7 +50,7 @@ try {
                 'monitor-agent' {
                     Copy-Item config/config.example.toml,config/agent.observe.toml,docs/DIAGNOSTICS.md $dir
                     if ($windows) {
-                        Copy-Item docs/deploy/windows/install-service.ps1,config/windows.server.example.toml $dir
+                        Copy-Item docs/deploy/windows/install-service.ps1,docs/deploy/windows/private-memory-guard.ps1,docs/deploy/windows/service-dumps.ps1,config/windows.server.example.toml $dir
                     }
                 }
                 'monitor-server' {

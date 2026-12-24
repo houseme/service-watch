@@ -5,6 +5,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/); versioning: 0.x
 
 ## [Unreleased]
 
+- Windows 新增 Private Bytes 独立进程告警、按实例的 ProcDump 全量转储和 04:30 回收任务脚本。
+
+- 服务与只监控进程新增 RSS 峰值、窗口变化和可选高位取证。Windows 启动器与直接子进程分开记录。
+
 - Agent 增加只读登录页、采集时效、主机环境、文件系统、网卡包数和错误数、进程虚拟内存与 I/O。匹配的退出前快照保留进程资源信息。
 - Server 限制并发拉取，记录采集异常与恢复，新增资源排序、分组趋势及目标筛选。Agent 图表使用精简历史响应。
 - 新增跨平台诊断配置、部署说明及 Docker 双界面模式。Docker Agent 默认在已有数据卷写入轮转指标历史。

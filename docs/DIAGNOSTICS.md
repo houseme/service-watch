@@ -49,3 +49,33 @@ cargo build --locked --release -p monitor-agent --features server,collect-deep-h
 本地 JSONL 文件按现有 10 MiB 软阈值轮转并保留上一代，保留时间取决于评估频率和每行大小。重启后历史接口从空环重新积累，JSONL 继续追加。系统信息可能揭示基础设施细节，导出排障材料前请检查并脱敏。
 
 Server 顶层 `max_concurrent_polls` 默认为 32，范围 1 至 256。仅限制同时发出的拉取请求。持续超时的节点会占用名额，其他节点可能排队超过一个轮询周期。结合实际节点数、超时和最近成功时间调整。配置变更后重启 Server。推送心跳过期检测独立运行。
+
+## 被监控 Server 内存异常
+
+**Windows 首选 Private Bytes。** 在 Agent 和 Fleet 中查看每个业务进程的当前值、观测峰值与窗口增量。Working Set 只反映当前驻留页，可能随系统压力缩小。Private Bytes 表示该进程的私有提交量。持续增长是调查线索，不能单独证明泄漏。Windows 的进程字段为 `resources.private_bytes`，Prometheus 导出 `service_watch_process_private_bytes`。非 Windows 不用虚拟地址空间或 RSS 替代。旧 RSS 诊断仍可选，仅用于驻留量排查。
+
+Windows 部署包附带 `private-memory-guard.ps1`。按目标运行 PrintCheck 生成独立飞书检查，Preview 验证后再 Install。默认每天当地时间 04:30 请求 Agent 回收。Dump、凭据和趋势文件均应置于受限本地目录，详见 Windows 部署指南。
+
+先在 Agent 的监控目标或 Fleet 的「监控目标」中按名称或 PID 搜索。对比同一 PID **和启动时间**下的当前 RSS、连续观测峰值和最近 12 个有效样本的变化量。窗口长度显示实际经过的秒数。峰值从首次观测开始，进程换代、观测中断或 Agent 重启后可能重新开始。主机内存占用不能直接归因于某个进程。
+
+### 开启按服务取证
+
+在 Agent TOML 里添加以下独立表。键必须是已有的进程型 `[[service]]` 或 `[[watch]]` 的完整名称。数值仅演示语法，先按正常业务负载、批处理峰值和同机内存预算确定每个服务的阈值。修改后先做 `--check-config`，在维护窗口重启 Agent。热重载不会应用 collect 参数。
+
+```toml
+[collect.memory_threshold_mib]
+gs = 4096
+sns = 2048
+```
+
+- Windows 使用 `cmd.exe /c start /wait` 时，启动器和可见的直接子进程分别比较同一服务阈值。按 `evidence.process.identity` 核实真正越线的进程，`evidence.root` 是被监控的根进程。不合计父子 RSS，不递归识别孙进程。原生 SCM 目标没有进程身份，不能用此配置。
+- 未设置阈值时仍有当前值、峰值和窗口变化，默认不写内存事件。设置后按字节比较，1 MiB = 1,048,576 字节。首次观测已超限同样留证。该功能不改变健康检查结果、不直接发送 Webhook、不触发杀进程或重启。已有的 `[[check]] kind = "process"` 中 `mem_threshold_mb` 仍按原健康检查和恢复策略运行。
+- `type=memory` 的 `phase` 为 `high`（首次超过阈值）、`growth`（较上次高位事件再增长至少 25%）、`recovered`（回落至阈值的 90% 或以下）。在 90% 到 100% 之间保持先前状态，减少边界抖动。进程退出或采集缺失不代表回落。采样间隔内的短峰可能漏采。
+- `evidence.samples` 是含触发点在内至多 12 个样本，记录时间、RSS、CPU、虚拟内存和系统提供的进程累计 I/O。`evidence.host` 是当时的主机资源摘要。事件走现有非阻塞 journal 队列和轮转，队列满时可能丢失。周期性指标与 Fleet 历史中的 `memory_high_processes` 只记录高位进程计数，不包含完整证据。只推送的节点需到 Agent 查询证据。
+
+```sh
+monitorctl journal --target gs --type memory --tail 30 --json
+monitorctl status --json
+```
+
+比较相同进程身份下的多组高位记录，结合业务量、退出时间、主机可用内存和 Swap 判断。负载回落后 RSS 不降可能来自分配器保留页面、缓存或仍被引用的对象。虚拟内存变大也不一定增加驻留量。单凭这些记录不能确认泄漏。继续排查时应对照业务分配统计及受控的堆分析。此功能不自动生成内存转储，也不采集进程命令行或环境变量。

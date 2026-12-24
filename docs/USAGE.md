@@ -123,6 +123,8 @@ timeout = "5s"
 
 ## 5. Checks, services, watches / 检查、监管与 attach 目标
 
+Windows 内存泄漏趋势请看 Private Bytes。配置 `kind = "process"`、`process = "gs"`、`image = "GameServerD.exe"` 和 `private_bytes_threshold_mib`，只触发通知，不驱动服务重启。该模式独立于旧的 RSS 检查，不能混用 CPU/RSS 阈值。完整步骤见 [Windows 高水位抓取和低峰回收](deploy/windows/README.md#private-bytes-高水位抓取和低峰回收)。
+
 **EN** — three target kinds:
 
 - `[[check]]` — monitoring + alerting only. `kind = http`(with `url`, `expected_status` default `200-299`) / `tcp`(with `addr`) / `process`(thresholds on CPU/mem of a named or `pid:NNNN` process). Constraint: `interval > timeout` (enforced).
@@ -175,7 +177,7 @@ timeout = "5s"
 | `GET /` | Read-only HTML status page (JS polls `/status` + `/metrics` every 2s) |
 | `[metrics]` push | With `enabled = true` + `url`: POST the MetricsReport JSON every `interval` — single attempt, no retry, a failure is overwritten next round, consecutive-failure edges write a journal audit |
 
-Journal events land in `{data_dir}/journal.jsonl` (append-only JSONL): `restart`, `fatal`, `reset`, `reset_targets`, `process_identity`, `spawn_intent`, `spawn_outcome`, `incident`(alert/escalate/flap/resolve), `audit`.
+Journal events land in `{data_dir}/journal.jsonl` (append-only JSONL): `restart`, `fatal`, `reset`, `reset_targets`, `process_identity`, `spawn_intent`, `spawn_outcome`, `incident`(alert/escalate/flap/resolve), `memory` (RSS evidence), `audit`.
 
 **中文**:
 
@@ -189,7 +191,7 @@ Journal events land in `{data_dir}/journal.jsonl` (append-only JSONL): `restart`
 | `GET /` | 只读 HTML 状态页 (页内 JS 每 2s 轮询 `/status` + `/metrics`) |
 | `[metrics]` 推送 | `enabled = true` 且配置 `url` 后按 `interval` 周期 POST MetricsReport JSON——单次尝试无重试，失败下轮覆盖，连败边沿写 journal 审计 |
 
-journal 事件写入 `{data_dir}/journal.jsonl`(append-only JSONL):`restart`、`fatal`、`reset`、`reset_targets`、`process_identity`、`spawn_intent`、`spawn_outcome`、`incident`(alert/escalate/flap/resolve)、`audit`。
+journal 事件写入 `{data_dir}/journal.jsonl`(append-only JSONL):`restart`、`fatal`、`reset`、`reset_targets`、`process_identity`、`spawn_intent`、`spawn_outcome`、`incident`(alert/escalate/flap/resolve)、`memory`（[RSS 异常诊断](DIAGNOSTICS.md#被监控-server-内存异常)）、`audit`。
 
 ---
 
