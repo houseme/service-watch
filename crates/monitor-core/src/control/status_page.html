@@ -257,7 +257,7 @@
   <table>
     <thead>
       <tr>
-        <th>目标 / 模式</th><th>健康</th><th>恢复进度</th><th class="num">自动重启</th><th>进程 · PID</th><th>CPU</th><th>RSS</th><th>虚拟内存</th><th>累计读 / 写</th><th>进程状态</th><th>运行时长</th><th>启动时间</th>
+        <th>目标 / 模式</th><th>健康</th><th>恢复进度</th><th class="num">自动重启</th><th>进程 · PID</th><th>CPU</th><th>RSS</th><th>Private Bytes / 虚拟内存</th><th>累计读 / 写</th><th>进程状态</th><th>运行时长</th><th>启动时间</th>
       </tr>
     </thead>
     <tbody id="target-rows">
@@ -365,7 +365,7 @@
     return column(function (p) { return (p.name || "process") + " · " + p.identity.pid; })
       + column(function (p) { return p.cpu_usage_percent == null ? null : p.cpu_usage_percent.toFixed(1) + "%"; })
       + column(function (p) { return p.memory_bytes == null ? null : (p.memory_bytes / 1048576).toFixed(1) + " MiB"; })
-      + column(p => size(p.resources?.virtual_memory_bytes))
+      + column(p => size(p.resources?.private_bytes ?? p.resources?.virtual_memory_bytes))
       + column(p => size(p.resources?.read_bytes_total) + " / " + size(p.resources?.written_bytes_total))
       + column(function (p) { return p.status; })
       + column(function (p) { return p.uptime_secs == null ? null : formatUptime(p.uptime_secs); })
@@ -412,15 +412,16 @@
     var modes = {supervise:"托管", attach:"只监控", check:"独立检查"};
     var states = {running:"运行中", starting:"启动验证", suspect:"待确认", recovering:"恢复中",
       restarting:"重新拉起", forcekill:"强制停止", crashloop:"反复退出或启动失败", fatal:"已锁定"};
+    const high = t => t.memory?.some(p => p.high);
     var rank = t => t.recovery === "fatal" ? 0 : t.health === "critical" ? 1 :
-      t.health === "warning" ? 2 : t.recovery === "starting" ? 3 : 4;
+      t.health === "warning" || high(t) ? 2 : t.recovery === "starting" ? 3 : 4;
     targets.sort((a,b) => rank(a) - rank(b));
     renderExits(targets);
     const scope = el("scope").value, query = el("query").value.trim().toLowerCase();
     const count = targets.length;
     targets = targets.filter(t => (scope === "all" || (scope === "issues" ?
       rank(t) < 4 || (t.recovery && t.recovery !== "running") : t.mode === scope)) &&
-      [t.name, t.identity?.pid, ...t.checks].some(v => String(v ?? "").toLowerCase().includes(query)));
+      [t.name, t.identity?.pid, ...t.checks, ...(t.memory || []).flatMap(p => [p.name, p.identity.pid])].some(v => String(v ?? "").toLowerCase().includes(query)));
     el("target-count").textContent = targets.length + " / " + count + " · 异常优先";
     var rows = targets.length ? "" : '<tr><td colspan="12" class="empty">' +
       (count ? "没有匹配的监控目标" : "暂无监控目标") + "</td></tr>";
@@ -430,7 +431,7 @@
       if (!fatal && s?.waiting_for_dependencies) phase = "等待依赖";
       else if (!fatal && s?.stopping && t.recovery !== "forcekill")
         phase = ({manual:"手动重启", dependency:"依赖重启", recovery:"故障恢复"}[s.stopping] || "停止中") + " · 等待退出";
-      var note = [s?.spawn_error, fatal && "核查后 reset", s?.retry_in_ms != null && s.retry_in_ms + " ms 后重试"].filter(Boolean).join(" · ");
+      var note = [high(t) && "RSS 高位", s?.spawn_error, fatal && "核查后 reset", s?.retry_in_ms != null && s.retry_in_ms + " ms 后重试"].filter(Boolean).join(" · ");
       rows += '<tr' + (fatal ? ' class="row-fatal"' : "") + ">"
         + "<td><strong>" + escapeHtml(t.name) + '</strong><span class="detail">' + escapeHtml(modes[t.mode] || t.mode) + "</span></td>"
         + '<td><span class="badge badge-' + healthClass(t.health) + '">' + escapeHtml(levels[t.health] || t.health) + "</span></td>"
@@ -438,6 +439,17 @@
         + '<span class="detail">' + escapeHtml(note) + '</span></td>'
         + '<td class="num">' + (t.recovery ? num(t.restarts_in_window) + (s ? " / " + (num(s.restart_limit) || "∞") : "") : "—") + "</td>"
         + processCells(t.identity, processes, s) + "</tr>";
+      for (const p of t.memory || []) {
+        const usePrivate = p.private_bytes != null;
+        const diff = usePrivate ? p.private_bytes - p.private_baseline_bytes : p.rss_bytes - p.baseline_bytes;
+        const delta = p.window_ms && (!usePrivate || p.private_baseline_bytes != null) ? " · " + Math.round(p.window_ms/1000) + " 秒变化 " +
+          (diff < 0 ? "−" : "+") + size(Math.abs(diff)) : "";
+        const limit = p.threshold_bytes == null ? "" : " · RSS 阈值 " + size(p.threshold_bytes);
+        const text = (p.name || "进程") + " · PID " + p.identity.pid +
+          (usePrivate ? " · Private Bytes " + size(p.private_bytes) : " · RSS " + size(p.rss_bytes)) +
+          " · 观测峰值 " + size(usePrivate ? p.private_peak_bytes : p.peak_bytes) + delta + limit + (p.high ? " · RSS 高位" : "");
+        rows += '<tr><td colspan="12" class="' + (p.high ? "problem" : "dim") + '">' + escapeHtml(text) + "</td></tr>";
+      }
     }
     el("target-rows").innerHTML = rows;
   }

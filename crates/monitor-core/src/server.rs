@@ -125,6 +125,7 @@ struct Reading {
 }
 #[derive(Serialize, Deserialize, Clone)]
 struct ServiceCounts {
+    memory_high_processes: Option<u64>,
     services_total: u64,
     services_running: u64,
     services_pending: u64,
@@ -155,6 +156,7 @@ struct Event<T = &'static str> {
     at: SystemTime,
     error: Option<T>,
     ready: Option<bool>,
+    memory_high_processes: Option<u64>,
     warning: Option<u64>,
     critical: Option<u64>,
     fatal: Option<u64>,
@@ -169,6 +171,7 @@ struct Health {
     collection: Option<CollectionStats>,
     error: Option<&'static str>,
     ready: Option<bool>,
+    memory_high_processes: Option<u64>,
     warning: Option<u64>,
     critical: Option<u64>,
     fatal: Option<u64>,
@@ -181,10 +184,16 @@ impl Health {
         self.error.is_none()
             && (self.collection.is_some_and(|c| !c.healthy())
                 || self.ready == Some(false)
-                || [self.warning, self.critical, self.fatal, self.pending]
-                    .into_iter()
-                    .flatten()
-                    .any(|n| n > 0))
+                || [
+                    self.memory_high_processes,
+                    self.warning,
+                    self.critical,
+                    self.fatal,
+                    self.pending,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|n| n > 0))
     }
 }
 
@@ -213,6 +222,7 @@ impl Reading {
                 .as_ref()
                 .filter(|_| self.error.is_none())
                 .map(|d| d.status.ready),
+            memory_high_processes: m.map(|m| m.memory_high_processes),
             warning: m.map(|v| v.checks_warning),
             critical: m.map(|v| v.checks_critical),
             fatal: m.map(|v| v.fatal_targets),
@@ -229,6 +239,7 @@ struct Summary<T = &'static str> {
     node_ips: Vec<IpAddr>,
     services_pending: Option<u64>,
     unexpected_exits_total: Option<u64>,
+    memory_high_processes: Option<u64>,
     warning: Option<u64>,
     needs_attention: Option<bool>,
     managed: bool,
@@ -504,6 +515,7 @@ impl Server {
         if state(previous.collection) != state(current.collection)
             || previous.error != current.error
             || previous.ready != current.ready
+            || previous.memory_high_processes != current.memory_high_processes
             || previous.warning != current.warning
             || previous.critical != current.critical
             || previous.fatal != current.fatal
@@ -525,6 +537,7 @@ impl Server {
                 events.pop_front();
             }
             events.push_back(Arc::new(Event {
+                memory_high_processes: current.memory_high_processes,
                 collection: current.collection,
                 node: name.into(),
                 at,
@@ -548,6 +561,7 @@ impl Server {
         let sample = Sample {
             collection: m.collection,
             services: Some(ServiceCounts {
+                memory_high_processes: Some(m.memory_high_processes),
                 services_total: m.services_total,
                 services_running: m.services_running,
                 services_pending: m.services_pending,
@@ -767,6 +781,7 @@ async fn nodes(
                     net_rx_bytes_per_sec: host.and_then(|h| h.net_rx_bytes_per_sec),
                     net_tx_bytes_per_sec: host.and_then(|h| h.net_tx_bytes_per_sec),
                     node_ips: ips.to_vec(),
+                    memory_high_processes: r.metrics().map(|m| m.memory_high_processes),
                     warning: r.metrics().map(|m| m.checks_warning),
                     needs_attention: Some(r.health().needs_attention()),
                     services_pending: r.metrics().map(|m| m.services_pending),

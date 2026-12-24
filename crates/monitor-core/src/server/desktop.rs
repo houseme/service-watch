@@ -459,6 +459,12 @@ fn details(data: &Data) -> Div {
         .map(|d| &d.metrics)
         .or(detail.pushed.as_ref())
     {
+        if m.memory_high_processes > 0 {
+            card = card.child(label(
+                format!("RSS 高位进程 {}", m.memory_high_processes),
+                RED,
+            ));
+        }
         if let Some(stats) = m.collection {
             if !stats.healthy() {
                 card = card.child(label(
@@ -841,7 +847,9 @@ impl Render for Dashboard {
                 let message = e.error.clone().unwrap_or_else(|| {
                     format!(
                         "{}退出 +{} · 启动失败 +{} · 待就绪 {} · 警告 {} · 严重 {} · 锁定 {}",
-                        if e.collection.is_some_and(|c| !c.healthy()) {
+                        if e.memory_high_processes.unwrap_or(0) > 0 {
+                            "RSS 高位 · "
+                        } else if e.collection.is_some_and(|c| !c.healthy()) {
                             "采集异常 · "
                         } else if e.ready == Some(false) {
                             "Agent 未就绪 · "
@@ -860,6 +868,7 @@ impl Render for Dashboard {
                     label(
                         message,
                         if e.error.is_some()
+                            || e.memory_high_processes.unwrap_or(0) > 0
                             || e.collection.is_some_and(|c| !c.healthy())
                             || e.ready == Some(false)
                             || e.warning.unwrap_or(0) > 0

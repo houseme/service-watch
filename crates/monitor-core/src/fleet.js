@@ -233,6 +233,7 @@ function row(n) {
     health.classList.add(n.critical || n.fatal ? 'critical' : 'pending');
     health.textContent = [
       collectionIssue(n.collection),
+      n.memory_high_processes ? 'RSS 高位 ' + n.memory_high_processes : '',
       n.ready === false ? '未就绪' : '',
       n.warning ? '警告 ' + n.warning : '',
       n.critical ? '严重 ' + n.critical : '',
@@ -267,7 +268,7 @@ function row(n) {
   return line;
 }
 function eventProblem(e) {
-  return e.error || collectionIssue(e.collection) || e.ready === false || e.warning || e.critical || e.fatal || e.services_pending || e.unexpected_exits || e.spawn_failures;
+  return e.error || e.memory_high_processes || collectionIssue(e.collection) || e.ready === false || e.warning || e.critical || e.fatal || e.services_pending || e.unexpected_exits || e.spawn_failures;
 }
 function eventRow(e) {
   const problem = eventProblem(e);
@@ -279,7 +280,7 @@ function eventRow(e) {
       e.error
         ? errors[e.error] || e.error
         : problem
-          ? [collectionIssue(e.collection), e.ready === false && 'Agent 未就绪', e.warning && '警告 ' + e.warning,
+          ? [collectionIssue(e.collection), e.memory_high_processes && 'RSS 高位 ' + e.memory_high_processes, e.ready === false && 'Agent 未就绪', e.warning && '警告 ' + e.warning,
              e.unexpected_exits && '新增意外退出 ' + e.unexpected_exits,
              e.spawn_failures && '新增启动失败 ' + e.spawn_failures,
              e.services_pending && '待就绪 ' + e.services_pending, e.critical && '严重 ' + e.critical,
@@ -493,7 +494,8 @@ function renderDetail() {
     panel.append(empty('nodes', '暂无可用快照', '等待节点首次成功采集。'));
     return;
   }
-  const attention = t => t.health !== 'ok' || (t.recovery && t.recovery !== 'running');
+  const high = t => t.memory?.some(p => p.high);
+  const attention = t => high(t) || t.health !== 'ok' || (t.recovery && t.recovery !== 'running');
   const c = m.collection;
   if (collectionIssue(c) && view !== 'trends')
     panel.append(el('div', collectionIssue(c) + ' · 资源和进程数据仅代表上次采样', 'attention'));
@@ -518,7 +520,7 @@ function renderDetail() {
       const box = el('div', null, 'attention');
       box.append(el('strong', '需关注的目标 · ' + issues.length));
       for (const t of issues.slice(0, 3))
-        box.append(pair(t.name, [t.health === 'critical' ? '严重' : t.health === 'warning' ? '警告' : '',
+        box.append(pair(t.name, [high(t) && 'RSS 高位', t.health === 'critical' ? '严重' : t.health === 'warning' ? '警告' : '',
           recoveryLabel(t), t.service?.spawn_error].filter(Boolean).join(' · ')));
       box.append(button('查看目标详情', () => {
         $('#target-query').value = '';
@@ -534,6 +536,7 @@ function renderDetail() {
       pair('Agent 运行时间', m.uptime_secs == null ? '—' : m.uptime_secs + ' 秒'),
       pair('采样时间', date(d?.sampled_at || m.last_collect_at)),
       pair('监控目标', m.targets_total),
+      pair('RSS 高位进程', m.memory_high_processes),
       pair('服务存活', m.services_running + ' / ' + m.services_total),
       pair('待就绪 / 已锁定', (m.services_pending ?? '—') + ' / ' + m.fatal_targets),
       pair(
@@ -597,6 +600,7 @@ function renderDetail() {
       for (const [category, field, label, fmt, color] of [
         ['services', 'critical', '严重检查数', String, '#c44a39'],
         ['services', 'fatal', '锁定服务', String, '#c44a39'],
+        ['services','memory_high_processes','RSS 高位进程',String,'#c44a39'],
         ['services', 'services_running', '存活服务', String, '#087b71'],
         ['services', 'services_total', '服务总数', String, '#4d78c6'],
         ['services', 'services_pending', '待就绪', String, '#a25d16'],
@@ -632,7 +636,7 @@ function renderDetail() {
     const processes = new Map(d.processes.map(p => [p.identity.pid, p]));
     const query = $('#target-query').value.trim().toLowerCase(), scope = $('#target-state').value;
     const filtered = targets.filter(t => (scope === 'all' || (scope === 'issues' ? attention(t) : t.mode === scope)) &&
-      [t.name, t.identity?.pid, ...t.checks].some(v => String(v ?? '').toLowerCase().includes(query)));
+      [t.name, t.identity?.pid, ...t.checks, ...(t.memory || []).flatMap(p => [p.name, p.identity.pid])].some(v => String(v ?? '').toLowerCase().includes(query)));
     if (targets.length && !filtered.length) panel.append(el('small','没有匹配的监控目标'));
     for (const t of filtered) {
       const card = el('div', null, 'target');
@@ -643,13 +647,25 @@ function renderDetail() {
         pair('健康状态', levels[t.health]),
         pair('检查项', t.checks.join('、') || '—'),
       );
+      for (const p of t.memory || []) {
+        const usePrivate = p.private_bytes != null;
+        const diff = usePrivate ? p.private_bytes - p.private_baseline_bytes : p.rss_bytes - p.baseline_bytes;
+        const delta = p.window_ms && (!usePrivate || p.private_baseline_bytes != null) ? ' · ' + Math.round(p.window_ms/1000) + ' 秒变化 ' +
+          (diff < 0 ? '−' : '+') + bytes(Math.abs(diff)) : '';
+        const limit = p.threshold_bytes == null ? '' : ' · RSS 阈值 ' + bytes(p.threshold_bytes);
+        const row = pair((p.name || '进程') + ' · PID ' + p.identity.pid,
+          (p.high ? 'RSS 高位 · ' : '') + (usePrivate ? 'Private Bytes ' + bytes(p.private_bytes) : 'RSS ' + bytes(p.rss_bytes)) +
+          ' · 峰值 ' + bytes(usePrivate ? p.private_peak_bytes : p.peak_bytes) + delta + limit);
+        if (p.high) row.classList.add('critical');
+        card.append(row);
+      }
       if (t.identity) {
         card.append(pair('当前 PID', t.identity.pid));
         const p = processes.get(t.identity.pid);
         // Same two-second clock tolerance as the agent's identity check.
         if (p && t.identity.start_time > 0 && p.identity.start_time > 0 &&
             Math.abs(p.identity.start_time - t.identity.start_time) <= 2) {
-          if (p.resources) card.append(pair('虚拟内存', bytes(p.resources.virtual_memory_bytes)),
+          if (p.resources) card.append(pair(p.resources.private_bytes != null ? 'Private Bytes' : '虚拟内存', bytes(p.resources.private_bytes ?? p.resources.virtual_memory_bytes)),
             pair('累计读 / 写', bytes(p.resources.read_bytes_total) + ' / ' + bytes(p.resources.written_bytes_total)));
           card.append(pair('进程 CPU / RSS', pct(p.cpu_usage_percent) + ' / ' + bytes(p.memory_bytes)),
             pair('进程运行时间', p.uptime_secs == null ? '—' : p.uptime_secs + ' 秒'));
