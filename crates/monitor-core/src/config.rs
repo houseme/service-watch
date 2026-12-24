@@ -506,6 +506,11 @@ pub enum CheckKindCfg {
         cpu_threshold: Option<f32>,
         #[serde(default)]
         mem_threshold_mb: Option<u64>,
+        /// Windows private commit, alert only. Requires an exact service and image.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        private_bytes_threshold_mib: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        image: Option<String>,
     },
 }
 
@@ -821,7 +826,39 @@ impl Config {
                     process,
                     cpu_threshold,
                     mem_threshold_mb,
+                    private_bytes_threshold_mib,
+                    image,
                 } => {
+                    if let Some(limit) = private_bytes_threshold_mib {
+                        if *limit == 0
+                            || limit.checked_mul(1048576).is_none()
+                            || cpu_threshold.is_some()
+                            || mem_threshold_mb.is_some()
+                            || !self
+                                .services
+                                .iter()
+                                .any(|s| s.name == *process && s.windows_service.is_none())
+                            || image
+                                .as_deref()
+                                .is_none_or(|v| v.trim().is_empty() || v.contains(['/', '\\']))
+                        {
+                            say(
+                                &mut errs,
+                                format!(
+                                    "check {:?}: private_bytes_threshold_mib requires a positive MiB limit, exact service and image basename, without CPU/RSS thresholds",
+                                    c.name
+                                ),
+                            );
+                        }
+                    } else if image.is_some() {
+                        say(
+                            &mut errs,
+                            format!(
+                                "check {:?}: image requires private_bytes_threshold_mib",
+                                c.name
+                            ),
+                        );
+                    }
                     if process.trim().is_empty() {
                         say(&mut errs, format!("check {:?}: process is blank", c.name));
                     }
@@ -833,7 +870,10 @@ impl Config {
                             format!("check {:?}: process pid must be a positive u32", c.name),
                         );
                     }
-                    if cpu_threshold.is_none() && mem_threshold_mb.is_none() {
+                    if cpu_threshold.is_none()
+                        && mem_threshold_mb.is_none()
+                        && private_bytes_threshold_mib.is_none()
+                    {
                         say(
                             &mut errs,
                             format!(

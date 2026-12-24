@@ -83,6 +83,12 @@ pub async fn execute(check: &CheckCfg, ctx: ProbeCtx<'_>) -> ProbeResult {
             }
         }
         CheckKindCfg::Process {
+            private_bytes_threshold_mib: Some(limit),
+            image: Some(image),
+            process,
+            ..
+        } => private_commit(process, image, *limit, ctx),
+        CheckKindCfg::Process {
             cpu_threshold,
             mem_threshold_mb,
             ..
@@ -187,5 +193,46 @@ fn run_process_check(
     }
     ProbeResult::Ok {
         observed: Some("within thresholds".into()),
+    }
+}
+
+fn private_commit(service: &str, image: &str, limit: u64, ctx: ProbeCtx<'_>) -> ProbeResult {
+    let unavailable = || ProbeResult::Unavailable {
+        reason: format!("{service}: no unique {image} Private Bytes observation"),
+    };
+    let Some(root) = ctx.process_snapshot else {
+        return unavailable();
+    };
+    if ctx.expected_identity != Some(&root.identity) || root.identity.start_time == 0 {
+        return unavailable();
+    }
+    let mut matches = std::iter::once(root).chain(&root.children).filter(|p| {
+        p.name
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case(image))
+    });
+    let Some(p) = matches.next() else {
+        return unavailable();
+    };
+    if matches.next().is_some() || p.identity.start_time == 0 {
+        return unavailable();
+    }
+    let Some(bytes) = p.resources.and_then(|r| r.private_bytes) else {
+        return unavailable();
+    };
+    let observed = format!(
+        "{service} {image} PID {} Private Bytes {:.2} MiB ({bytes} bytes), limit {limit} MiB",
+        p.identity.pid.0,
+        bytes as f64 / 1048576.
+    );
+    if bytes >= limit.saturating_mul(1048576) {
+        ProbeResult::Fail {
+            reason: observed,
+            observed: None,
+        }
+    } else {
+        ProbeResult::Ok {
+            observed: Some(observed),
+        }
     }
 }

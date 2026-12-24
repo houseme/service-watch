@@ -1018,6 +1018,17 @@ impl Scheduler {
             }
             let check_cfg = self.checks[idx].cfg.clone();
             let resolved = match &check_cfg.kind {
+                CheckKindCfg::Process {
+                    process,
+                    private_bytes_threshold_mib: Some(_),
+                    ..
+                } => {
+                    let mut out = ResolvedProbe::default();
+                    if let Some(id) = h.pm.identity(process) {
+                        adopt_observed(&mut out, &snap, id);
+                    }
+                    out
+                }
                 CheckKindCfg::Process { process, .. } => {
                     self.resolve_process_target(process, &snap, h)
                 }
@@ -3125,7 +3136,12 @@ impl Scheduler {
         // check → service(process 检查按名称尾匹配)。
         for c in &mut self.checks {
             c.bound_service = match &c.cfg.kind {
-                CheckKindCfg::Process { process, .. } => self
+                // Private commit warnings are standalone. Never feed service recovery.
+                CheckKindCfg::Process {
+                    process,
+                    private_bytes_threshold_mib: None,
+                    ..
+                } => self
                     .svcs
                     .iter()
                     .position(|s| target_name_matches(&s.cfg.name, process)),
@@ -3149,7 +3165,12 @@ impl Scheduler {
                 c.bound_watch = None;
                 continue;
             }
-            let CheckKindCfg::Process { process, .. } = &c.cfg.kind else {
+            let CheckKindCfg::Process {
+                process,
+                private_bytes_threshold_mib: None,
+                ..
+            } = &c.cfg.kind
+            else {
                 c.bound_watch = None;
                 continue;
             };
@@ -4623,6 +4644,85 @@ mod tests {
         assert_eq!(metrics.borrow().memory_high_processes, 0);
         tokio::task::yield_now().await;
         assert!(events.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn private_commit_alert_is_not_a_restart_check() {
+        let cfg = Config::from_toml_str(
+            r#"
+            [[service]]
+            name="gs"
+            command="cmd.exe"
+            [[check]]
+            name="gs-private"
+            kind="process"
+            process="gs"
+            image="GameServerD.exe"
+            private_bytes_threshold_mib=16
+        "#,
+        )
+        .unwrap();
+        let mut sched = Scheduler::build(&cfg);
+        assert!(sched.checks[0].bound_service.is_none());
+        assert!(sched.svcs[0].checks.is_empty());
+        let mut root = snap_of(10, 100).processes.remove(0);
+        root.name = Some("cmd.exe".into());
+        root.memory_bytes = Some(999_000_000);
+        let mut child = snap_of(11, 101).processes.remove(0);
+        child.name = Some("gameserverd.exe".into());
+        child.resources = Some(crate::model::snapshot::ProcessResources {
+            private_bytes: Some(16 * 1048576),
+            virtual_memory_bytes: None,
+            read_bytes_total: None,
+            written_bytes_total: None,
+        });
+        let probe = |snapshot: ProcessSnapshot| {
+            ProbeJob {
+                check: cfg.checks[0].clone(),
+                process_data_available: true,
+                expected: Some(snapshot.identity),
+                snapshot: Some(snapshot),
+                #[cfg(feature = "probe-http")]
+                http: None,
+            }
+            .run()
+        };
+        assert!(matches!(
+            probe(root.clone()).await,
+            ProbeResult::Unavailable { .. }
+        ));
+        root.children.push(child.clone());
+        let fail = probe(root.clone()).await;
+        assert!(matches!(fail, ProbeResult::Fail { .. }));
+        assert!(fail.reason().contains("PID 11 Private Bytes"));
+        let (mut h, mut jr, _, _) = reload_handles();
+        for _ in 0..5 {
+            sched
+                .absorb_probe(0, fail.clone(), Instant::now(), SystemTime::now(), &mut h)
+                .await;
+        }
+        assert_eq!(sched.checks[0].state.level(), HealthLevel::Critical);
+        assert!(!h.alert.is_empty());
+        assert_eq!(sched.svcs[0].fsm.restarts_total(), 0);
+        let events = drain_journal(&mut jr).await;
+        assert!(events.iter().any(
+            |e| matches!(e,JournalEvent::Incident{reason,..} if reason.contains("Private Bytes"))
+        ));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, JournalEvent::Restart { .. }))
+        );
+        root.children[0].resources.as_mut().unwrap().private_bytes = Some(16 * 1048576 - 1);
+        assert!(probe(root.clone()).await.is_ok());
+        root.children[0].resources = None;
+        assert!(matches!(
+            probe(root.clone()).await,
+            ProbeResult::Unavailable { .. }
+        ));
+        root.children.push(child.clone());
+        assert!(matches!(probe(root).await, ProbeResult::Unavailable { .. }));
+        assert!(matches!(probe(child).await, ProbeResult::Fail { .. }));
     }
 
     fn snap_of(pid: u32, start: u64) -> CollectOutput {

@@ -97,6 +97,26 @@ addr = '127.0.0.1:25580'
 interval = '5s'
 timeout = '1s'
 
+# Private Bytes 告警示例，单位 MiB。部署前按实测调整，不能用工作集阈值代替。
+# 如果 sns 部署文件已改名，同步将下方 image 和 sns 服务的 command 改为 SnsServerD.exe。
+[[check]]
+name = 'gs-private'
+kind = 'process'
+process = 'gs'
+image = 'GameServerD.exe'
+private_bytes_threshold_mib = 4096
+interval = '10s'
+timeout = '2s'
+
+[[check]]
+name = 'sns-private'
+kind = 'process'
+process = 'sns'
+image = 'GameServerD.exe'
+private_bytes_threshold_mib = 2048
+interval = '10s'
+timeout = '2s'
+
 # 确认首次退出后立即拉起。连续失败继续重试，退避上限为 10 秒。
 
 [[service]]
