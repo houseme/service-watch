@@ -1,4 +1,4 @@
-# service-watch configuration reference — maps 1:1 to the DESIGN.md §4 schema (2026-11-10)
+# service-watch configuration reference — maps 1:1 to the DESIGN.md §4 schema (2026-12-23)
 # Validate with: monitor-agent --check-config <this file>
 
 [agent]
@@ -11,12 +11,13 @@ json = false                              # true = structured JSON logs
 [control]                                 # control plane (monitorctl depends on it)
 enabled = true
 listen = "127.0.0.1:9170"                 # loopback only; switching to a non-loopback address is at your own risk
-# token = "change-me"                     # optional Bearer token (F23, enforced): every endpoint except /health requires Authorization when set; monitorctl takes --token or SERVICE_WATCH_TOKEN
+# token = "change-me"                     # optional Bearer token (F23, enforced): every endpoint except /health and the static /ui login page requires Authorization when set; monitorctl takes --token or SERVICE_WATCH_TOKEN
 # tls_cert = "/etc/service-watch/tls.crt" # optional TLS (F32): both paths required, control plane serves HTTPS on the same listen address; unset = plain HTTP
 # tls_key = "/etc/service-watch/tls.key"
 # client_ca_cert = "/etc/service-watch/tls/client-ca.crt"  # optional mTLS (F38): require client certificates signed by this CA (must be set together with tls_cert/tls_key); monitorctl then passes --client-cert/--client-key
 
 [collect]
+# Resource readings become stale after max(2 x interval, 1s). See /ui for sampling age and cost.
 interval = "5s"                           # global collection interval (hardware/process snapshot)
 
 [alert]

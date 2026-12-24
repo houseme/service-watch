@@ -8,7 +8,7 @@
 | --- | --- |
 | monitor-server | 仅构建 Server，含可选 PostgreSQL 支持、内嵌看板、配置示例、使用指南和 PILOT.md 验收清单 |
 | monitor-desktop | 独立 GPUI 只读查看器，连接已运行的本机 Server，附带 FLEET.md |
-| monitor-agent | 仅构建 Agent，含深度采集，Windows 还启用服务入口和 SCM 目标 |
+| monitor-agent | 附带 agent.observe.toml 和 DIAGNOSTICS.md，启用深度采集，Windows 还启用服务入口和 SCM 目标 |
 | monitor-updater | 仅构建升级器，含配置示例和升级指南 |
 | monitorctl | 仅构建命令行工具及使用指南 |
 | split | 五个独立包 |

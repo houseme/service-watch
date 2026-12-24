@@ -29,6 +29,8 @@ flap_window = '30m'
 flap_threshold = 5
 
 [metrics]
+# 可选本机历史，服务账户需有写入权限。路径使用绝对路径。
+# history_path = 'C:\service-watch\data\metrics-history.jsonl'
 enabled = false # 本机控制面仍可查看状态及指标。
 
 # 本机监听端口的 TCP 告警。进程退出由下方的 service 独立恢复。

@@ -1,0 +1,5 @@
+# Optional loopback access to the Agent in the shared Server network namespace.
+services:
+  server:
+    ports:
+      - "127.0.0.1:${SW_AGENT_PORT:-9170}:9170"

@@ -1,0 +1,16 @@
+# Local diagnostic profile. No process supervision, automatic restarts, or remote push.
+# Start from a writable working directory. For service installs use absolute paths.
+[agent]
+data_dir = "./data"
+
+[control]
+enabled = true
+listen = "127.0.0.1:9170"
+# On shared machines set a unique token and configure token_env on the Server.
+
+[collect]
+interval = "5s"
+
+[metrics]
+enabled = false
+history_path = "./data/metrics-history.jsonl"

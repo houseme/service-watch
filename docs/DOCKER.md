@@ -7,16 +7,19 @@
 | 命令 | 服务 | 宿主机入口 |
 | --- | --- | --- |
 | `./docker-deploy.sh server` | 只运行 Server，初始节点清单为空 | http://127.0.0.1:9180 |
-| `./docker-deploy.sh agent` | 只运行 Agent，默认不托管业务进程 | http://127.0.0.1:9170 |
+| `./docker-deploy.sh agent` | 只运行 Agent，默认不托管业务进程 | http://127.0.0.1:9170/ui |
 | `./docker-deploy.sh both` | 同机启动 Server 和 Agent，自动连接 local 节点 | http://127.0.0.1:9180 |
+| `./docker-deploy.sh both-ui` | 同机启动并额外开放 Agent 回环端口 | http://127.0.0.1:9180 和 http://127.0.0.1:9170/ui |
 
-三个模式使用不同 Compose 项目。Server 和双服务模式共用默认宿主机端口，切换前先停止原模式，或修改 SW_SERVER_PORT。首次启动或运行 config 时，脚本先在项目根目录生成权限为 0600 的临时文件，再用硬链接一次性创建 .env。并发启动只保留先写好的凭据，不覆盖已有文件。若文件系统不支持硬链接，请手动准备 .env。已有 .env 时请按 [.env.example](../.env.example) 补全变量。可使用 `openssl rand -hex 32` 分别生成不同令牌。请勿公开 .env、异常断电后遗留的 .env.tmp.* 或包含插值值的完整 Compose 配置。
+both-ui 与 both 共用 Compose 项目、配置和数据卷。切换模式会重新创建容器，回到 both 后取消 Agent 端口映射。Server 和双服务模式共用默认宿主机端口，切换前先停止原模式，或修改 SW_SERVER_PORT。首次启动或运行 config 时，脚本先在项目根目录生成权限为 0600 的临时文件，再用硬链接一次性创建 .env。并发启动只保留先写好的凭据，不覆盖已有文件。若文件系统不支持硬链接，请手动准备 .env。已有 .env 时请按 [.env.example](../.env.example) 补全变量。可使用 `openssl rand -hex 32` 分别生成不同令牌。请勿公开 .env、异常断电后遗留的 .env.tmp.* 或包含插值值的完整 Compose 配置。
 
 - 登录 Server 网页或 GPUI 查看器时使用 SW_VIEW_TOKEN。默认角色为 viewer。
-- 直接调用 Agent 时使用 SW_AGENT_TOKEN，与 Server 用户令牌分开。Agent 页面和 API 需要 Bearer 认证，GET /health 除外。
+- 直接调用 Agent 时使用 SW_AGENT_TOKEN，与 Server 用户令牌分开。浏览器打开 /ui，输入 SW_AGENT_TOKEN。登录页只有静态资源，令牌仅存于当前页面内存。GET /health 与 GET /ui 无需认证，根路径及所有数据接口仍需 Bearer 令牌。
 - 端口通过 SW_SERVER_PORT、SW_AGENT_PORT 调整。默认映射只允许宿主机访问。对外提供访问时使用 HTTPS 反向代理或安全隧道。
 
 ## 启动与检查
+
+默认 Agent 配置将指标写入数据卷中的 `/var/lib/service-watch/metrics-history.jsonl`。如仅需内存历史，可移除 `[metrics].history_path` 并重启。两种 Server 配置均支持并发轮询上限。采集状态和容器可见范围见[诊断指南](DIAGNOSTICS.md)。
 
 以同机联调为例：
 
@@ -33,7 +36,7 @@ curl -fsS http://127.0.0.1:9180/health
 ./docker-deploy.sh both down
 ```
 
-将 both 换为 server 或 agent 即可管理对应项目。down 保留命名数据卷。修改配置后重新运行启动命令，如已运行进程未重读挂载文件，先 down 再启动。
+将 both 换为 both-ui、server 或 agent 即可管理对应项目。down 保留命名数据卷。修改配置后重新运行启动命令，如已运行进程未重读挂载文件，先 down 再启动。
 
 ## 直接使用 Compose
 

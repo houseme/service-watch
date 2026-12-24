@@ -74,6 +74,8 @@ jobs:
           & "./target/debug/monitor-server$(if ($IsWindows) {'.exe'})" --config config/server.example.toml --check-config
           ./.github/scripts/package.ps1 -Target $target -Version $version -Package monitor-server -Bin target/debug -Output "$env:RUNNER_TEMP/server-smoke"
       - run: cargo test --locked --workspace --features collect-deep-hardware,monitor-agent/postgres,monitor-agent/updater
+      - name: Validate the local diagnostic profile
+        run: cargo run --locked -p monitor-agent --bin monitor-agent -- --check-config config/agent.observe.toml
       - name: Verify PostgreSQL history across reconnects
         if: runner.os == 'Linux'
         shell: bash

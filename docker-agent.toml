@@ -9,3 +9,7 @@ token = "__SW_AGENT_TOKEN__"
 
 [collect]
 interval = "5s"
+
+[metrics]
+# Persist the diagnostic stream on the existing agent-data volume.
+history_path = "/var/lib/service-watch/metrics-history.jsonl"

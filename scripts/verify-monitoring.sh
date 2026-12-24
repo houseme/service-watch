@@ -9,6 +9,8 @@ case "${1:-test}" in
     ;;
   test)
     cargo fmt --all --check
+    cargo run --locked -p monitor-agent --bin monitor-agent -- --check-config config/agent.observe.toml
+    cargo run --locked -p monitor-agent --bin monitor-server --features server -- --config config/server.example.toml --check-config
     features=collect-deep-hardware,monitor-agent/desktop,monitor-agent/postgres,monitor-agent/updater
     cargo clippy --locked --workspace --all-targets --features "$features" -- -D warnings
     cargo test --locked --workspace --features "$features"

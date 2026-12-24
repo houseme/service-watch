@@ -7,8 +7,11 @@ action=${2:-up}
 case "$mode" in
     server) files=(-f docker-compose.yml) ;;
     agent) files=(-f docker-compose.agent.yml) ;;
-    both) files=(-f docker-compose.yml -f docker-compose.agent.yml -f docker-compose.local.yml) ;;
-    *) echo "Usage: $0 [server|agent|both] [up|down|ps|logs|config]" >&2; exit 2 ;;
+    both|both-ui)
+        files=(-f docker-compose.yml -f docker-compose.agent.yml -f docker-compose.local.yml)
+        if [[ $mode == both-ui ]]; then files+=(-f docker-compose.ui.yml); fi
+        ;;
+    *) echo "Usage: $0 [server|agent|both|both-ui] [up|down|ps|logs|config]" >&2; exit 2 ;;
 esac
 case "$action" in
     up|down|ps|logs|config) ;;
@@ -39,12 +42,15 @@ case "$action" in
     up)
         "${compose[@]}" config --quiet
         "${compose[@]}" up --build -d --wait --wait-timeout 120
-        if [[ $mode == agent ]]; then
-            "${compose[@]}" port agent 9170
-            echo 'Agent: use SW_AGENT_TOKEN from .env.'
-        else
+        if [[ $mode != agent ]]; then
             echo "Dashboard: http://$("${compose[@]}" port server 9180)/"
             echo 'Sign in using SW_VIEW_TOKEN from .env.'
+        fi
+        if [[ $mode == agent || $mode == both-ui ]]; then
+            service=agent
+            if [[ $mode == both-ui ]]; then service=server; fi
+            echo "Agent: http://$("${compose[@]}" port "$service" 9170)/ui"
+            echo 'Sign in using SW_AGENT_TOKEN from .env.'
         fi
         ;;
     config) "${compose[@]}" config --quiet ;;

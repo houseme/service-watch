@@ -48,12 +48,15 @@ try {
             Copy-Item -LiteralPath (Join-Path $Bin $exe) $dir
             switch ($member) {
                 'monitor-agent' {
-                    Copy-Item config/config.example.toml $dir
+                    Copy-Item config/config.example.toml,config/agent.observe.toml,docs/DIAGNOSTICS.md $dir
                     if ($windows) {
                         Copy-Item docs/deploy/windows/install-service.ps1,config/windows.server.example.toml $dir
                     }
                 }
-                'monitor-server' { Copy-Item config/server.example.toml,docs/FLEET.md,docs/PILOT.md $dir }
+                'monitor-server' {
+                    Copy-Item config/server.example.toml,docs/FLEET.md,docs/PILOT.md $dir
+                    if ($component -eq 'monitor-server') { Copy-Item docs/DIAGNOSTICS.md $dir }
+                }
                 'monitor-updater' { Copy-Item config/updater.example.toml,docs/UPDATER.md $dir }
                 'monitorctl' { Copy-Item docs/USAGE.md $dir }
             }
@@ -87,6 +90,11 @@ try {
             if ($member -eq 'monitor-server' -and ($members -contains $member) -and
                 !(Test-Path -LiteralPath "$unpacked/PILOT.md" -PathType Leaf)) {
                 throw "Missing pilot guide in $component"
+            }
+            if ($member -eq 'monitor-agent' -and ($members -contains $member) -and
+                (!(Test-Path -LiteralPath "$unpacked/agent.observe.toml" -PathType Leaf) -or
+                 !(Test-Path -LiteralPath "$unpacked/DIAGNOSTICS.md" -PathType Leaf))) {
+                throw "Missing diagnostic profile in $component"
             }
             $file = "$unpacked/$relative"
             if ((Test-Path -LiteralPath $file -PathType Leaf) -ne ($members -contains $member)) {
