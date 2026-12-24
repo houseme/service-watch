@@ -4,11 +4,11 @@
 //! 1. 按 check 配置周期驱动探测 (在途上限 1，上轮未完成跳过并计数);
 //! 2. 推进检查状态机 (§7.1)→ 产出级别转移;
 //! 3. incident 去噪 (§7.2)→ 产生 [`AlertEvent`] 投递 alert 队列;
-//! 4. supervise 目标驱动恢复状态机 (§8)→ 通过 [`ProcessManager`](crate::recover::process::ProcessManager) 执行;
+//! 4. supervise 目标驱动恢复状态机 (§8)→ 通过 [`ProcessManager`] 执行;
 //! 5. 消费控制平面命令 (restart/check/reset/**reload**);
 //! 6. F14 配置热重载:`ControlCommand::Reload`(`POST /v1/reload` / SIGHUP 经
 //!    runtime 转发) 在单写者内读文件、diff、应用**目标拓扑**
-//!    (checks/services/watches 增删改，纯 diff 见 [`reload`]);其余小节
+//!    (checks/services/watches 增删改，纯 diff 见 `reload`);其余小节
 //!    (agent/log/control/collect/alert/metrics) 变更要求重启，不热应用。
 //! 7. F18 历史指标环形缓冲：每轮 tick 发布 metrics 时同步入环
 //!    (上限 [`crate::model::control::METRICS_HISTORY_CAP`],超出丢最旧),
@@ -17,7 +17,7 @@
 //! 8. 崩溃启动事务 (ROADMAP「崩溃启动事务」):spawn 前 `SpawnIntent` 经
 //!    `send().await` 确认落盘 (携带服务定义摘要 digest),spawn 返回后立即
 //!    `SpawnOutcome`;agent 在两事件之间崩溃 → 冷启动对账 (见
-//!    [`Scheduler::reconcile_spawn_intent`]) 发现「意图无结果」= 未知实例窗口：
+//!    `Scheduler::reconcile_spawn_intent`) 发现「意图无结果」= 未知实例窗口：
 //!    digest 匹配当前定义 → 跳过冷启动 (防双实例)+ ERROR + Audit + FSM Suspect,
 //!    仅 monitorctl reset 解除;digest 不匹配 (旧定义遗留)→ 照常冷启动。
 //! 9. F27 目标级静默:`ControlCommand::Silence/Unsilence`(`POST|DELETE
@@ -38,12 +38,12 @@
 //! ## 主循环结构
 //!
 //! 单任务 `select` 驱动:`sleep(最近到期事件)` + `control_rx.recv()` +
-//! `snapshot_rx.changed()`。唤醒后执行一轮 [`Scheduler::tick`]:
+//! `snapshot_rx.changed()`。唤醒后执行一轮 `Scheduler::tick`:
 //! 收割在途探测 → 推进检查状态机与 incident 去噪 → 服务恢复状态机
 //! (`on_tick` / `poll_exit` / spawn 到点 / activate 钩子)→ 重建 [`StatusReport`]。
 //! 探测与激活钩子以 `JoinHandle` 在途保存，结果在本任务收割 (零锁单写者)。
 //!
-//! 距下一事件的上限 [`MAX_TICK`](1s) 兜底唤醒：恢复状态机的内部截止时刻
+//! 距下一事件的上限 `MAX_TICK`(1s) 兜底唤醒：恢复状态机的内部截止时刻
 //! (stop_grace 升级、startup_grace 超时、verify 观察期) 不对外暴露，靠周期 tick 驱动。
 //!
 //! ## 进程证据与重启对账

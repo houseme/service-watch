@@ -1,5 +1,5 @@
 //! Webhook 通知器 (feature `notify-webhook`)。支持 JSON、Slack 和飞书。
-//! 格式枚举统一定义在 [`crate::config::WebhookFormat`](配置层的单一事实源)。
+//! 格式枚举统一定义在 `crate::config::WebhookFormat`(配置层的单一事实源)。
 //!
 //! F29:JSON 和 Slack 配置 HMAC-SHA256 密钥后，每次投递附
 //! `X-Service-Watch-Signature: sha256=<hex 小写>` 头，签名对象为**实际发送的

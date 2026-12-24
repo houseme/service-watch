@@ -145,7 +145,7 @@ impl IncidentTracker {
     // -----------------------------------------------------------------
 
     /// F25:把 journal 重放出的 open incident 注入引擎 (启动时、调度开始前
-    /// 由 [`crate::eval::Scheduler`] 调用一次)。
+    /// 由 `crate::eval::Scheduler` 调用一次)。
     ///
     /// 注入口径：
     /// - trail 以「已通知」状态注入 (`notified = true`,`last_notified = now_mono`)

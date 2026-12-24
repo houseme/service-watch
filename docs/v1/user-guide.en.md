@@ -691,7 +691,7 @@ monitorctl [--url <URL>] [--token <TOKEN>] [--insecure]
 
    monitorctl's `--url https://...` validates against the system trust store; install your private CA into the system trust store, or use `--insecure` for throwaway tests (**test scenarios only** — disabling validation makes MITM undetectable).
 
-2. **Bearer token (F23)**: with `[control] token = "..."`, every endpoint except `GET /health` requires `Authorization: Bearer <token>`; missing or wrong → 401 (failure reasons are not distinguished; constant-time comparison; the token never enters logs). Without a token configured the agent ignores any Authorization header.
+2. **Bearer token (F23)**: with `[control] token = "..."`, every endpoint except `GET /health` and the static `GET /ui` login page requires `Authorization: Bearer <token>`; missing or wrong → 401 (failure reasons are not distinguished; constant-time comparison; the token never enters logs). Without a token configured the agent ignores any Authorization header.
 
 3. **mTLS (F38)**: with `[control] client_ca_cert` (TLS must also be configured), the TLS handshake requires a client certificate issued by that CA; monitorctl uses the pair `--client-cert` + `--client-key`:
 

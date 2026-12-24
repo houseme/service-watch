@@ -168,6 +168,7 @@ timeout = "5s"
 | Source | Content |
 |---|---|
 | `GET /metrics` | JSON `MetricsReport`; `?format=prometheus` (or `Accept: text/plain`) gives Prometheus text (prefix `service_watch_`) |
+| `GET /metrics/history?range=300&view=charts` | Compact resource and alert series for charts |
 | `GET /metrics/history?range=<secs>` | History window; default 300s, max 7200s; >600 points are downsampled keeping first/last |
 | `GET /status` | Per-target health + recovery state machine position |
 | `GET /ready` | 503 until config loaded + scheduler started; degraded collection does NOT fail ready |
@@ -181,6 +182,7 @@ Journal events land in `{data_dir}/journal.jsonl` (append-only JSONL): `restart`
 | 来源 | 内容 |
 |---|---|
 | `GET /metrics` | JSON `MetricsReport`;`?format=prometheus`(或 `Accept: text/plain`) 输出 Prometheus 文本 (前缀 `service_watch_`) |
+| `GET /metrics/history?range=300&view=charts` | 仅返回绘图所需字段，详见[诊断指南](DIAGNOSTICS.md) |
 | `GET /metrics/history?range=<secs>` | 历史窗口;缺省 300s，上限 7200s;超过 600 点降采样保留首尾 |
 | `GET /status` | 各目标健康 + 恢复状态机位置 |
 | `GET /ready` | 配置加载成功 + 调度启动前为 503;采集降级**不影响** ready |
@@ -198,6 +200,7 @@ journal 事件写入 `{data_dir}/journal.jsonl`(append-only JSONL):`restart`、`
 | Endpoint | Behavior |
 |---|---|
 | `GET /health` | Liveness, always 200 |
+| `GET /ui` | Static Agent sign-in page. Metrics require the configured bearer token. |
 | `GET /ready` / `GET /status` / `GET /metrics*` / `GET /` | See §7 |
 | `POST /v1/restart/{target}` | Queue graceful restart; **409 if Fatal** |
 | `POST /v1/check/{target}` | Force bound checks to run now |
@@ -301,7 +304,7 @@ Agent exit codes: `0` clean, `1` config error, `2` runtime/critical persistence 
 
 | Feature | Behavior |
 |---|---|
-| `[control] token` (F23) | Optional Bearer token; every endpoint except `GET /health` requires `Authorization: Bearer <token>`; monitorctl takes `--token` or `SERVICE_WATCH_TOKEN` |
+| `[control] token` (F23) | Optional Bearer token; every endpoint except `GET /health` and the static `GET /ui` login page requires `Authorization: Bearer <token>`; monitorctl takes `--token` or `SERVICE_WATCH_TOKEN` |
 | `[agent] journal_max_size` (F24) | Journal size cap with single-generation rotation (`journal.1.jsonl`); replay reads gen-1 then current, so Fatal/budget survive rotation |
 | `[[alert.routes]]` (F26) | Per-target webhook routing (first prefix match, `*` = all; fallback to `webhook_url`); spool replay re-routes by current config |
 | F25 incident restore | Open incidents survive agent restart: restored into the engine, one re-notify per incident, resolve closes normally |
@@ -313,7 +316,7 @@ Agent exit codes: `0` clean, `1` config error, `2` runtime/critical persistence 
 
 | 能力 | 行为 |
 |---|---|
-| `[control] token`(F23) | 可选 Bearer 令牌;除 `GET /health` 外全部端点要求 `Authorization: Bearer <token>`;monitorctl 用 `--token` 或 `SERVICE_WATCH_TOKEN` |
+| `[control] token`(F23) | 可选 Bearer 令牌;除 `GET /health` 和静态登录页 `GET /ui` 外全部端点要求 `Authorization: Bearer <token>`;monitorctl 用 `--token` 或 `SERVICE_WATCH_TOKEN` |
 | `[agent] journal_max_size`(F24) | journal 体积上限与单代轮转 (`journal.1.jsonl`);重放先上一代后当前，Fatal/预算跨轮转保持 |
 | `[[alert.routes]]`(F26) | 按目标 webhook 路由 (前缀首匹配，`*` = 全部;回落 `webhook_url`);spool 重放按当前配置重新路由 |
 | F25 incident 跨重启恢复 | open incident 重启后恢复进引擎并重通知一次，resolve 正常收口 |

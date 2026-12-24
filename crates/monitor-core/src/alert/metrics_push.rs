@@ -1,7 +1,7 @@
 //! 指标周期推送 (ROADMAP「指标周期推送」):`[metrics]` 协议定义与实现。
 //!
 //! ## 协议 (投递契约)
-//! - 每 `interval`(默认 60s) 把最新 [`MetricsReport`](crate::model::control::MetricsReport)
+//! - 每 `interval`(默认 60s) 把最新 [`MetricsReport`]
 //!   以 JSON `POST` 到 `url`(Content-Type: application/json);
 //! - 成功 = HTTP 2xx;重定向视为失败 (`redirect(Policy::none())`,与 webhook 一致
 //!   —— 301/303 会把 POST 降级为 GET 投往错误端点);

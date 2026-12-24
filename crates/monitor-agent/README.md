@@ -33,11 +33,13 @@ monitor-agent [FLAGS]
 
 | Endpoint | Purpose |
 |---|---|
+| `GET /ui` | Static sign-in page for the read-only dashboard |
+| `GET /v1/overview` | Sampling age, platform, devices, watched processes and status |
 | `GET /health` | Liveness (HTTP 200) |
 | `GET /ready` | Readiness JSON (scheduler started) |
 | `GET /status` | Current target + health state |
 | `GET /metrics` | JSON metrics (`?format=prometheus` for Prometheus) |
-| `GET /metrics/history?range=300` | Historical metrics |
+| `GET /metrics/history?range=300` | Historical metrics. Add `&view=charts` for the compact dashboard response |
 | `POST /v1/restart/{target}` | Queue graceful restart of a supervised target (409 if Fatal) |
 | `POST /v1/check/{target}` | Force bound checks to run now |
 | `POST /v1/reset/{target}` | Clear Fatal latch + restart budget (202; outcome via journal) |

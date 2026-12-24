@@ -3,7 +3,7 @@
 //! 判定为**纯函数**,时间一律以 epoch 秒注入 (调用方从注入的 `SystemTime`
 //! 换算，本模块不读钟 —— 与 eval 其余状态机的时间注入纪律一致):
 //! - [`weekday_minute_of_day`]:epoch 秒 → (星期索引，当日分钟),UTC 手工历法;
-//! - [`MaintenanceWindow::contains`]:窗口匹配，含跨 midnight (start + duration
+//! - `MaintenanceWindow::contains`:窗口匹配，含跨 midnight (start + duration
 //!   越日界) 与 `days` 子集过滤。
 //!
 //! 全部时刻按 **UTC** 计算 (std 无时区库，如实限定;不支持 DST —— 固定 UTC

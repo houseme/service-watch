@@ -302,7 +302,7 @@ Actions: `RecoverAction::{ScheduleSpawn, SignalStop, ForceKill, RunActivate, Mar
 
 ### 9.1 Routing & Auth
 
-axum 0.8 with two sub-routers: `public` holds only `GET /health` (never authenticated); everything else goes into `protected` behind the Bearer middleware (F23). 401s return a uniform JSON body + `WWW-Authenticate: Bearer` without distinguishing failure reasons; constant-time comparison `ct_eq` (hand-written, length differences counted); token values never enter any log/audit. TLS (F32) and mTLS (F38) load at assembly; bad material exits with code 2; the rustls provider prefers the process-level `CryptoProvider::get_default()` and otherwise builds a local aws-lc provider — **never `install_default`**; ALPN `h2`/`http/1.1` is set manually.
+axum 0.8 with two sub-routers: `public` holds `GET /health` and the static `GET /ui` login page (never authenticated); everything else goes into `protected` behind the Bearer middleware (F23). 401s return a uniform JSON body + `WWW-Authenticate: Bearer` without distinguishing failure reasons; constant-time comparison `ct_eq` (hand-written, length differences counted); token values never enter any log/audit. TLS (F32) and mTLS (F38) load at assembly; bad material exits with code 2; the rustls provider prefers the process-level `CryptoProvider::get_default()` and otherwise builds a local aws-lc provider — **never `install_default`**; ALPN `h2`/`http/1.1` is set manually.
 
 ### 9.2 Endpoint Reference
 

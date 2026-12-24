@@ -1,5 +1,7 @@
 # service-watch Linux 部署文档 (从上到下逐步执行)
 
+仅做本机采集时，可先用 [agent.observe.toml](../config/agent.observe.toml) 验证，不启动业务程序。采集时效、历史和双端检查见[诊断指南](DIAGNOSTICS.md)。
+
 按顺序执行即可完成部署。第 1、2 步在**构建机**上执行，其余在**目标机**上执行;构建机与目标机是同一台时忽略该区分。
 
 ---

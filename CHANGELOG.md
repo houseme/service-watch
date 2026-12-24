@@ -5,6 +5,12 @@ Format based on [Keep a Changelog](https://keepachangelog.com/); versioning: 0.x
 
 ## [Unreleased]
 
+- Agent 增加只读登录页、采集时效、主机环境、文件系统、网卡包数和错误数、进程虚拟内存与 I/O。匹配的退出前快照保留进程资源信息。
+- Server 限制并发拉取，记录采集异常与恢复，新增资源排序、分组趋势及目标筛选。Agent 图表使用精简历史响应。
+- 新增跨平台诊断配置、部署说明及 Docker 双界面模式。Docker Agent 默认在已有数据卷写入轮转指标历史。
+- 新增 JSON 字段兼容旧数据。直接用 Rust 结构体字面量构造采集快照或报告的调用方需补齐新增字段。仍使用旧版 Server 时请先升级程序再添加 max_concurrent_polls。
+
+
 ## [0.4.0-rc.1] — 候选版本
 
 本版用于预发布验证。详见[候选版说明](docs/releases/0.4.0-rc.1.md)。

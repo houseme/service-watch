@@ -8,7 +8,13 @@ Cross-platform service and hardware monitoring tool built with Rust 2024. Core l
 - Control plane hardened for remote use: optional Bearer token, HTTPS and mTLS client certificates. Target-level alert silencing, recurring maintenance windows, journal tail query, effective-config view, webhook HMAC signing, custom delivery headers, JSONL metrics-history persistence, read-only web status page with history sparklines, Prometheus exposition, terminal watch, and hot reload of the target topology.
 - Optional `collect-deep-hardware` deep collection providing Linux hwmon and macOS AppleSMC fan and voltage readings.
 
+## Local diagnostics
+
+Use [agent.observe.toml](config/agent.observe.toml) to collect local history without supervising services. The [diagnostic guide](docs/DIAGNOSTICS.md) covers Linux, macOS, Windows, Docker, stale data, network errors and process exit evidence. Configure Server pull concurrency with `max_concurrent_polls` (default 32).
+
 ## Docker
+
+Use `./docker-deploy.sh both-ui` for both browser views on loopback. Open the [Agent](http://127.0.0.1:9170/ui) with `SW_AGENT_TOKEN` and the [Server](http://127.0.0.1:9180/) with `SW_VIEW_TOKEN`.
 
 Run `./docker-deploy.sh server` for the standalone dashboard, `./docker-deploy.sh agent` for the standalone Agent or `./docker-deploy.sh both` for a local pair. The first run creates separate credentials in `.env`. See the [Docker guide](docs/DOCKER.md).
 
@@ -102,7 +108,7 @@ Limit an account to named groups with `groups = ["east"]` under `[[users]]`. Acc
 - `SIGHUP` and `POST /v1/reload` apply check, service and watch topology changes; the other config sections require a restart. Redefining a service waits for the old instance to be reaped before starting the new one.
 - JSON metrics at `/metrics`, Prometheus format via `?format=prometheus`, history at `/metrics/history?range=300`. The `[metrics]` periodic push is implemented: with `enabled = true` and a `url` configured, a MetricsReport JSON is POSTed every `interval` (single attempt, failures overwritten next round, consecutive-failure edges write a journal audit).
 - Webhook failure events are written to a spool; replayed records are deleted on confirmed success and expire after 7 days. In-memory events not yet flushed before a force kill still have a loss window.
-- The control plane listens on loopback by default; the HTTP interface relies on the local trust boundary. For remote use, stack the trust layers: optional `[control] token` (Bearer on every endpoint except `GET /health`; monitorctl `--token` / `SERVICE_WATCH_TOKEN`), `[control] tls_cert/tls_key` (HTTPS) and `[control] client_ca_cert` (mTLS, monitorctl `--client-cert/--client-key`). `monitorctl silence/unsilence` suppress notifications for a target (Resolve and Fatal-latch alerts always pass); `journal` tails the journal including the rotated generation; `config` shows the effective redacted view. Webhook and metrics-push deliveries can carry custom headers (`[alert] headers` + per-route overrides) and HMAC signatures (`webhook_secret`, route-level `secret`, `[metrics] secret`); metric history can be persisted as JSONL (`[metrics] history_path`, single-generation rotation).
+- The control plane listens on loopback by default; the HTTP interface relies on the local trust boundary. For remote use, stack the trust layers: optional `[control] token` (Bearer on every endpoint except `GET /health` and the static `GET /ui` login page; monitorctl `--token` / `SERVICE_WATCH_TOKEN`), `[control] tls_cert/tls_key` (HTTPS) and `[control] client_ca_cert` (mTLS, monitorctl `--client-cert/--client-key`). `monitorctl silence/unsilence` suppress notifications for a target (Resolve and Fatal-latch alerts always pass); `journal` tails the journal including the rotated generation; `config` shows the effective redacted view. Webhook and metrics-push deliveries can carry custom headers (`[alert] headers` + per-route overrides) and HMAC signatures (`webhook_secret`, route-level `secret`, `[metrics] secret`); metric history can be persisted as JSONL (`[metrics] history_path`, single-generation rotation).
 
 ## Platforms & optional builds
 

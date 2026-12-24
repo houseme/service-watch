@@ -5,7 +5,7 @@
 //! - 本模块返回 [`RecoverAction::ScheduleSpawn`] 时内部同步记录 `spawn_due`;
 //!   调度器每轮调用 [`RecoveryFsm::on_tick`],spawn_due 到点时返回
 //!   `ScheduleSpawn { delay: 0 }` 表示"现在该 spawn 了",真正执行由调度器做。
-//! - 调度器必须在 spawn 尝试后回填 [`RecoveryFsm::on_spawn_result`](无论成败),
+//! - 调度器必须在 spawn 尝试后回填 `RecoveryFsm::on_spawn_result`(无论成败),
 //!   否则状态机会停在 Restarting。
 //! - 强杀 (`ForceKill`) 发出后，调度器应稍作轮询再回报 `on_stop_result(false)`;
 //!   FSM 收到 ForceKill 下的 `false` 即按 §8.2 判 Fatal(Unix D 状态兜底)。

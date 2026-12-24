@@ -242,7 +242,7 @@ pub fn spawn_job_managed(
 /// START_PENDING / STOP_PENDING / PAUSED 等一律归入过渡态)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScmServiceState {
-    /// SERVICE_RUNNING:唯一被 [`ProcessManager::is_running`] 采信的存活证据。
+    /// SERVICE_RUNNING:唯一被 `ProcessManager::is_running` 采信的存活证据。
     Running,
     /// SERVICE_STOPPED:poll_exit 视为退出。
     Stopped,
@@ -393,7 +393,7 @@ impl ScmOps for UnavailableScmOps {
 
 /// Stop 后的有界等待:500ms 间隔轮询 QueryStatus，累计等待不超过 `grace`。
 /// 返回是否观测到 Stopped(超时或查询失败返回 false，由调用方决定升级或
-/// 如实放弃)。停机路径 ([`ProcessManager::shutdown_all`]) 使用;运行中停止的
+/// 如实放弃)。停机路径 (`ProcessManager::shutdown_all`) 使用;运行中停止的
 /// 确认由 FSM stop_deadline + poll_exit 驱动，signal_stop 不阻塞 eval 单写者。
 pub async fn wait_scm_stopped(ops: &dyn ScmOps, service: &str, grace: std::time::Duration) -> bool {
     let poll = std::time::Duration::from_millis(500);

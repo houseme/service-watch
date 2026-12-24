@@ -1,5 +1,7 @@
 # service-watch RUNBOOK(运维手册)
 
+仅做本机采集时，可先用 [agent.observe.toml](../config/agent.observe.toml) 验证，不启动业务程序。采集时效、历史和双端检查见[诊断指南](DIAGNOSTICS.md)。
+
 > 适用版本:main 分支 (0.4.0-rc.1)。语义以 [DESIGN.md](../DESIGN.md) 为准 (§7 检查/告警、
 > §8 恢复、§9 CLI/控制平面、§10 可观测性);部署入口见
 > [docs/deploy/README.md](deploy/README.md)。
@@ -580,7 +582,7 @@ fresh 窗口)。
 | `GET /` | 200 text/html | — | 只读状态页 (页内 JS 每 2s 轮询 /status+/metrics) |
 | `GET /v1/config` | 200 JSON | — | 生效配置快照 (F33):token/签名密钥/投递头值以 `***redacted***` 占位，其余原样;占位不可回灌配置;`monitorctl config` 消费 |
 
-**鉴权 (F23，可选 Bearer 令牌)**:`[control] token` 配置后，除 `GET /health` 外
+**鉴权 (F23，可选 Bearer 令牌)**:`[control] token` 配置后，除 `GET /health` 和静态登录页 `GET /ui` 外
 上表全部端点 (含状态页 `GET /`) 要求 `Authorization: Bearer <token>`,缺失或
 错误一律 401。注意：状态页页内 JS 直接 `fetch('/status')`,无法携带自定义头
 —— 鉴权开启后浏览器直开 `/` 会 401，如需页面请经反向代理注入头，或对浏览

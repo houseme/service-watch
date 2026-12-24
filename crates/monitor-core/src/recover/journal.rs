@@ -14,7 +14,7 @@
 //!
 //! 成对事件消除「OS spawn 成功到第一条身份落盘确认」之间的未知实例窗口：
 //! - [`JournalEvent::SpawnIntent`]:spawn **前**由 eval 以 `send().await` 确认
-//!   落盘 (与 Fatal 同级),携带 [`config_digest`](服务定义摘要);
+//!   落盘 (与 Fatal 同级),携带 `config_digest`(服务定义摘要);
 //! - [`JournalEvent::SpawnOutcome`]:spawn 返回后立即落盘 (成功带身份，
 //!   失败 `identity: None` + `pid_confirmed: false`),关闭窗口。
 //!

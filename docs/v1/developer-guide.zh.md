@@ -302,7 +302,7 @@ diff 纯函数:只应用目标拓扑(checks/services/watches 增删改,按 name 
 
 ### 9.1 路由与鉴权
 
-axum 0.8,路由分两个子 Router:`public` 仅 `GET /health`(永不鉴权);其余全部进 `protected` 叠加 Bearer 中间件(F23)。401 统一 JSON 说明体 + `WWW-Authenticate: Bearer`,不区分失败原因;恒定时间比较 `ct_eq`(手写,长度差计入);token 值不进任何日志/审计。TLS(F32)与 mTLS(F38)在装配期加载,坏材料早退退出码 2;rustls provider:进程级 `CryptoProvider::get_default()` 优先,否则局部构造 aws-lc provider,**不 `install_default`**;手工补 ALPN `h2`/`http/1.1`。
+axum 0.8,路由分两个子 Router:`public` 包含 `GET /health` 和静态登录页 `GET /ui`(永不鉴权);其余全部进 `protected` 叠加 Bearer 中间件(F23)。401 统一 JSON 说明体 + `WWW-Authenticate: Bearer`,不区分失败原因;恒定时间比较 `ct_eq`(手写,长度差计入);token 值不进任何日志/审计。TLS(F32)与 mTLS(F38)在装配期加载,坏材料早退退出码 2;rustls provider:进程级 `CryptoProvider::get_default()` 优先,否则局部构造 aws-lc provider,**不 `install_default`**;手工补 ALPN `h2`/`http/1.1`。
 
 ### 9.2 端点清单
 

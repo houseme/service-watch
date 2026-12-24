@@ -691,7 +691,7 @@ monitorctl [--url <URL>] [--token <TOKEN>] [--insecure]
 
    monitorctl 侧 `--url https://...` 走系统信任链;自签/私有 CA 需装入系统信任存储,临时测试可 `--insecure`(**仅测试场景**,关闭校验意味着中间人不可检测)。
 
-2. **Bearer token(F23)**:`[control] token = "..."` 后,除 `GET /health` 外全部端点要求 `Authorization: Bearer <token>`,缺失/错误一律 401(不区分失败原因,恒定时间比较,token 不落日志)。未配置 token 时 agent 忽略任何 Authorization 头。
+2. **Bearer token(F23)**:`[control] token = "..."` 后,除 `GET /health` 和静态登录页 `GET /ui` 外全部端点要求 `Authorization: Bearer <token>`,缺失/错误一律 401(不区分失败原因,恒定时间比较,token 不落日志)。未配置 token 时 agent 忽略任何 Authorization 头。
 
 3. **mTLS(F38)**:`[control] client_ca_cert`(必须与 TLS 同配)→ TLS 握手强制客户端证书由该 CA 签发;monitorctl 用成对 `--client-cert` + `--client-key`:
 

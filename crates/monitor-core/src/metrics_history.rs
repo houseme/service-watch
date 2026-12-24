@@ -24,9 +24,9 @@
 //!   half-line delimiting IS performed (same as journal `open_writer`, round-14
 //!   P3): a crash landing mid-`write_all` leaves a partial line, and appending
 //!   after restart would glue the next sample to it — a trailing `\n` bounds the
-//!   blast radius to that one line (see [`open_history_file`]).
+//!   blast radius to that one line (see `open_history_file`).
 //! - 轮转 = 写**后**实测当前文件尺寸 (与 journal F24 同款：内核实测天然兼容
-//!   外部 truncate)，超 [`HISTORY_ROTATE_THRESHOLD`] (10 MiB) → 改名 `.1`
+//!   外部 truncate)，超 `HISTORY_ROTATE_THRESHOLD` (10 MiB) → 改名 `.1`
 //!   (只保留一代，二次轮转覆盖)，gen1 路径复用 [`crate::recover::journal::
 //!   gen1_path`] 单一事实源;阈值是软性运维目标，单行溢出可接受;
 //! - 轮转失败 WARN 降级继续写当前文件 (不停机 —— 体积上限是运维目标不是
