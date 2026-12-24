@@ -16,6 +16,12 @@ listen = '127.0.0.1:9170'
 [collect]
 interval = '5s'
 
+# 可选 RSS 取证（MiB）。数值仅为语法示例，按各服务正常峰值单独设置。
+# cmd.exe 和直接子进程各自比较，不合计。只写诊断日志，不触发恢复。
+# [collect.memory_threshold_mib]
+# gs = 4096
+# sns = 2048
+
 [alert]
 webhook_format = 'feishu'
 webhook_url = 'https://open.feishu.cn/open-apis/bot/v2/hook/REPLACE_WITH_BOT_TOKEN'

@@ -94,6 +94,7 @@ fn probe_cfg(addr: std::net::SocketAddr) -> Config {
             timeout: Duration::from_millis(800),
         }],
         collect: monitor_core::config::CollectCfg {
+            memory_threshold_mib: Default::default(),
             interval: Duration::from_millis(200),
         },
         ..Default::default()

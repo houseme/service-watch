@@ -128,7 +128,7 @@ pub struct ProcessSnapshot {
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uptime_secs: Option<u64>,
-    /// Direct Windows command-shell children, for display only.
+    /// Direct Windows command-shell children for display and alert-only diagnostics.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub children: Vec<ProcessSnapshot>,
     pub identity: ProcessIdentity,
@@ -228,6 +228,8 @@ pub struct SystemInfo {
 
 #[derive(Debug, Clone, Copy, Serialize, serde::Deserialize)]
 pub struct ProcessResources {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_bytes: Option<u64>,
     pub virtual_memory_bytes: Option<u64>,
     pub read_bytes_total: Option<u64>,
     pub written_bytes_total: Option<u64>,

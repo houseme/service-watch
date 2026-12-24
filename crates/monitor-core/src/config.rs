@@ -312,6 +312,9 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CollectCfg {
+    /// Per-process RSS evidence only. Never changes recovery policy.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub memory_threshold_mib: BTreeMap<String, u64>,
     #[serde(with = "dur", default = "dur::default_collect_interval")]
     pub interval: Duration,
 }
@@ -319,6 +322,7 @@ pub struct CollectCfg {
 impl Default for CollectCfg {
     fn default() -> Self {
         Self {
+            memory_threshold_mib: BTreeMap::new(),
             interval: dur::default_collect_interval(),
         }
     }
@@ -1262,6 +1266,21 @@ impl Config {
                 );
             }
             (None, None) => {}
+        }
+        for (name, limit) in &self.collect.memory_threshold_mib {
+            let known = self
+                .services
+                .iter()
+                .any(|s| s.name == *name && s.windows_service.is_none())
+                || self.watches.iter().any(|w| w.name == *name);
+            if !known || *limit == 0 || limit.checked_mul(1024 * 1024).is_none() {
+                say(
+                    &mut errs,
+                    format!(
+                        "collect.memory_threshold_mib: expected a named process service/watch and positive MiB limit for {name:?}"
+                    ),
+                );
+            }
         }
         if self.collect.interval < Duration::from_millis(100) {
             say(

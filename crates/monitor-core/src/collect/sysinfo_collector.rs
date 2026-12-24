@@ -357,7 +357,11 @@ impl Collector for SysCollector {
             let known = io.total_read_bytes != 0 || io.total_written_bytes != 0;
             ProcessSnapshot {
                 resources: Some(ProcessResources {
-                    virtual_memory_bytes: (process.virtual_memory() > 0)
+                    // sysinfo Windows maps PROCESS_MEMORY_COUNTERS_EX.PrivateUsage
+                    // to virtual_memory(). Other platforms report address space.
+                    private_bytes: (cfg!(windows) && process.virtual_memory() > 0)
+                        .then(|| process.virtual_memory()),
+                    virtual_memory_bytes: (!cfg!(windows) && process.virtual_memory() > 0)
                         .then(|| process.virtual_memory()),
                     read_bytes_total: known.then_some(io.total_read_bytes),
                     written_bytes_total: known.then_some(io.total_written_bytes),

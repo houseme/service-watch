@@ -10,6 +10,8 @@ Cross-platform service and hardware monitoring tool built with Rust 2024. Core l
 
 ## Local diagnostics
 
+Track per-process RSS peaks and recent changes, including direct Windows command-shell children. Optional `[collect.memory_threshold_mib]` limits capture evidence in the local journal without triggering recovery.
+
 Use [agent.observe.toml](config/agent.observe.toml) to collect local history without supervising services. The [diagnostic guide](docs/DIAGNOSTICS.md) covers Linux, macOS, Windows, Docker, stale data, network errors and process exit evidence. Configure Server pull concurrency with `max_concurrent_polls` (default 32).
 
 ## Docker

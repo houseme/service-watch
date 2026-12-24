@@ -1225,6 +1225,7 @@ mod tests {
         recovery: Option<RecoveryState>,
     ) -> TargetStatus {
         TargetStatus {
+            memory: Vec::new(),
             service: None,
             name: name.to_string(),
             mode,

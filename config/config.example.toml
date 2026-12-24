@@ -20,6 +20,11 @@ listen = "127.0.0.1:9170"                 # loopback only; switching to a non-lo
 # Resource readings become stale after max(2 x interval, 1s). See /ui for sampling age and cost.
 interval = "5s"                           # global collection interval (hardware/process snapshot)
 
+# Optional RSS diagnostics in MiB per named service/watch. Restart the Agent to apply.
+# This records memory evidence without feeding the recovery state machine.
+# [collect.memory_threshold_mib]
+# example-app = 1024
+
 [alert]
 webhook_url = ""                          # empty = no delivery (events still go to journal/logs)
 webhook_format = "json"                   # json = AlertEvent; slack = summary; feishu = Feishu bot text

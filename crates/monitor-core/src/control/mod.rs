@@ -752,6 +752,7 @@ fn append_snapshot(out: &mut String, snap: &CollectOutput) {
         if let Some(res) = p.resources {
             for (key, value) in [
                 ("virtual_memory_bytes", res.virtual_memory_bytes),
+                ("private_bytes", res.private_bytes),
                 ("read_bytes_total", res.read_bytes_total),
                 ("written_bytes_total", res.written_bytes_total),
             ] {
@@ -909,6 +910,12 @@ fn render_prometheus(m: &MetricsReport) -> String {
             "Targets currently latched Fatal.",
             "gauge",
             m.fatal_targets,
+        ),
+        (
+            "memory_high_processes",
+            "Observed target processes in a high RSS episode.",
+            "gauge",
+            m.memory_high_processes,
         ),
         (
             "degradations_current",
@@ -1838,6 +1845,7 @@ mod tests {
         let base = spawn_server(shared).await;
 
         let targets = vec![TargetStatus {
+            memory: Vec::new(),
             service: None,
             name: "web-1".into(),
             mode: TargetMode::Supervise,

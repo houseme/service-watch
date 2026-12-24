@@ -199,6 +199,8 @@ pub struct ServiceStatus {
 /// 单个 target 的运行态摘要。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TargetStatus {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memory: Vec<MemoryStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<ServiceStatus>,
     pub name: String,
@@ -232,6 +234,7 @@ pub struct StatusReport {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MetricsReport {
+    pub memory_high_processes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collection: Option<CollectionStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -328,4 +331,31 @@ impl CollectionStats {
     pub fn healthy(self) -> bool {
         !self.stale && !self.unavailable
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryStatus {
+    pub identity: ProcessIdentity,
+    pub name: Option<String>,
+    pub at: SystemTime,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_peak_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_baseline_bytes: Option<u64>,
+    pub rss_bytes: u64,
+    pub peak_bytes: u64,
+    pub baseline_bytes: u64,
+    pub window_ms: u64,
+    pub threshold_bytes: Option<u64>,
+    pub high: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryEvidence {
+    pub process: MemoryStatus,
+    pub root: ProcessIdentity,
+    pub samples: Vec<ExitSample>,
+    pub host: Option<super::snapshot::HostMetrics>,
 }

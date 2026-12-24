@@ -201,6 +201,13 @@ impl JournalSender {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum JournalEvent {
+    Memory {
+        phase: String,
+        at: SystemTime,
+        target: String,
+        reason: String,
+        evidence: Box<crate::model::control::MemoryEvidence>,
+    },
     Incident {
         at: SystemTime,
         incident: u64,
@@ -771,7 +778,7 @@ fn apply(event: &JournalEvent, state: &mut JournalState) {
             }
         }
         // audit is archived only; it takes no part in recovery state rebuild
-        JournalEvent::Audit { .. } => {}
+        JournalEvent::Audit { .. } | JournalEvent::Memory { .. } => {}
     }
 }
 

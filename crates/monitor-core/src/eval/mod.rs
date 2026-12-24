@@ -67,6 +67,7 @@
 pub mod check;
 pub mod incident;
 pub mod maintenance;
+mod memory;
 pub(crate) mod reload;
 pub mod state;
 
@@ -333,6 +334,7 @@ struct SilenceEntry {
 
 /// 调度器全部状态 (单写者独占，零锁)。
 struct Scheduler {
+    memory: memory::Tracker,
     checks: Vec<CheckRt>,
     svcs: Vec<SvcRt>,
     watches: Vec<WatchRt>,
@@ -599,6 +601,7 @@ impl Scheduler {
             http: None,
             started_wall: SystemTime::now(),
             started_mono: Instant::now(),
+            memory: memory::Tracker::new(&cfg.collect),
             collect_interval: cfg.collect.interval,
             degradations_prev_present: None,
             degradations_events: 0,
@@ -1081,7 +1084,11 @@ impl Scheduler {
         }
 
         // 4) 状态上报 (每轮重建;watch send 失败 = 无接收者，忽略)。
-        let report = self.build_status(h, now_mono);
+        let mut report = self.build_status(h, now_mono);
+        self.memory
+            .update(&snap, now_mono, &mut report.targets, |event| {
+                journal(h, event)
+            });
         let mut metrics = self.build_metrics(h, &snap, &report, now_mono);
         if h.status_tx.send(Arc::new(report)).is_err() {
             tracing::debug!("status channel has no receiver; report dropped");
@@ -1177,6 +1184,12 @@ impl Scheduler {
                 HealthLevel::Critical => m.checks_critical += 1,
             }
         }
+        m.memory_high_processes = status
+            .targets
+            .iter()
+            .flat_map(|t| &t.memory)
+            .filter(|p| p.high)
+            .count() as u64;
         m.targets_total = status.targets.len() as u64;
         m.services_total = self.svcs.len() as u64;
         m.services_running = self
@@ -3460,6 +3473,7 @@ impl Scheduler {
             }
             let name = &c.cfg.name;
             targets.push(TargetStatus {
+                memory: Vec::new(),
                 name: name.clone(),
                 mode: TargetMode::Check,
                 service: None,
@@ -3528,6 +3542,7 @@ impl Scheduler {
                 health = HealthLevel::Warning;
             }
             targets.push(TargetStatus {
+                memory: Vec::new(),
                 name: s.cfg.name.clone(),
                 service: Some(ServiceStatus {
                     started_at,
@@ -3569,6 +3584,7 @@ impl Scheduler {
             let (health, incident, last_transition, check_names) =
                 self.aggregate_checks(&w.name, &w.checks, HealthLevel::Ok);
             targets.push(TargetStatus {
+                memory: Vec::new(),
                 name: w.name.clone(),
                 mode: TargetMode::Attach,
                 service: None,
@@ -4552,6 +4568,61 @@ mod tests {
             }
         }
         assert_eq!(api_restarts, 0, "计划内级联停止不得为 api 记预算事件");
+    }
+
+    #[tokio::test]
+    async fn memory_evidence_separates_wrapper_and_child_and_never_drives_recovery() {
+        let cfg = Config::from_toml_str(
+            "[collect.memory_threshold_mib]\nserver=1\n[[watch]]\nname='server'\npid=42",
+        )
+        .unwrap();
+        let (mut h, mut events, status, metrics) = reload_handles();
+        let mut sched = Scheduler::build(&cfg);
+        let mut snap = snap_of(42, 100);
+        snap.hardware.host = Some(Default::default());
+        let mut child = snap.processes[0].clone();
+        child.identity = ProcessIdentity::new(71, 101);
+        snap.processes[0].children.push(child);
+        for i in 0..14 {
+            snap.collected_at = Instant::now();
+            snap.processes[0].children[0].memory_bytes =
+                Some(if i == 13 { 1048577 } else { 1048576 });
+            h.snapshot_rx = watch::channel(Arc::new(snap.clone())).1;
+            sched.tick(&mut h).await;
+        }
+        sched.tick(&mut h).await;
+        let target = &status.borrow().clone().targets[0];
+        assert_eq!(target.health, HealthLevel::Ok);
+        assert_eq!(target.memory.len(), 2);
+        assert!(!target.memory[0].high);
+        assert!(target.memory[1].high);
+        assert_eq!(metrics.borrow().memory_high_processes, 1);
+        assert_eq!(metrics.borrow().restarts_total, 0);
+        let req = tokio::time::timeout(Duration::from_secs(2), events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let encoded = serde_json::to_vec(&req.event).unwrap();
+        let JournalEvent::Memory {
+            phase, evidence, ..
+        } = serde_json::from_slice(&encoded).unwrap()
+        else {
+            panic!("expected memory evidence")
+        };
+        assert_eq!(phase, "high");
+        assert_eq!(evidence.root.pid.0, 42);
+        assert_eq!(evidence.process.identity.pid.0, 71);
+        assert_eq!(evidence.samples.len(), 12);
+        assert_eq!(evidence.samples[11].memory_bytes, Some(1048577));
+        snap.collected_at = Instant::now();
+        snap.processes[0].children[0].identity.start_time = 201;
+        snap.processes[0].children[0].memory_bytes = Some(256);
+        h.snapshot_rx = watch::channel(Arc::new(snap)).1;
+        sched.tick(&mut h).await;
+        assert_eq!(status.borrow().targets[0].memory[1].peak_bytes, 256);
+        assert_eq!(metrics.borrow().memory_high_processes, 0);
+        tokio::task::yield_now().await;
+        assert!(events.try_recv().is_err());
     }
 
     fn snap_of(pid: u32, start: u64) -> CollectOutput {
