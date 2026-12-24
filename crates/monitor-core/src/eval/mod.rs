@@ -277,6 +277,7 @@ impl SvcRt {
             && let Some(root) = find_by_identity(snap, &parent)
         {
             self.last_sample = Some(ExitSample {
+                resources: root.resources,
                 at: snap.hardware.timestamp,
                 cpu_usage_percent: root.cpu_usage_percent,
                 memory_bytes: root.memory_bytes,
@@ -1090,6 +1091,7 @@ impl Scheduler {
         //    F18:发布前先入环形缓冲 —— 发布出去的报告携带的即是含本轮样本的
         //    缓冲句柄 (control 侧拿到的快照不缺最新一轮)。
         metrics.host = snap.hardware.host.clone();
+        metrics.collection = snap.stats(now_mono);
         self.record_metrics_sample(now_wall, &metrics);
         // 只让发布的报告持有历史环，避免环内样本反向持有自身。
         metrics.history = self.metrics_history.clone();
@@ -4554,7 +4556,9 @@ mod tests {
 
     fn snap_of(pid: u32, start: u64) -> CollectOutput {
         CollectOutput {
+            timing: None,
             hardware: crate::model::snapshot::HardwareSnapshot {
+                system: None,
                 host: None,
                 timestamp: SystemTime::UNIX_EPOCH,
                 cpu_usage_percent: None,
@@ -4571,6 +4575,7 @@ mod tests {
             requested: vec![ProcessIdentity::new(pid, start)],
             collected_at: Instant::now(),
             processes: vec![ProcessSnapshot {
+                resources: None,
                 name: None,
                 uptime_secs: None,
                 children: vec![],

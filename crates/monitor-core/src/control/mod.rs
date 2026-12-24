@@ -566,7 +566,9 @@ async fn overview(
     // Keep the IP summary consistent with the interface sample, even between eval ticks.
     metrics.node_ips = hw.node_ips();
     metrics.host = hw.host.clone();
+    metrics.collection = snap.stats(std::time::Instant::now());
     Json(crate::model::control::Overview {
+        system: hw.system.clone(),
         per_core_usage: hw.per_core_usage.clone(),
         agent_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
         status: (*status).clone(),
@@ -593,6 +595,17 @@ async fn overview(
 fn append_snapshot(out: &mut String, snap: &CollectOutput) {
     use std::fmt::Write;
     let hw = &snap.hardware;
+    if let Some(c) = snap.stats(std::time::Instant::now()) {
+        for (key, v) in [
+            ("duration_ms", c.duration_ms),
+            ("age_ms", c.age_ms),
+            ("interval_ms", c.interval_ms),
+            ("stale", u64::from(c.stale)),
+            ("unavailable", u64::from(c.unavailable)),
+        ] {
+            let _ = writeln!(out, "service_watch_collection_{key} {v}");
+        }
+    }
     if let Some(cpu) = hw.cpu_usage_percent {
         let _ = writeln!(out, "service_watch_host_cpu_percent {cpu}");
     }
@@ -670,6 +683,17 @@ fn append_snapshot(out: &mut String, snap: &CollectOutput) {
     }
     for (i, n) in hw.networks.iter().enumerate() {
         let tag = labels(i, &n.name);
+        for (key, value) in [
+            ("mtu_bytes", n.mtu),
+            ("received_packets_total", n.rx_packets_total),
+            ("transmitted_packets_total", n.tx_packets_total),
+            ("received_errors_total", n.rx_errors_total),
+            ("transmitted_errors_total", n.tx_errors_total),
+        ] {
+            if let Some(v) = value {
+                let _ = writeln!(out, "service_watch_network_{key}{{{tag}}} {v}");
+            }
+        }
         for (name, value) in [
             ("received", n.rx_bytes_per_sec),
             ("transmitted", n.tx_bytes_per_sec),
@@ -721,6 +745,17 @@ fn append_snapshot(out: &mut String, snap: &CollectOutput) {
     }
     for p in &snap.processes {
         let pid = p.identity.pid.0;
+        if let Some(res) = p.resources {
+            for (key, value) in [
+                ("virtual_memory_bytes", res.virtual_memory_bytes),
+                ("read_bytes_total", res.read_bytes_total),
+                ("written_bytes_total", res.written_bytes_total),
+            ] {
+                if let Some(v) = value {
+                    let _ = writeln!(out, r#"service_watch_process_{key}{{pid="{pid}"}} {v}"#);
+                }
+            }
+        }
         if let Some(cpu) = p.cpu_usage_percent {
             let _ = writeln!(
                 out,
@@ -2569,6 +2604,11 @@ mod tests {
         let (mut shared, ..) = shared_with(16);
         let mut sample = StubCollector::failed("test".into()).collect(&[]);
         let interface = |name: &str, ips: &[&str]| crate::model::snapshot::NetIo {
+            mtu: None,
+            rx_packets_total: None,
+            tx_packets_total: None,
+            rx_errors_total: None,
+            tx_errors_total: None,
             rx_bytes_per_sec: None,
             tx_bytes_per_sec: None,
             name: name.into(),
@@ -2703,6 +2743,7 @@ mod tests {
             });
         snap.processes
             .push(crate::model::snapshot::ProcessSnapshot {
+                resources: None,
                 name: None,
                 uptime_secs: None,
                 children: vec![],

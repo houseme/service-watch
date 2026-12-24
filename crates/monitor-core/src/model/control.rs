@@ -141,6 +141,8 @@ pub enum ExitReason {
 /// Last matching sample, which can predate the actual exit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExitSample {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<super::snapshot::ProcessResources>,
     pub at: SystemTime,
     pub cpu_usage_percent: Option<f32>,
     pub memory_bytes: Option<u64>,
@@ -231,6 +233,8 @@ pub struct StatusReport {
 #[serde(default)]
 pub struct MetricsReport {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub collection: Option<CollectionStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<super::snapshot::HostMetrics>,
     /// Current interface addresses for node lookup. Absent on older agents.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -289,6 +293,7 @@ pub struct MetricsReport {
 /// Never includes configuration, environment, or raw collector error strings.
 #[derive(Serialize, Deserialize)]
 pub struct Overview {
+    pub system: Option<super::snapshot::SystemInfo>,
     #[serde(default)]
     pub per_core_usage: Vec<Option<f32>>,
     #[serde(default)]
@@ -306,4 +311,21 @@ pub struct Overview {
     pub voltages: Vec<super::snapshot::Voltage>,
     pub processes: Vec<super::snapshot::ProcessSnapshot>,
     pub degradations: Vec<String>,
+}
+
+/// Age is computed in the Agent monotonic clock domain, independent of Server time.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct CollectionStats {
+    /// Milliseconds between collection attempts, excluding collection work.
+    pub interval_ms: u64,
+    pub duration_ms: u64,
+    pub age_ms: u64,
+    pub stale: bool,
+    pub unavailable: bool,
+}
+
+impl CollectionStats {
+    pub fn healthy(self) -> bool {
+        !self.stale && !self.unavailable
+    }
 }

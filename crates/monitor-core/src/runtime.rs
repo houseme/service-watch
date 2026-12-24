@@ -628,9 +628,9 @@ pub(crate) fn collect_loop(
     Option<std::thread::JoinHandle<()>>,
 ) {
     // 初始快照：采集线程首采前，消费端看到的是诚实降级值 (不伪造 0)。
-    let initial: Arc<CollectOutput> =
-        Arc::new(StubCollector::failed("collect thread warming up".into()).collect(&[]));
-    let (tx, rx) = watch::channel(initial);
+    let mut initial = StubCollector::failed("collect thread warming up".into()).collect(&[]);
+    initial.timing = Some((interval, Duration::ZERO));
+    let (tx, rx) = watch::channel(Arc::new(initial));
     let spawned = std::thread::Builder::new()
         .name("monitor-collect".into())
         .spawn(move || {
@@ -644,15 +644,17 @@ pub(crate) fn collect_loop(
                     break;
                 }
                 watched_list.clone_from(&watched.lock().unwrap_or_else(|e| e.into_inner()));
-                let out = Arc::new(collect_with_retry(
+                let started = Instant::now();
+                let mut out = collect_with_retry(
                     &mut collector,
                     &mut retry_at,
                     &watched_list,
-                    Instant::now(),
+                    started,
                     safe_create_collector,
-                ));
+                );
+                out.timing = Some((interval, started.elapsed()));
                 // 最后一个接收端消失后无法重新订阅，宿主取消 run 时也要收尾。
-                if tx.send(out).is_err() {
+                if tx.send(Arc::new(out)).is_err() {
                     break;
                 }
                 std::thread::park_timeout(interval);

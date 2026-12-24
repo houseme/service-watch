@@ -213,6 +213,7 @@ mod tests {
 
     fn process(identity: ProcessIdentity) -> ProcessSnapshot {
         ProcessSnapshot {
+            resources: None,
             name: None,
             uptime_secs: None,
             children: vec![],

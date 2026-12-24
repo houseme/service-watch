@@ -7,6 +7,7 @@ use super::ids::ProcessIdentity;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct HardwareSnapshot {
+    pub system: Option<SystemInfo>,
     pub host: Option<HostMetrics>,
     /// 事件时间戳 (仅展示;一切时长判定用单调时钟)。
     pub timestamp: SystemTime,
@@ -61,6 +62,8 @@ pub enum SensorUnavailableReason {
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct DiskUsage {
+    pub file_system: Option<String>,
+    pub read_only: Option<bool>,
     #[serde(default)]
     pub read_bytes_per_sec: Option<f64>,
     #[serde(default)]
@@ -72,6 +75,11 @@ pub struct DiskUsage {
 
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct NetIo {
+    pub mtu: Option<u64>,
+    pub rx_packets_total: Option<u64>,
+    pub tx_packets_total: Option<u64>,
+    pub rx_errors_total: Option<u64>,
+    pub tx_errors_total: Option<u64>,
     #[serde(default)]
     pub rx_bytes_per_sec: Option<f64>,
     #[serde(default)]
@@ -115,6 +123,8 @@ pub struct Temperature {
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct ProcessSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<ProcessResources>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uptime_secs: Option<u64>,
@@ -135,6 +145,8 @@ pub enum Degradation {
     LoadUnavailable,
     UptimeUnavailable,
     DiskIoUnavailable,
+    DisksUnavailable,
+    NetworksUnavailable,
     TemperatureUnavailable {
         platform: &'static str,
     },
@@ -167,6 +179,8 @@ impl Degradation {
             Self::LoadUnavailable => "load_unavailable",
             Self::UptimeUnavailable => "uptime_unavailable",
             Self::DiskIoUnavailable => "disk_io_unavailable",
+            Self::DisksUnavailable => "disks_unavailable",
+            Self::NetworksUnavailable => "networks_unavailable",
             Self::TemperatureUnavailable { .. } => "temperature_unavailable",
             Self::TemperatureImplausible { .. } => "temperature_implausible",
             Self::CpuFirstSample { .. } => "cpu_first_sample",
@@ -181,6 +195,8 @@ impl Degradation {
 #[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct HostMetrics {
+    pub net_rx_errors_total: Option<u64>,
+    pub net_tx_errors_total: Option<u64>,
     pub sampled_at: Option<SystemTime>,
     pub uptime_secs: Option<u64>,
     pub load_average: Option<[f64; 3]>,
@@ -196,4 +212,23 @@ pub struct HostMetrics {
     pub net_rx_bytes_per_sec: Option<f64>,
     pub net_tx_bytes_per_sec: Option<f64>,
     pub max_temperature_celsius: Option<f32>,
+}
+
+/// Stable machine characteristics. Never includes hostname, usernames or paths.
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct SystemInfo {
+    pub os: String,
+    pub os_version: Option<String>,
+    pub kernel: Option<String>,
+    pub arch: String,
+    pub cpu_model: Option<String>,
+    pub logical_cpus: usize,
+    pub physical_cores: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, serde::Deserialize)]
+pub struct ProcessResources {
+    pub virtual_memory_bytes: Option<u64>,
+    pub read_bytes_total: Option<u64>,
+    pub written_bytes_total: Option<u64>,
 }

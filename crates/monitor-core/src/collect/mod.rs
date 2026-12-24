@@ -13,6 +13,8 @@ use crate::model::snapshot::{HardwareSnapshot, ProcessSnapshot};
 /// 一次采集的全部产出。
 #[derive(Debug, Clone)]
 pub struct CollectOutput {
+    /// Configured polling interval and measured cost of the complete collection.
+    pub timing: Option<(std::time::Duration, std::time::Duration)>,
     pub hardware: HardwareSnapshot,
     /// 本轮采集完成的单调时间，用于消费端快照代际与对账启动边界判定。
     pub collected_at: std::time::Instant,
@@ -20,6 +22,24 @@ pub struct CollectOutput {
     pub requested: Vec<crate::model::ids::ProcessIdentity>,
     /// 仅包含本轮 watched 集合内仍存活的进程 (部分刷新协议，§6.2)。
     pub processes: Vec<ProcessSnapshot>,
+}
+
+impl CollectOutput {
+    pub fn stats(&self, now: std::time::Instant) -> Option<crate::model::control::CollectionStats> {
+        let (interval, duration) = self.timing?;
+        let age = now.saturating_duration_since(self.collected_at);
+        let millis = |d: std::time::Duration| u64::try_from(d.as_millis()).unwrap_or(u64::MAX);
+        Some(crate::model::control::CollectionStats {
+            interval_ms: millis(interval),
+            duration_ms: millis(duration),
+            age_ms: millis(age),
+            stale: age
+                > interval
+                    .saturating_mul(2)
+                    .max(std::time::Duration::from_secs(1)),
+            unavailable: self.hardware.host.is_none(),
+        })
+    }
 }
 
 /// 同步采集器。实现必须：
@@ -76,6 +96,7 @@ impl Collector for StubCollector {
             source: self.init_error.clone().unwrap_or_else(|| "stub".into()),
         }];
         let mut hardware = HardwareSnapshot {
+            system: None,
             host: None,
             timestamp: std::time::SystemTime::now(),
             cpu_usage_percent: None,
@@ -91,10 +112,27 @@ impl Collector for StubCollector {
         };
         hardware.degradations.append(&mut degradations);
         CollectOutput {
+            timing: None,
             hardware,
             collected_at: std::time::Instant::now(),
             requested: watched.to_vec(),
             processes: Vec::new(),
         }
     }
+}
+
+#[test]
+fn sampling_age_uses_monotonic_time_and_a_one_second_floor() {
+    use std::time::Duration;
+    let mut out = StubCollector::default().collect(&[]);
+    let at = out.collected_at;
+    assert!(out.stats(at).is_none());
+    out.timing = Some((Duration::from_millis(100), Duration::from_millis(7)));
+    let stats = out.stats(at + Duration::from_secs(1)).unwrap();
+    assert!(stats.unavailable && !stats.stale);
+    assert_eq!(stats.duration_ms, 7);
+    assert!(out.stats(at + Duration::from_millis(1001)).unwrap().stale);
+    out.timing = Some((Duration::from_secs(5), Duration::ZERO));
+    assert!(!out.stats(at + Duration::from_secs(10)).unwrap().stale);
+    assert!(out.stats(at + Duration::from_secs(11)).unwrap().stale);
 }

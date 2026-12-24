@@ -5,14 +5,14 @@
 //! - CPU 首采在构造期完成：隔 [`sysinfo::MINIMUM_CPU_UPDATE_INTERVAL`] 双采样
 //!   `refresh_cpu_usage`(睡眠只发生这一次);之后每轮 `collect` 直接读数，绝不睡眠;
 //! - 每轮部分刷新:cpu_usage + memory + disks + networks + components(温度)+
-//!   Windows 有监测目标时刷新进程表以识别 cmd 子进程，其他平台将 watched PID 传入 `refresh_processes_specifics`，仅刷新 CPU / 内存;
+//!   Windows 有监测目标时刷新进程表以识别 cmd 子进程，其他平台将 watched PID 传入 `refresh_processes_specifics`，刷新 CPU / 内存 / I/O;
 //!   全量 `refresh_all` 禁止 (观测开销);
 //! - 本层上报内核观测的 `(pid, start_time)`，是否复用或死亡交给 eval 判定;
 //! - 温度逐值可信过滤 -20..=150 ℃(闭边界),越界丢弃 +
 //!   [`Degradation::TemperatureImplausible`];`tdev`/`als-temp` 等已知噪声源整条跳过;
 //!   同类 Degradation 每轮最多一条。
 
-use crate::model::snapshot::HostMetrics;
+use crate::model::snapshot::{HostMetrics, ProcessResources, SystemInfo};
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -75,6 +75,8 @@ fn init_or_warn<T>(
 
 /// sysinfo 0.40 同步采集器。独占 [`System`],由单一线程驱动 ([`Collector`] 契约)。
 pub struct SysCollector {
+    info: SystemInfo,
+    retry_devices: Instant,
     last_io: Option<Instant>,
     disk_totals: HashMap<(std::ffi::OsString, std::path::PathBuf), [u64; 2]>,
     net_totals: HashMap<String, [u64; 2]>,
@@ -111,7 +113,22 @@ impl SysCollector {
             cpu_ready = true,
             "sysinfo collector initialized"
         );
+        let info = SystemInfo {
+            os: System::name().unwrap_or_else(|_| std::env::consts::OS.into()),
+            os_version: System::os_version().ok(),
+            kernel: System::kernel_version().ok(),
+            arch: System::cpu_arch(),
+            cpu_model: system
+                .cpus()
+                .first()
+                .map(|c| c.brand().trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            physical_cores: System::physical_core_count().ok().filter(|v| *v > 0),
+            logical_cpus: system.cpus().len(),
+        };
         Ok(Self {
+            info,
+            retry_devices: Instant::now() + std::time::Duration::from_secs(30),
             last_io: None,
             disk_totals: HashMap::new(),
             net_totals: HashMap::new(),
@@ -203,6 +220,24 @@ impl Collector for SysCollector {
         let memory_used_bytes = self.system.used_memory();
 
         let now = Instant::now();
+        if now >= self.retry_devices {
+            if self.disks.is_none() {
+                self.disks = init_or_warn("disks", Disks::new_with_refreshed_list);
+            }
+            if self.networks.is_none() {
+                self.networks = init_or_warn("networks", Networks::new_with_refreshed_list);
+            }
+            if self.components.is_none() {
+                self.components = init_or_warn("components", Components::new_with_refreshed_list);
+            }
+            self.retry_devices = now + std::time::Duration::from_secs(30);
+        }
+        if self.disks.is_none() {
+            degradations.push(Degradation::DisksUnavailable);
+        }
+        if self.networks.is_none() {
+            degradations.push(Degradation::NetworksUnavailable);
+        }
         let elapsed = self
             .last_io
             .replace(now)
@@ -231,6 +266,9 @@ impl Collector for SysCollector {
                             rates(old, totals, elapsed)
                         };
                         DiskUsage {
+                            file_system: (!d.file_system().is_empty())
+                                .then(|| d.file_system().to_string_lossy().into_owned()),
+                            read_only: Some(d.is_read_only()),
                             read_bytes_per_sec,
                             write_bytes_per_sec,
                             name: d.name().to_string_lossy().into_owned(),
@@ -258,6 +296,11 @@ impl Collector for SysCollector {
                             rates(previous_networks.get(&name).copied(), totals, elapsed);
                         self.net_totals.insert(name.clone(), totals);
                         NetIo {
+                            mtu: (data.mtu() > 0).then(|| data.mtu()),
+                            rx_packets_total: Some(data.total_packets_received()),
+                            tx_packets_total: Some(data.total_packets_transmitted()),
+                            rx_errors_total: Some(data.total_errors_on_received()),
+                            tx_errors_total: Some(data.total_errors_on_transmitted()),
                             rx_bytes_per_sec,
                             tx_bytes_per_sec,
                             ips: data.ip_networks().iter().map(|net| net.addr).collect(),
@@ -298,7 +341,8 @@ impl Collector for SysCollector {
                 ProcessRefreshKind::nothing()
                     .without_tasks()
                     .with_cpu()
-                    .with_memory(),
+                    .with_memory()
+                    .with_disk_usage(),
             )
         };
         tracing::debug!(refreshed, requested = pids.len(), "partial process refresh");
@@ -307,14 +351,25 @@ impl Collector for SysCollector {
         // start_time)。PID 复用判定在消费端 (eval):预期身份与观测身份不符
         // → 原进程已死/被复用，由 eval 采纳或判死 (DESIGN §8.3;±2s 容差吸收
         // spawn 侧本地钟与内核记账的跨秒失配)。本层是事实观察者，不做裁决。
-        let sample = |process: &sysinfo::Process| ProcessSnapshot {
-            name: Some(process.name().to_string_lossy().into_owned()),
-            uptime_secs: Some(process.run_time()),
-            children: Vec::new(),
-            identity: ProcessIdentity::new(process.pid().as_u32(), process.start_time()),
-            cpu_usage_percent: Some(process.cpu_usage()),
-            memory_bytes: Some(process.memory()),
-            status: Some(process.status().to_string()),
+        let sample = |process: &sysinfo::Process| {
+            let io = process.disk_usage();
+            // Zero for both counters can mean unavailable statistics.
+            let known = io.total_read_bytes != 0 || io.total_written_bytes != 0;
+            ProcessSnapshot {
+                resources: Some(ProcessResources {
+                    virtual_memory_bytes: (process.virtual_memory() > 0)
+                        .then(|| process.virtual_memory()),
+                    read_bytes_total: known.then_some(io.total_read_bytes),
+                    written_bytes_total: known.then_some(io.total_written_bytes),
+                }),
+                name: Some(process.name().to_string_lossy().into_owned()),
+                uptime_secs: Some(process.run_time()),
+                children: Vec::new(),
+                identity: ProcessIdentity::new(process.pid().as_u32(), process.start_time()),
+                cpu_usage_percent: Some(process.cpu_usage()),
+                memory_bytes: Some(process.memory()),
+                status: Some(process.status().to_string()),
+            }
         };
         let processes: Vec<ProcessSnapshot> = pids
             .iter()
@@ -366,6 +421,14 @@ impl Collector for SysCollector {
         }
         let memory = memory_total_bytes > 0;
         let host = HostMetrics {
+            net_rx_errors_total: networks
+                .iter()
+                .filter_map(|n| n.rx_errors_total)
+                .reduce(u64::saturating_add),
+            net_tx_errors_total: networks
+                .iter()
+                .filter_map(|n| n.tx_errors_total)
+                .reduce(u64::saturating_add),
             sampled_at: Some(timestamp),
             uptime_secs,
             load_average,
@@ -402,9 +465,11 @@ impl Collector for SysCollector {
                 .reduce(f32::max),
         };
         CollectOutput {
+            timing: None,
             collected_at: std::time::Instant::now(),
             requested: watched.to_vec(),
             hardware: HardwareSnapshot {
+                system: Some(self.info.clone()),
                 timestamp,
                 host: Some(host),
                 cpu_usage_percent,
@@ -458,6 +523,9 @@ mod tests {
             out.hardware.memory_used_bytes > 0,
             "memory_used_bytes must be > 0"
         );
+        let info = out.hardware.system.as_ref().unwrap();
+        assert!(!info.os.is_empty());
+        assert!(info.logical_cpus > 0);
         let host = out.hardware.host.as_ref().unwrap();
         assert_eq!(host.sampled_at, Some(out.hardware.timestamp));
         assert_eq!(host.memory_used_bytes, Some(out.hardware.memory_used_bytes));
@@ -535,7 +603,7 @@ mod tests {
             "上报观测身份 (内核记账)"
         );
         assert!(
-            snap.cpu_usage_percent.is_some(),
+            snap.resources.is_some() && snap.cpu_usage_percent.is_some(),
             "已刷新进程必须有 cpu 读数"
         );
         assert!(
