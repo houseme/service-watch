@@ -480,6 +480,9 @@ where
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckCfg {
     pub name: String,
+    /// Explicit opt-in for HTTP/TCP recovery. Same-name checks remain alert only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recover_service: Option<String>,
     #[serde(flatten)]
     pub kind: CheckKindCfg,
     #[serde(with = "dur", default = "dur::default_check_interval")]
@@ -688,7 +691,100 @@ pub struct WatchCfg {
 // 解析入口与校验
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Binding {
+    Service(usize),
+    Watch(usize),
+    Independent,
+}
+
 impl Config {
+    pub(crate) fn binding(&self, check: &CheckCfg) -> std::result::Result<Binding, String> {
+        let error = |reason: &str| format!("check {:?}: {reason}", check.name);
+        if let Some(target) = &check.recover_service {
+            if matches!(check.kind, CheckKindCfg::Process { .. }) {
+                return Err(error("recover_service is only allowed for HTTP/TCP"));
+            }
+            if cfg!(not(feature = "probe-http")) && matches!(check.kind, CheckKindCfg::Http { .. })
+            {
+                return Err(error("recover_service for HTTP requires probe-http"));
+            }
+            return self
+                .services
+                .iter()
+                .position(|s| &s.name == target)
+                .map(Binding::Service)
+                .ok_or_else(|| {
+                    error(&format!(
+                        "recover_service requires an exact service name: {target:?}"
+                    ))
+                });
+        }
+        let CheckKindCfg::Process {
+            process,
+            private_bytes_threshold_mib: None,
+            ..
+        } = &check.kind
+        else {
+            return Ok(Binding::Independent);
+        };
+        if process.starts_with("pid:") {
+            return Ok(Binding::Independent);
+        }
+        let mut candidates = Vec::new();
+        for (i, s) in self.services.iter().enumerate() {
+            if process.strip_prefix("service:").map_or_else(
+                || !process.starts_with("watch:") && s.name.ends_with(process),
+                |v| v == s.name,
+            ) {
+                candidates.push((Binding::Service(i), format!("service:{}", s.name)));
+            }
+        }
+        for (i, w) in self.watches.iter().enumerate() {
+            if process.strip_prefix("watch:").map_or_else(
+                || !process.starts_with("service:") && w.name.ends_with(process),
+                |v| v == w.name,
+            ) {
+                candidates.push((Binding::Watch(i), format!("watch:{}", w.name)));
+            }
+        }
+        match candidates.as_slice() {
+            [(binding, _)] => Ok(*binding),
+            [] => Err(error(&format!(
+                "unknown process {process:?}, use service:NAME, watch:NAME or pid:N"
+            ))),
+            _ => {
+                let mut choices = candidates
+                    .into_iter()
+                    .map(|(_, name)| name)
+                    .collect::<Vec<_>>();
+                choices.sort();
+                Err(error(&format!(
+                    "ambiguous process {process:?}, specify one of {}",
+                    choices.join(", ")
+                )))
+            }
+        }
+    }
+
+    /// Read-only binding preview. No service or probe is started.
+    pub fn check_bindings(&self) -> Vec<String> {
+        self.checks
+            .iter()
+            .map(|c| {
+                let target = match self.binding(c) {
+                    Ok(Binding::Service(i)) => {
+                        format!("service:{} (recovery enabled)", self.services[i].name)
+                    }
+                    Ok(Binding::Watch(i)) => format!("watch:{} (alert only)", self.watches[i].name),
+                    Ok(Binding::Independent) => "alert only".into(),
+                    Err(e) => e,
+                };
+                format!("{} -> {target}", c.name)
+            })
+            .collect()
+    }
+
     pub fn from_toml_str(s: &str) -> Result<Self> {
         let cfg: Config = toml::from_str(s)?;
         cfg.validate().map_err(|errs| {
@@ -790,6 +886,9 @@ impl Config {
         }
 
         for c in &self.checks {
+            if let Err(e) = self.binding(c) {
+                say(&mut errs, e);
+            }
             if c.name.trim().is_empty() {
                 say(&mut errs, "check: name is blank".to_string());
             }

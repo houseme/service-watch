@@ -46,7 +46,7 @@ interval = "10s"
 timeout = "5s"
 ```
 
-When a check shares a name with a service, its health verdict feeds that service's recovery decisions; independently named checks provide alerting only. The full configuration covers webhooks, dependencies, restart policies and attach targets — adjust the paths in the example to your machine. [Full configuration reference](config/config.example.toml)
+HTTP and TCP checks alert by default. Set `recover_service = "my-app"` explicitly to feed a supervised service. For process checks prefer `process = "service:my-app"` or `process = "watch:my-app"`. Ambiguous names fail validation. `pid:N` and Windows Private Bytes checks only alert. Preview bindings with `monitor-agent --check-config FILE`. The full configuration covers webhooks, dependencies, restart policies and attach targets — adjust the paths in the example to your machine. [Full configuration reference](config/config.example.toml)
 
 ```bash
 ./target/release/monitor-agent --config service-watch.toml

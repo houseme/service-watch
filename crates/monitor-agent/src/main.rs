@@ -98,7 +98,10 @@ fn main() {
     // --check-config:离线校验 (DESIGN §9.3:配置错误 = 1)
     if let Some(path) = cli.check_config.as_deref() {
         match monitor_core::config::Config::from_path(path) {
-            Ok(_) => {
+            Ok(cfg) => {
+                for binding in cfg.check_bindings() {
+                    println!("{binding}");
+                }
                 println!("config ok: {}", path.display());
                 std::process::exit(0);
             }

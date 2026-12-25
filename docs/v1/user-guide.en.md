@@ -64,7 +64,7 @@ With these concepts in place, the configuration and operations in later chapters
 | **service** | `[[service]]` | A process spawned (and revived) by the agent: monitoring + alerting + **automatic crash revival**, governed by the restart policy |
 | **watch** | `[[watch]]` | "Adopted" monitoring of an existing process: read-only, never killed/restarted; identified by `pid` or `pidfile` |
 
-**Same-name binding rule**: when a check shares a `name` with a service, that check's health verdict feeds the service's recovery decisions (sustained health failure can trigger revival); independently named checks provide alerting only.
+HTTP and TCP checks alert by default. Set `recover_service = "my-app"` explicitly to feed a supervised service. For process checks prefer `process = "service:my-app"` or `process = "watch:my-app"`. Ambiguous names fail validation. `pid:N` and Windows Private Bytes checks only alert. Preview bindings with `monitor-agent --check-config FILE`.
 
 ### 2.2 Check State Machine & Incidents
 
@@ -195,7 +195,7 @@ curl -fsS http://127.0.0.1:9170/ready     # 200 = config loaded + scheduler star
 
 Open [http://127.0.0.1:9170/](http://127.0.0.1:9170/) in a browser for the read-only status page (with sparklines of key metrics).
 
-### 4.2 Adding Process Revival (service + same-name check)
+### 4.2 Adding Process Revival (explicit service binding)
 
 ```toml
 [[service]]
@@ -217,7 +217,8 @@ confirmations = 2
 hung_action = "restart"
 
 [[check]]
-name = "my-app"                      # same name as the service → feeds recovery decisions
+name = "my-app-http"
+recover_service = "my-app"
 kind = "http"
 url = "http://127.0.0.1:8080/healthz"
 interval = "10s"

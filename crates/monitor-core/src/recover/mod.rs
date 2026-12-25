@@ -302,6 +302,11 @@ impl RecoveryFsm {
         }
     }
 
+    pub(crate) fn forget_probe_evidence(&mut self) {
+        self.suspect_confirmations = 0;
+        self.last_health = None;
+    }
+
     /// 检查状态机级别变化 (健康类失败触发 Suspect/二次确认;§8.1 触发契约)。
     pub fn on_health(&mut self, now: Instant, level: HealthLevel) -> Vec<RecoverAction> {
         self.last_health = Some(level);

@@ -422,11 +422,15 @@ journal 重放维护 open incident 集合 (Alert/Escalate 开门并刷新 severi
 
 ## 8. 恢复模型 (supervise)
 
+### 服务与检查的绑定
+
+以 `Config::binding` 为配置校验、调度和热重载的公共规则。普通进程检查用 `service:名称` 精确绑定监管服务，`watch:名称` 只观察。兼容唯一后缀，多个候选拒绝加载，重载禁止同一后缀在未显式选择时改绑。裸 PID、Private Bytes 与内存取证不进入服务恢复。HTTP/TCP 只有显式指定 `recover_service` 才进入同一个状态机，绑定变化清除旧证据。控制命令和审计回执见[操作指南](docs/OPERATIONS.md)。
+
 ### 8.1 触发契约 (统一三文档矛盾)
 
 | 判定 | 依据 | 路径 |
 |---|---|---|
-| **确定性死亡** | 亲生进程退出事件 (reaper);或 attach 目标 liveness 连续 `confirmations` 次查无 `(pid,start_time)` | 直接 → Recovering(无需二次确认) |
+| **确定性死亡** | 亲生进程退出事件 (reaper);或受监管目标 liveness 连续 `confirmations` 次查无 `(pid,start_time)` | 直接 → Recovering(无需二次确认) |
 | **健康类失败**(进程在但 probe 连续失败达阈值) | 检查状态机 Critical 且 liveness 存活 | → Suspect，连续 `confirmations` 次确认 → Recovering |
 | **挂死 (Hung)** | Critical 且 liveness 存活且失败均为超时 | 同上;Recovering 优先 `hung_action` |
 

@@ -62,6 +62,12 @@ fn service_cfg(name: &str, command: &str, args: &[&str], max_restarts: u32) -> S
 }
 
 async fn spawn_agent(services: Vec<ServiceCfg>) -> Harness {
+    spawn_with_checks(services, vec![]).await
+}
+async fn spawn_with_checks(
+    services: Vec<ServiceCfg>,
+    checks: Vec<monitor_core::config::CheckCfg>,
+) -> Harness {
     let tmp = tempfile_guard::TempDir(std::env::temp_dir().join(format!(
         "sw-supervise-test-{}-{}",
         std::process::id(),
@@ -69,6 +75,7 @@ async fn spawn_agent(services: Vec<ServiceCfg>) -> Harness {
     )));
     let cfg = Config {
         services,
+        checks,
         collect: monitor_core::config::CollectCfg {
             memory_threshold_mib: Default::default(),
             interval: Duration::from_millis(200),
@@ -322,6 +329,68 @@ async fn launch_failure_exposes_category_and_retry_without_command_or_fake_exit(
         !serde_json::to_string(&*report)
             .unwrap()
             .contains("sw-private-path")
+    );
+    h.task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_tcp_only_restarts_explicitly_bound_service() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+    let check = |name: &str, recover_service: Option<String>| monitor_core::config::CheckCfg {
+        name: name.into(),
+        recover_service,
+        kind: monitor_core::config::CheckKindCfg::Tcp { addr },
+        interval: Duration::from_millis(250),
+        timeout: Duration::from_millis(100),
+    };
+    let services = ["observe", "manage"]
+        .map(|name| service_cfg(name, "/bin/sleep", &["15"], 5))
+        .to_vec();
+    let mut h = spawn_with_checks(
+        services,
+        vec![
+            check("observe", None),
+            check("network", Some("manage".into())),
+        ],
+    )
+    .await;
+    let first = wait_for(&mut h.status_rx, Duration::from_secs(5), |r| {
+        r.targets.iter().filter(|t| t.identity.is_some()).count() == 2
+    })
+    .await;
+    let id = |name: &str| {
+        first
+            .targets
+            .iter()
+            .find(|t| t.name == name && t.service.is_some())
+            .unwrap()
+            .identity
+            .unwrap()
+    };
+    let managed = id("manage");
+    let report = wait_for(&mut h.status_rx, Duration::from_secs(10), |r| {
+        r.targets
+            .iter()
+            .any(|t| t.name == "manage" && t.identity.is_some_and(|i| i != managed))
+    })
+    .await;
+    let observe = report
+        .targets
+        .iter()
+        .find(|t| t.name == "observe" && t.service.is_some())
+        .unwrap();
+    assert_eq!(observe.identity, Some(id("observe")));
+    assert_eq!(observe.restarts_in_window, 0);
+    assert_eq!(
+        report
+            .targets
+            .iter()
+            .find(|t| t.name == "manage")
+            .unwrap()
+            .restarts_in_window,
+        1
     );
     h.task.abort();
 }

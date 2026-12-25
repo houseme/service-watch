@@ -64,7 +64,7 @@ service-watch 是用 Rust 2024 编写的**跨平台服务与硬件监控工具**
 | **service(监管)** | `[[service]]` | agent 亲生拉起的进程:监控 + 告警 + **崩溃自动拉活**,受重启策略约束 |
 | **watch(attach)** | `[[watch]]` | 已有进程的"收养"监控:只读,永不杀/重启;以 `pid` 或 `pidfile` 标识 |
 
-**同名绑定规则**:某 check 与某 service 同 `name` 时,该 check 的健康结论参与该 service 的恢复判定(健康失败达到条件会触发拉活);独立命名的 check 只提供告警。
+HTTP 和 TCP 默认只告警。显式设置 `recover_service = "my-app"` 后才参与受监管服务的恢复。进程检查优先使用 `service:my-app` 或 `watch:my-app`，存在多个匹配时拒绝加载。`pid:N` 和 Windows Private Bytes 检查只告警。用 `monitor-agent --check-config 文件` 预览绑定。
 
 ### 2.2 检查状态机与事故(incident)
 
@@ -195,7 +195,7 @@ curl -fsS http://127.0.0.1:9170/ready     # 200 = 配置加载 + 调度已启动
 
 浏览器打开 [http://127.0.0.1:9170/](http://127.0.0.1:9170/) 查看只读状态页(含关键指标迷你折线)。
 
-### 4.2 加入进程拉活(service + 同名 check)
+### 4.2 加入进程拉活（显式绑定服务）
 
 ```toml
 [[service]]
@@ -217,7 +217,8 @@ confirmations = 2
 hung_action = "restart"
 
 [[check]]
-name = "my-app"                      # 与 service 同名 → 健康结论参与恢复判定
+name = "my-app-http"
+recover_service = "my-app"
 kind = "http"
 url = "http://127.0.0.1:8080/healthz"
 interval = "10s"

@@ -468,11 +468,6 @@ impl ProbeJob {
 // 构建
 // ---------------------------------------------------------------------------
 
-/// 名称匹配：精确或目标名以探测名结尾 ("尾匹配",任务约定)。
-fn target_name_matches(target: &str, probe: &str) -> bool {
-    target == probe || target.ends_with(probe)
-}
-
 /// 按 pid 查找快照并做身份容差匹配 (评审 P2:spawn 侧本地墙钟与内核记账存在
 /// 跨秒失配，±2s 内视为同一进程;调用方以返回的**观测身份**为准)。
 pub(crate) fn find_by_identity<'a>(
@@ -632,7 +627,7 @@ impl Scheduler {
             maintenance: maintenance::MaintenanceWindow::from_cfgs(&cfg.maintenance),
             maintenance_in_window: std::collections::HashMap::new(),
         };
-        sched.rebind();
+        sched.rebind(cfg);
         sched
     }
 
@@ -1042,7 +1037,7 @@ impl Scheduler {
                     out
                 }
                 CheckKindCfg::Process { process, .. } => {
-                    self.resolve_process_target(process, &snap, h)
+                    self.resolve_process_target(idx, process, &snap, h)
                 }
                 _ => ResolvedProbe::default(),
             };
@@ -1349,13 +1344,15 @@ impl Scheduler {
                 .checks
                 .iter()
                 .any(|&ci| ci != idx && self.checks[ci].state.level() == HealthLevel::Critical);
-            let feed = if level == HealthLevel::Ok {
-                !sibling_critical
+            // A first success can leave the incident Critical while waiting for
+            // success_threshold. It is never a second failure confirmation.
+            let evidence = if ok && level == HealthLevel::Critical {
+                HealthLevel::Warning
             } else {
-                true
+                level
             };
-            if feed {
-                let actions = self.svcs[sidx].fsm.on_health(now_mono, level);
+            if !sibling_critical || evidence == HealthLevel::Critical {
+                let actions = self.svcs[sidx].fsm.on_health(now_mono, evidence);
                 self.exec_actions(sidx, actions, now_mono, now_wall, h)
                     .await;
             }
@@ -1903,7 +1900,13 @@ impl Scheduler {
                         self.svcs[sidx].last_spawn = Some(now_mono);
                         self.svcs[sidx].spawn_error = None;
                         for &idx in &self.svcs[sidx].checks {
-                            self.checks[idx].next_due = now_mono;
+                            let check = &mut self.checks[idx];
+                            if let Some(job) = check.in_flight.take() {
+                                job.abort();
+                            }
+                            check.observed = None;
+                            check.state = CheckStateMachine::new(self.thresholds);
+                            check.next_due = now_mono;
                         }
                         // SCM 目标 (G 线):无 (pid,start_time) 身份链 —— 走
                         // on_scm_spawn_ok(→ Starting，不落 identity);liveness
@@ -2824,6 +2827,22 @@ impl Scheduler {
             )));
         }
 
+        for check in &new.checks {
+            let binding = new.binding(check).map_err(CoreError::Config)?;
+            if let CheckKindCfg::Process{process,private_bytes_threshold_mib:None,..}=&check.kind
+                && !process.contains(':')
+                && let Some((idx,_))=self.checks.iter().enumerate().find(|(_,old)|old.cfg.name==check.name
+                    && matches!(&old.cfg.kind, CheckKindCfg::Process{process:p,..} if p==process))
+            {
+                let (previous,_)=self.labels(idx);
+                let changed=match binding {
+                    crate::config::Binding::Service(i)=>self.checks[idx].bound_service.is_none() || new.services[i].name!=previous,
+                    crate::config::Binding::Watch(i)=>self.checks[idx].bound_watch.is_none() || new.watches[i].name!=previous,
+                    _=>false,
+                };
+                if changed{return Err(CoreError::Config(format!("check {} would switch away from {previous}; use service:NAME or watch:NAME",check.name)))}
+            }
+        }
         // 非拓扑段变更检测：如实记录 (仍应用拓扑，不热应用)。
         for section in reload::diff_sections(&self.active_cfg, &new) {
             tracing::warn!(
@@ -3061,12 +3080,26 @@ impl Scheduler {
         self.watches = new_watches;
         self.svcs = new_svcs;
         self.checks = new_checks;
-        self.rebind();
+        self.rebind(&new);
         for (i, old_label, old_binding, changed) in kept_old_labels {
             let new_label = self.labels(i);
             let rt = &mut self.checks[i];
             let rebound = new_label != old_label
                 || old_binding != (rt.bound_service.is_some(), rt.bound_watch.is_some());
+            if rebound || (changed && (old_binding.0 || rt.bound_service.is_some())) {
+                rt.observed = None;
+                rt.state = CheckStateMachine::new(self.thresholds);
+                rt.last_process_sample = None;
+                rt.last_transition_wall = None;
+                rt.next_due = now_mono;
+                for svc in &mut self.svcs {
+                    if (old_binding.0 && svc.cfg.name == old_label.0)
+                        || (rt.bound_service.is_some() && svc.cfg.name == new_label.0)
+                    {
+                        svc.fsm.forget_probe_evidence();
+                    }
+                }
+            }
             if new_label != old_label {
                 tracing::info!(
                     check = %rt.cfg.name,
@@ -3277,57 +3310,28 @@ impl Scheduler {
     }
 
     /// 启动与热重载统一重建绑定关系 (check ↔ service / check ↔ watch)。
-    fn rebind(&mut self) {
-        // check → service(process 检查按名称尾匹配)。
-        for c in &mut self.checks {
-            c.bound_service = match &c.cfg.kind {
-                // Private commit warnings are standalone. Never feed service recovery.
-                CheckKindCfg::Process {
-                    process,
-                    private_bytes_threshold_mib: None,
-                    ..
-                } => self
-                    .svcs
-                    .iter()
-                    .position(|s| target_name_matches(&s.cfg.name, process)),
-                _ => None,
-            };
-        }
+    fn rebind(&mut self, cfg: &Config) {
+        use crate::config::Binding;
         for s in &mut self.svcs {
             s.checks.clear();
         }
-        for (i, c) in self.checks.iter().enumerate() {
-            if let Some(s) = c.bound_service {
-                self.svcs[s].checks.push(i);
-            }
-        }
-        // check → watch(未被服务绑定的 process 检查;名称尾匹配或 "pid:N")。
         for w in &mut self.watches {
             w.checks.clear();
         }
         for (i, c) in self.checks.iter_mut().enumerate() {
-            if c.bound_service.is_some() {
-                c.bound_watch = None;
-                continue;
-            }
-            let CheckKindCfg::Process {
-                process,
-                private_bytes_threshold_mib: None,
-                ..
-            } = &c.cfg.kind
-            else {
-                c.bound_watch = None;
-                continue;
-            };
-            let widx = self.watches.iter().position(|w| {
-                target_name_matches(&w.name, process)
-                    || w.identity.is_some_and(|ident| {
-                        process.strip_prefix("pid:") == Some(&ident.pid.0.to_string())
-                    })
-            });
-            c.bound_watch = widx;
-            if let Some(widx) = widx {
-                self.watches[widx].checks.push(i);
+            c.bound_service = None;
+            c.bound_watch = None;
+            match cfg.binding(&c.cfg) {
+                Ok(Binding::Service(index)) => {
+                    c.bound_service = Some(index);
+                    self.svcs[index].checks.push(i);
+                }
+                Ok(Binding::Watch(index)) => {
+                    c.bound_watch = Some(index);
+                    self.watches[index].checks.push(i);
+                }
+                Ok(Binding::Independent) => {}
+                Err(error) => tracing::error!(%error,"invalid binding; no recovery"),
             }
         }
     }
@@ -3439,6 +3443,7 @@ impl Scheduler {
     /// 解析 process 检查目标身份 (见模块 doc「进程名匹配」)。
     fn resolve_process_target(
         &self,
+        idx: usize,
         process: &str,
         snap: &CollectOutput,
         h: &SchedulerHandles,
@@ -3479,12 +3484,9 @@ impl Scheduler {
             return out;
         }
 
-        // 与 build/rebind 使用同一优先级，避免同名 watch 的指标驱动服务恢复。
-        if let Some(s) = self
-            .svcs
-            .iter()
-            .find(|s| target_name_matches(&s.cfg.name, process))
-        {
+        let check = &self.checks[idx];
+        if let Some(sidx) = check.bound_service {
+            let s = &self.svcs[sidx];
             if let Some(ident) =
                 h.pm.identity(&s.cfg.name)
                     .or_else(|| s.orphan.as_ref().map(OrphanTracker::identity))
@@ -3493,11 +3495,8 @@ impl Scheduler {
             }
             return out;
         }
-        if let Some(w) = self
-            .watches
-            .iter()
-            .find(|w| target_name_matches(&w.name, process))
-            && let Some(ident) = w.identity
+        if let Some(widx) = check.bound_watch
+            && let Some(ident) = self.watches[widx].identity
         {
             adopt_observed(&mut out, snap, ident);
         }
@@ -5729,6 +5728,7 @@ mod tests {
         let mut new_cfg = reload_test_cfg();
         new_cfg.checks.retain(|c| c.name != "c1");
         new_cfg.checks.push(CheckCfg {
+            recover_service: None,
             name: "c2".into(),
             kind: CheckKindCfg::Tcp {
                 addr: "127.0.0.1:5001".parse().unwrap(),
@@ -6011,6 +6011,7 @@ mod tests {
 
         let mut new_cfg = reload_test_cfg();
         new_cfg.checks.push(CheckCfg {
+            recover_service: None,
             name: "c2".into(),
             kind: CheckKindCfg::Tcp {
                 addr: "127.0.0.1:5001".parse().unwrap(),
@@ -6344,6 +6345,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn suffix_cannot_silently_retarget_on_reload() {
+        let config = |name: &str, target: &str| {
+            Config::from_toml_str(&format!("[[service]]\nname='{name}'\ncommand='unused'\n[[check]]\nname='load'\nkind='process'\nprocess='{target}'\nmem_threshold_mb=10")).unwrap()
+        };
+        let mut scheduler = Scheduler::build(&config("west-api", "api"));
+        let (mut h, _j, _s, _m) = reload_handles();
+        scheduler.checks[0].state.observe(false);
+        assert!(
+            scheduler
+                .apply_reload(
+                    config("east-api", "api"),
+                    &mut h,
+                    Instant::now(),
+                    SystemTime::now()
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(scheduler.labels(0).0, "west-api");
+        scheduler
+            .apply_reload(
+                config("east-api", "service:east-api"),
+                &mut h,
+                Instant::now(),
+                SystemTime::now(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(scheduler.labels(0).0, "east-api");
+        assert_eq!(scheduler.checks[0].state.consecutive_failures(), 0);
+    }
+
+    #[tokio::test]
     async fn tracked_controls_confirm_new_probes_and_rejections() {
         let cfg = reload_test_cfg();
         let (mut h, _j, _s, _m) = reload_handles();
@@ -6384,6 +6418,24 @@ mod tests {
         assert_eq!(r.checks_ok, Some(false));
     }
 
+    #[cfg(feature = "probe-http")]
+    #[test]
+    fn roadmap_rejects_ambiguous_process_and_supports_explicit_health_target() {
+        for services in [["edge-api", "api"], ["api", "edge-api"]] {
+            let header = services
+                .iter()
+                .map(|name| format!("[[service]]\nname='{name}'\ncommand='unused'\n"))
+                .collect::<String>();
+            let process = "[[check]]\nname='cpu'\nkind='process'\ncpu_threshold=90.0\nprocess=";
+            assert!(Config::from_toml_str(&format!("{header}{process}'api'")).is_err());
+            let cfg=Config::from_toml_str(&format!("{header}{process}'service:api'\n[[check]]\nname='api'\nkind='tcp'\naddr='127.0.0.1:1'\n[[check]]\nname='live'\nkind='http'\nurl='http://localhost/'\nrecover_service='api'")).unwrap();
+            let s = Scheduler::build(&cfg);
+            assert_eq!(s.svcs[s.checks[0].bound_service.unwrap()].cfg.name, "api");
+            assert_eq!(s.checks[1].bound_service, None);
+            assert_eq!(s.checks[2].bound_service, s.checks[0].bound_service);
+        }
+    }
+
     #[tokio::test]
     async fn service_binding_precedes_same_named_watch_during_resolution() {
         let cfg = Config::from_toml_str(
@@ -6397,7 +6449,7 @@ mod tests {
             [[check]]
             name = "proc"
             kind = "process"
-            process = "app"
+            process = "service:app"
             cpu_threshold = 10.0
         "#,
         )
@@ -6407,7 +6459,7 @@ mod tests {
         let ident = ProcessIdentity::new(1234, 100);
         sched.watches[0].identity = Some(ident);
         assert_eq!(sched.checks[0].bound_service, Some(0));
-        let resolved = sched.resolve_process_target("app", &snap_of(1234, 100), &h);
+        let resolved = sched.resolve_process_target(0, "service:app", &snap_of(1234, 100), &h);
         assert!(
             resolved.snapshot.is_none(),
             "a watch reading cannot be attributed to an unstarted service"
