@@ -167,10 +167,7 @@ chmod 0600 client-ca-key.pem client-key.pem
     --token "$SERVICE_WATCH_TOKEN" status
   ```
 
-- **信任链三件套可叠加**:TLS(§1.2d)+ Bearer token(F23,`--token`) +
-  mTLS(F38,`--client-cert/--client-key`) 独立配置、独立生效 —— 同时配置
-  互不排斥;`--insecure` 只跳过**服务端证书校验**,不影响客户端证书要求
-  (服务端仍会要求证书，mTLS 场景下 `--insecure` 不能替代证书)。
+- **证书和令牌可以同时启用。** 用 `--ca-cert` 信任私有 CA，客户端身份用 `--client-cert` 和 `--client-key`。同时指定令牌时，握手成功后仍需验证令牌。CLI 拒绝把 `--insecure` 与 CA 或客户端身份参数组合。更多示例见 [TLS 部署指南](TLS.md)。
 - **加载失败早退**:CA 文件缺失/坏 PEM/无证书段 → 启动装配期退出码 2(与
   服务端证书同列);CA 解析为严格模式：证书段逐段校验 (add 失败即拒),非证书段静默跳过，空文件/无证书段拒绝，不做宽容收集。
 - **轮换 = 重启**:CA 与证书同列加载驻留内存;增删客户端信任、换 CA、

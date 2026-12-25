@@ -649,7 +649,7 @@ Default `http://127.0.0.1:9170`.
 ### 10.3 monitorctl Commands
 
 ```bash
-monitorctl [--url <URL>] [--token <TOKEN>] [--insecure]
+monitorctl [--url <URL>] [--token <TOKEN>] [--ca-cert <PATH> | --insecure]
            [--client-cert <PATH> --client-key <PATH>] <COMMAND>
 ```
 
@@ -690,7 +690,7 @@ monitorctl [--url <URL>] [--token <TOKEN>] [--insecure]
      -subj "/CN=service-watch" -addext "subjectAltName=IP:127.0.0.1,DNS:localhost"
    ```
 
-   monitorctl's `--url https://...` validates against the system trust store; install your private CA into the system trust store, or use `--insecure` for throwaway tests (**test scenarios only** — disabling validation makes MITM undetectable).
+   `monitorctl --url https://...` uses system roots by default. Specify `--ca-cert` for a private CA bundle. The CLI rejects `--insecure` together with custom trust or client identities. See [TLS configuration](../TLS.md).
 
 2. **Bearer token (F23)**: with `[control] token = "..."`, every endpoint except `GET /health` and the static `GET /ui` login page requires `Authorization: Bearer <token>`; missing or wrong → 401 (failure reasons are not distinguished; constant-time comparison; the token never enters logs). Without a token configured the agent ignores any Authorization header.
 

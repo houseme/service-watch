@@ -5,6 +5,13 @@ Format based on [Keep a Changelog](https://keepachangelog.com/); versioning: 0.x
 
 ## [Unreleased]
 
+### TLS 与双向认证
+
+- Fleet 和 Updater 增加 HTTPS 与强制 mTLS 监听，保留原有令牌、分组、签名与回环限制。节点、升级器、告警和推送可分别配置私有 CA 及客户端证书。新增 Docker mTLS 部署模式。
+- PostgreSQL 可通过 `postgres_tls` 使用加密连接和客户端身份。未配置时仍只允许单个回环 IP。详见 [证书配置](docs/TLS.md)。
+- `monitorctl` 增加 `--ca-cert`。自定义信任根或客户端身份必须使用 HTTPS，不能与 `--insecure` 混用。显式客户端 TLS 不跟随重定向。
+- Rust 结构体字面量构造者需给 `CheckCfg`、`ActivateCfg`、`AlertCfg`、`AlertRouteCfg`、`MetricsCfg` 补充可选的 `tls`，`AlertCfg` 还增加了 `deadman_tls`。未启用时填 `None`。
+
 ### 恢复、操作核对与归档
 
 - 修复系统 CA 缺失导致本地 HTTP 客户端初始化失败时，健康检查可能误重启受监管服务的问题。此类失败计入跳过次数，30 秒后重试初始化。

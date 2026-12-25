@@ -7,7 +7,7 @@ HTTP control plane, plus a local hardware snapshot tool.
 ## Usage
 
 ```text
-monitorctl [--url <URL>] [--token <TOKEN>] [--insecure] [--client-cert <PATH> --client-key <PATH>] <COMMAND>
+monitorctl [--url <URL>] [--token <TOKEN>] [--insecure | --ca-cert <PATH>] [--client-cert <PATH> --client-key <PATH>] <COMMAND>
 ```
 
 `--url` defaults to `http://127.0.0.1:9170` (the agent's control-plane address).
@@ -17,14 +17,14 @@ monitorctl [--url <URL>] [--token <TOKEN>] [--insecure] [--client-cert <PATH> --
 When the agent is configured with `[control] client_ca_cert` (on top of TLS), the
 TLS handshake requires a client certificate issued by that CA. Pass it with the
 global `--client-cert <PATH>` and `--client-key <PATH>` flags (both or neither;
-PEM, PKCS#8/#1/SEC1 keys accepted via `reqwest::Identity::from_pem`). Orthogonal
-to `--insecure` (server self-signed) and `--token` (Bearer) — all three can
-stack.
+PEM, PKCS#8/#1/SEC1 keys accepted via `reqwest::Identity::from_pem`). Use an HTTPS URL and pass `--ca-cert <PATH>` for a private PEM trust bundle.
+Client certificates can be combined with Bearer authentication. The CLI rejects
+`--insecure` together with custom CA or client identity flags.
 
 ## Access token (F23)
 
 When the agent is configured with `[control] token`, every endpoint except
-`GET /health` requires `Authorization: Bearer <token>`. Pass the token with the
+`GET /health` and the static `GET /ui` page requires `Authorization: Bearer <token>`. Pass the token with the
 global `--token <TOKEN>` flag or the `SERVICE_WATCH_TOKEN` environment variable
 (the flag wins when both are set; blank values are treated as unset; prefer the
 environment variable in production — command-line arguments are visible in

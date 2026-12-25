@@ -649,7 +649,7 @@ jq -c 'select(.report.recovery_fatal > 0)' ./data/metrics-history.jsonl
 ### 10.3 monitorctl 命令
 
 ```bash
-monitorctl [--url <URL>] [--token <TOKEN>] [--insecure]
+monitorctl [--url <URL>] [--token <TOKEN>] [--ca-cert <PATH> | --insecure]
            [--client-cert <PATH> --client-key <PATH>] <COMMAND>
 ```
 
@@ -690,7 +690,7 @@ monitorctl [--url <URL>] [--token <TOKEN>] [--insecure]
      -subj "/CN=service-watch" -addext "subjectAltName=IP:127.0.0.1,DNS:localhost"
    ```
 
-   monitorctl 侧 `--url https://...` 走系统信任链;自签/私有 CA 需装入系统信任存储,临时测试可 `--insecure`(**仅测试场景**,关闭校验意味着中间人不可检测)。
+   `monitorctl --url https://...` 默认使用系统信任库。可用 `--ca-cert` 单独指定私有 CA 包。测试选项 `--insecure` 不能与证书参数组合。详见 [TLS 指南](../TLS.md)。
 
 2. **Bearer token(F23)**:`[control] token = "..."` 后,除 `GET /health` 和静态登录页 `GET /ui` 外全部端点要求 `Authorization: Bearer <token>`,缺失/错误一律 401(不区分失败原因,恒定时间比较,token 不落日志)。未配置 token 时 agent 忽略任何 Authorization 头。
 

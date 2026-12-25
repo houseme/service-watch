@@ -31,7 +31,7 @@ try {
         $name = "$component-$Version-$Target"
         $dir = Join-Path $stage.FullName $name
         New-Item -ItemType Directory -Path $dir | Out-Null
-        Copy-Item LICENSE $dir
+        Copy-Item LICENSE,docs/TLS.md $dir
         $members = if ($component -eq 'service-watch') { $components } else { $component }
         foreach ($member in $members) {
             $exe = "$member$ext"

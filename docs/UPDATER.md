@@ -4,6 +4,8 @@
 
 `monitor-updater` 是部署在 Agent 主机上的独立程序。可以在本机执行一次升级，也可以由 [Server](FLEET.md) 发起串行批次。Agent 和 Server 均可在没有升级器的情况下运行。升级器仅替换现有的 `monitor-agent`，不安装系统服务，不替换 Server、CLI 或升级器自身，也不迁移配置、业务数据或 journal。
 
+升级器支持原生 HTTPS 和 mTLS。监听端、访问 Agent 的就绪探测和下载镜像分别使用独立配置，见 [TLS 部署指南](TLS.md)。
+
 ## 1. 安装前确认
 
 本轮恢复格式为 `service-watch-jsonl-checkpoint-2`，检查点包含操作回执。切换前升级器对新旧 Agent 都运行 `--state-format` 和 `--check-config`。只有双方声明兼容当前恢复协议且均接受配置时才停旧服务。旧版缺少声明时先备份数据，隔离验证配置、状态重放和回退，首次过渡使用手动安装。不要通过删除 journal 或未完成事务强行升级。
@@ -81,7 +83,7 @@ url = "https://downloads.example.org/service-watch-1.2.3-x86_64-unknown-linux-gn
 sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
 ```
 
-版本接受稳定的 X.Y.Z 或 vX.Y.Z。Windows 包为 ZIP，其他目标为 tar.gz。包内路径必须是 `service-watch-<版本>-<目标>/monitor-agent`，Windows 文件名加 .exe。升级器只读取这个普通文件，不按归档路径解压到安装目录。元数据上限 1 MiB，压缩包 256 MiB，Agent 文件 128 MiB。下载只允许 HTTPS，最多跟随五次重定向。
+版本接受稳定的 X.Y.Z 或 vX.Y.Z。Windows 包为 ZIP，其他目标为 tar.gz。包内路径必须是 `service-watch-<版本>-<目标>/monitor-agent`，Windows 文件名加 .exe。升级器只读取这个普通文件，不按归档路径解压到安装目录。元数据上限 1 MiB，压缩包 256 MiB，Agent 文件 128 MiB。下载只允许 HTTPS。默认最多跟随五次重定向。配置 `download_tls` 后禁止重定向，清单和包必须同源。
 
 ## 3. 本机操作
 

@@ -1,6 +1,6 @@
 # service-watch 项目路线图
 
-**F40–F50 已分模块提交到本地分支。运行程序的代码基线为 `4adefcc`，并行测试隔离修复为 `ed2ac45`，稳定版仍待跨平台和长跑验收。** 已修复多次轮转丢失恢复状态、进程后缀误绑定两类问题。升级前使用 `monitor-agent --check-config FILE` 检查恢复目标。旧版不声明状态格式时，首次升级采用手动迁移。详见[操作、恢复与交接](docs/OPERATIONS.md)。
+**核查结论为 F40–F50 均有实现，发布验收尚未全部完成。** 本轮基于 `be20c13` 核对运行路径并补齐跨组件 TLS 和 mTLS。旧候选包不包含本轮变更。证书部署见 [TLS 与 mTLS 指南](docs/TLS.md)，状态迁移见[操作与恢复指南](docs/OPERATIONS.md)。
 
 | 顺序 | 目标 | 交付判断 |
 | --- | --- | --- |
@@ -43,6 +43,24 @@
 | F46 / F47 | 轮询耗时、离线通知、[归档指标](crates/monitor-core/src/server/postgres.rs)、历史断点、管理员诊断 | 生产网络容量和持续数据库故障演练 |
 | F49 / F50 | 稳定节点标识、归属生效时间、按组清理、[离线备份还原](crates/monitor-core/src/server/postgres/maintenance.rs)与用量复核 | 试点数据核对、凭据撤销及实际销毁由环境负责人验收 |
 
+### 本轮功能核查与补齐
+
+| 编号 | 核查结果 |
+| --- | --- |
+| F40 | 两代日志校验、检查点、未决意图和旧身份保护已实现。隔离环境完成旧日志迁移，实际断电仍待演练 |
+| F41 | 配置预检、精确绑定和重载拒绝歧义已实现。新增出站 TLS 文件预检，错误证书重载保留原拓扑 |
+| F42 | 状态格式与回退预检、分包、校验和、长跑脚本已实现。实测新 Server 与旧候选 Agent 互通，完整跨平台验收仍未结束 |
+| F43 | 跟踪、重复编号拒绝和持久回执已实现。CLI 增加私有 CA，支持经 mTLS 提交和等待操作 |
+| F44 | 显式健康恢复已实现。补齐 HTTPS 探测、激活钩子的客户端认证，可识别的 TLS 握手错误不触发业务恢复 |
+| F45 | 失败重投与计数已实现。默认渠道、独立路由及存活心跳可各自指定 TLS 身份 |
+| F46 | 并发限制和离线告警已实现。补齐看板、节点拉取、签名推送、离线通知和桌面连接的 TLS 支持 |
+| F47 | 归档和历史查询已实现。写入、重连、读取和月报统一支持 PostgreSQL TLS 与客户端证书 |
+| F48 | 批次意图和结果核对已实现。拉取、操作、核对、升级前后验证与升级器连接按目标选择身份 |
+| F49 | 分组归属、稳定标识和保留策略已有实现。清理预览在临时 mTLS 数据库通过 |
+| F50 | 备份校验与跨库恢复已有实现。已补齐加密数据库连接和证书另行交接说明，真实试点交接仍待授权环境验收 |
+
+各监听端共用[证书加载和连接校验](crates/monitor-core/src/tls.rs)。[握手与互通测试](crates/monitor-core/tests/tls_control.rs)使用测试时生成的证书。未提供证书时保留已有本机部署模式，生产接入需单独配置证书和权限。
+
 ## 2. 系统如何工作
 
 工作区有三个 crate、五个可执行程序。[monitor-core](crates/monitor-core/src/lib.rs) 承担核心逻辑。[monitor-agent](crates/monitor-agent/Cargo.toml) 提供 Agent 入口和按功能启用的 `monitor-server`、`monitor-desktop`、`monitor-updater`。[monitorctl](crates/monitorctl/src/main.rs) 是独立的 Agent 命令行客户端。
@@ -76,20 +94,20 @@ flowchart LR
 | --- | --- | --- |
 | [配置](crates/monitor-core/src/config.rs) · [运行时](crates/monitor-core/src/runtime.rs) · [热重载](crates/monitor-core/src/eval/reload.rs) | TOML 校验、启动预检、调度和停机。Unix 可发 SIGHUP，各平台可调用重载接口 | 热应用范围为 check、service、watch。重定义服务需等旧实例退出，其他配置段重启生效 |
 | [采集](crates/monitor-core/src/collect/sysinfo_collector.rs) · [硬件扩展](crates/monitor-core/src/collect/deep/mod.rs) · [模型](crates/monitor-core/src/model/snapshot.rs) | CPU、内存、交换区、磁盘、网络、温度及关注进程。可选 Linux hwmon、macOS AppleSMC | 缺测保留原因。采样年龄超过 `max(2 × 采集间隔, 1 秒)` 标为过期。Windows 深度传感器显式降级 |
-| [探测](crates/monitor-core/src/eval/check.rs) · [判定](crates/monitor-core/src/eval/mod.rs#L1246) · [事件](crates/monitor-core/src/eval/incident.rs) | HTTP、TCP、进程阈值，连续失败与成功判定、去重、升级、重通知和抖动抑制 | 观测不可用时跳过判定。检查告警与服务恢复有不同触发条件，绑定规则见 F41 |
+| [探测](crates/monitor-core/src/eval/check.rs) · [判定](crates/monitor-core/src/eval/mod.rs#L1261) · [事件](crates/monitor-core/src/eval/incident.rs) | HTTP、TCP、进程阈值，连续失败与成功判定、去重、升级、重通知和抖动抑制 | 观测不可用时跳过判定。检查告警与服务恢复有不同触发条件，绑定规则见 F41 |
 | [告警投递](crates/monitor-core/src/alert/mod.rs) · [失败队列](crates/monitor-core/src/alert/spool.rs) | JSON、Slack、飞书、签名与分路投递，支持静默和维护窗口。解除与 Fatal 合成通知可穿透抑制 | 内存队列最多 256 条，满时丢最旧。失败落盘后按批重投，可能重复，超过 7 天过期。强制退出仍有内存丢失窗口 |
 | [恢复策略](crates/monitor-core/src/recover/mod.rs) · [进程管理](crates/monitor-core/src/recover/process/mod.rs) · [孤儿对账](crates/monitor-core/src/recover/reconcile.rs) | 退出检测、启动宽限、连续确认、激活钩子、退避、滑动预算、Fatal 锁定、依赖启动与级联停止 | attach 只观察。进程操作核对 PID 与启动时间。Windows 服务目标按 SCM 状态确认。Agent 退出默认保留受监管子进程 |
 | [恢复日志](crates/monitor-core/src/recover/journal.rs) · [指标历史](crates/monitor-core/src/metrics_history.rs) | journal 记录启动意图、结果、身份、预算与事件。关键写入等待同步确认，失败停止当前恢复实例 | 两类文件独立轮转。指标 JSONL 用于离线分析，不回填历史接口。多次轮转后的恢复规则见 F40 |
 | [进程内存](crates/monitor-core/src/eval/memory.rs) · [Windows 脚本](docs/deploy/windows/private-memory-guard.ps1) | 按实例分别统计 RSS 峰值、最近 12 个样本和高位证据。Windows 可独立检查 Private Bytes | RSS 取证和 Private Bytes 告警均不直接驱动恢复。转储及定时回收由面向指定目标的外部任务执行 |
-| [控制面](crates/monitor-core/src/control/mod.rs#L411) · [本机页面](crates/monitor-core/src/control/status_page.html) | 状态、日志、生效配置、Prometheus、可选 Bearer、TLS 与 mTLS。历史环上限 7,200 条，单次返回最多 600 点 | `/health` 表示进程可响应，`/ready` 表示 Agent 就绪。业务恢复仍需看目标状态和探测结果。HTTP 202 仅确认命令入队 |
+| [控制面](crates/monitor-core/src/control/mod.rs#L226) · [本机页面](crates/monitor-core/src/control/status_page.html) | 状态、日志、生效配置、Prometheus、可选 Bearer、TLS 与 mTLS。历史环上限 7,200 条，单次返回最多 600 点 | `/health` 表示进程可响应，`/ready` 表示 Agent 就绪。业务恢复仍需看目标状态和探测结果。HTTP 202 仅确认命令入队 |
 
 ### 2.2 多节点、归档与发布
 
 | 模块与入口 | 当前能力 | 设计边界 |
 | --- | --- | --- |
-| [节点接入](crates/monitor-core/src/server.rs#L328) | 拉取 `/v1/overview` 或接收签名心跳。最多配置 256 个节点，默认最多 32 个并发拉取 | 推送节点仅提供摘要，不能下发管理命令。连接状态、样本时效、Agent 就绪和业务健康分别判断 |
+| [节点接入](crates/monitor-core/src/server.rs#L342) | 拉取 `/v1/overview` 或接收签名心跳。最多配置 256 个节点，默认最多 32 个并发拉取 | 推送节点仅提供摘要，不能下发管理命令。连接状态、样本时效、Agent 就绪和业务健康分别判断 |
 | [Web](crates/monitor-core/src/fleet.js) · [桌面](crates/monitor-core/src/server/desktop.rs) · [报告](crates/monitor-core/src/server/report.rs) | 查询节点、分组、IP、资源趋势与异常。Server 保留全局最近 1,024 条事件、每节点 720 条摘要 | 桌面端只读并连接本机 Server。运营报告按本次 Server 运行期累计。事件是观测到的变化，不能还原全部原始告警 |
-| [批量操作](crates/monitor-core/src/server/operations.rs#L454) | viewer、operator、admin 和分组授权。每批最多 32 个节点，整批预检，先写审计意图再逐节点派发 | 配置发布引用 Agent 已有文件。普通操作返回入队结果。升级逐节点核对版本与就绪，未确认即停止后续升级 |
+| [批量操作](crates/monitor-core/src/server/operations.rs#L455) | viewer、operator、admin 和分组授权。每批最多 32 个节点，整批预检，先写审计意图再逐节点派发 | 配置发布引用 Agent 已有文件。普通操作返回入队结果。升级逐节点核对版本与就绪，未确认即停止后续升级 |
 | [PostgreSQL](crates/monitor-core/src/server/postgres.rs) | 可选回环数据库，1,024 个读写任务共享队列，相邻写入最多合并 64 条。支持分页与按 UTC 月统计观测节点日 | 拥塞或故障可丢样，数据库模式的历史读取失败返回 503。用量只供复核，实时状态独立于归档 |
 | [升级器](crates/monitor-core/src/updater/mod.rs) · [制品](crates/monitor-core/src/updater/package.rs) · [发布流程](.github/workflows/release.yml) | GitHub、HTTPS 清单或固定地址，核验摘要、版本和配置，支持未完成事务恢复。三系统各覆盖 x86_64、ARM64 两个打包目标 | 内置升级器只替换 Agent，目标限正式版。回滚恢复程序文件，配置和数据兼容性需另行验证 |
 
@@ -103,7 +121,7 @@ F40 和 F41 已固化回归测试。下文保留修复前的复现记录，F42 �
 
 ### F40 多次日志轮转后仍能恢复关键状态
 
-**修复前。** 旧版只保留上一代，新文件从一条审计记录开始。重放只读取上一代和当前文件。[冷启动](crates/monitor-core/src/eval/mod.rs#L648)依赖重放结果判断是否跳过启动。若服务长期没有新事件，其他目标的日志也可能挤掉它最后一条有效记录。此时重启 Agent 存在误拉起或重复启动的风险。
+**修复前。** 旧版只保留上一代，新文件从一条审计记录开始。重放只读取上一代和当前文件。[冷启动](crates/monitor-core/src/eval/mod.rs#L660)依赖重放结果判断是否跳过启动。若服务长期没有新事件，其他目标的日志也可能挤掉它最后一条有效记录。此时重启 Agent 存在误拉起或重复启动的风险。
 
 **本次复现。** 在隔离副本中调用 `run_tracked_writer_with_limit`，将默认 10 MiB 的轮转阈值调至 4 KiB。分别为四个目标写入 Fatal、未决 `SpawnIntent`、已确认进程身份和一次自动重启。随后分两轮追加审计，每轮 14 条，每条消息带 256 个填充字符。每轮关闭写入端、等待写入任务退出后调用 `replay_checked`。期间没有复位、退出或启动结果事件。
 
@@ -119,7 +137,8 @@ F40 和 F41 已固化回归测试。下文保留修复前的复现记录，F42 �
 - [x] 无轮转、连续轮转 3 次及以上、轮转各步骤中断后，使用同一事件序列得到相同的冷启动决定。存活旧实例和未决启动均不得产生第二次启动。
 - [x] 复位、退出、启动结果及预算过期在重放后仍然生效。新老日志交错时不重复计算预算，已解除的告警不复活。
 - [x] 旧格式读取与缺口提示、损坏快照、不可写目录、慢盘超时均有本地回归覆盖。
-- [ ] 实机断电、旧版本迁移和系统服务回退需在预发布环境演练。
+- [x] 在隔离目录从旧候选版切换到新 Agent 后，复位日志仍可查询。
+- [ ] 实机断电、真实服务数据迁移和系统服务回退仍需预发布环境演练。
 
 <a id="f41"></a>
 
@@ -135,7 +154,7 @@ F40 和 F41 已固化回归测试。下文保留修复前的复现记录，F42 �
 | TCP 检查名为 `api` | 无服务绑定 | 同上 |
 | CPU 检查名为 `cpu`，`process = "api"` | 绑定到先出现的 `edge-api` | 拒绝歧义并列出候选项。用 `service:api` 明确选择 |
 
-**当前实现。** [目标解析](crates/monitor-core/src/config.rs#L702)由配置校验、[绑定](crates/monitor-core/src/eval/mod.rs#L3337)和[采样查找](crates/monitor-core/src/eval/mod.rs#L3476)共用。旧配置只有唯一后缀时兼容并在检查预览中列出完整目标。多个候选拒绝加载，使用 `service:完整名称` 或 `watch:完整名称`。HTTP/TCP 用 `recover_service` 显式启用恢复。
+**当前实现。** [目标解析](crates/monitor-core/src/config.rs#L717)由配置校验、[绑定](crates/monitor-core/src/eval/mod.rs#L3366)和[采样查找](crates/monitor-core/src/eval/mod.rs#L3505)共用。旧配置只有唯一后缀时兼容并在检查预览中列出完整目标。多个候选拒绝加载，使用 `service:完整名称` 或 `watch:完整名称`。HTTP/TCP 用 `recover_service` 显式启用恢复。
 
 - [x] 对服务顺序做排列测试。相同配置含义必须得到相同目标或相同的歧义错误。`--check-config` 给出涉及的检查名、候选项和可用写法。
 - [x] 绑定变化时丢弃旧探测结果，重新开始连续确认。非法热重载保留原拓扑。测试观察实际受影响的进程身份与预算，不能只断言解析成功。
@@ -170,7 +189,7 @@ F40 和 F41 已固化回归测试。下文保留修复前的复现记录，F42 �
 
 ## 5. M2 多节点运维
 
-**优先验证慢节点对健康节点的影响。** 现有[拉取任务](crates/monitor-core/src/server.rs#L521)共享并发许可。按默认周期 10 秒、请求超时 5 秒估算，256 个节点同时到期且全部超时时，32 个并发名额需要 8 批，单轮约 40 秒。这个估算只用于选择压测场景，256 是配置上限，实际支持规模需实测。
+**优先验证慢节点对健康节点的影响。** 现有[拉取任务](crates/monitor-core/src/server.rs#L587)共享并发许可。按默认周期 10 秒、请求超时 5 秒估算，256 个节点同时到期且全部超时时，32 个并发名额需要 8 批，单轮约 40 秒。这个估算只用于选择压测场景，256 是配置上限，实际支持规模需实测。
 
 | 功能 | 实现范围 | 验收条件 |
 | --- | --- | --- |
@@ -206,7 +225,15 @@ F40 和 F41 已固化回归测试。下文保留修复前的复现记录，F42 �
 
 本地 macOS ARM64。前 10 个提交和随后 6 个修复分别从暂存区导出，执行格式检查、Clippy 和工作区测试。以下结果属于本地源码，不能代替远端 CI 或正式发布。
 
-### 当前验证结果
+### 本轮 TLS 验证
+
+- 默认工作区测试通过 413 项。深度采集、桌面、PostgreSQL 和升级器组合通过 460 项，默认忽略 4 项。其中两个 PostgreSQL 专项另行通过。容量矩阵和编码基准沿用上轮记录，本轮未重测。
+- 控制与 Fleet 集成测试通过 12 项。覆盖单向 HTTPS、强制客户端证书、拒绝明文与错误 CA、令牌鉴权、签名心跳、独立身份拉取、健康检查、回执、无效证书重载及升级器元数据。另行验证了 Webhook 和存活心跳的身份隔离。
+- 从本地标签 `v0.4.0-rc.1` 构建旧 Agent，新 Server 与 CLI 经 mTLS 连接成功。切换后读取旧日志并确认新操作回执。测试未接管真实业务进程。
+- 临时 PostgreSQL 启用客户端证书认证，正确身份可读取月报、备份和还原到空库。缺少身份或使用错误 CA 时访问失败。原有回环明文连接、重连、分页和按组清理测试仍通过。
+- 用 Linux ARM64 GNU 工作区构建启动独立 Docker mTLS 项目，容器健康、节点在线、无证书访问被拒绝。尚未覆盖 Windows 实机、真实硬件矩阵、24 小时长跑、系统服务升级回退和客户侧证书轮换。
+
+### 上一轮验证结果
 
 - 最后一次复核发现两个真实进程测试可能共用临时日志目录。强制同名并发时复现了重放缺失，改用独占临时目录后，相同并发同步条件连续 5 轮通过。该调整只影响测试。
 - 默认功能工作区通过 411 项测试。启用桌面、深度采集、PostgreSQL 和升级器后通过 453 项，4 项默认忽略。另行执行了其中两项真实 PostgreSQL 测试。无默认功能采集和独立 Server 编译通过。

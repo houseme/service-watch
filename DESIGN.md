@@ -563,6 +563,12 @@ Agent 端点：`GET /health`(浅存活)、`GET /ready`(配置加载成功 + 调�
 - **客户端**:monitorctl 全局 `--client-cert <PATH>` + `--client-key <PATH>`(**成对必填**,单边 → 启动错误) 经 `reqwest::Identity::from_pem`(reqwest 0.13 rustls 后端唯一 PEM 入口，单 buffer 收集证书段 + PKCS#8/#1/SEC1 私钥段) 构建客户端身份，全部子命令共用;与 `--token` 互不排斥。证书生成与运维细则见 RUNBOOK §1.2e。
 - **轮换**:CA 与服务端证书/私钥同列加载驻留内存;轮换 (含增删客户端信任)= 重启 agent。
 
+### 9.2.3 跨组件 TLS
+
+[共享实现](crates/monitor-core/src/tls.rs)统一加载受信根、证书链和私钥，并为 Agent、Fleet、Updater 构造同一套 TLS 或强制 mTLS 监听器。客户端按目标配置，使用私有 CA 时只信任显式根，禁止携带客户端身份跟随跳转。Fleet 拉取、动作、回执和升级前后核查使用节点客户端，独立升级器端点使用另一客户端。签名心跳与用户权限保留各自的认证规则。
+
+Agent 的 HTTP 探测与 URL 激活钩子在拓扑替换前加载证书，失败保留原拓扑。告警、指标、监听端口和证书仍按启动配置管理。TLS 握手验证失败属于不可用的健康证据。PostgreSQL 的加密连接强制验证服务器身份，备份、恢复、归档和查询使用同一路径。完整配置见 [TLS 部署](docs/TLS.md)。
+
 ### 9.3 退出码
 
 | 码 | 含义 | 码 | 含义 |

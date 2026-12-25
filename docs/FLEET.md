@@ -61,7 +61,7 @@ cargo build --release -p monitor-agent --bin monitor-server --no-default-feature
 
 可从[发布工作流](https://github.com/houseme/service-watch/actions/workflows/release.yml)选择 `monitor-desktop` 获取独立查看器，或从平台统一包中直接使用，无需替换已安装的 Server。详见[各系统启动方法](RELEASE.md#桌面端与后台服务)。
 
-在仓库根目录构建独立查看器。它只读取本机 Server 的 HTTP 接口，不启动 Agent，不接管已有 Server。默认地址是 127.0.0.1:9180。
+在仓库根目录构建独立查看器。它只读取本机 Server 的 HTTP 或 HTTPS 接口，不启动 Agent，不接管已有 Server。默认地址是 127.0.0.1:9180。
 
 ```bash
 cargo build --release --locked -p monitor-agent --bin monitor-desktop --no-default-features --features desktop
@@ -144,9 +144,9 @@ url = "https://orders-01.example.org:9170"
 token_env = "ORDERS_01_AGENT_TOKEN"
 ```
 
-非回环节点要求 HTTPS 和 token_env，证书须由管理机信任且匹配主机名。仅回环 IP 允许 HTTP。URL 只填源地址，不接受路径前缀、查询参数或内嵌凭据。连接不跟随重定向，不使用系统代理。暂不支持配置客户端证书，强制 mTLS 的节点无法直接接入。
+非回环节点要求 HTTPS 和 token_env，证书须由管理机信任且匹配主机名。仅回环 IP 允许 HTTP。URL 只填源地址，不接受路径前缀、查询参数或内嵌凭据。连接不跟随重定向，不使用系统代理。可在每个节点及其升级器上分别配置 `tls`，原生支持私有 CA 和双向认证，详见 [TLS 部署指南](TLS.md)。
 
-看板默认只监听回环地址。容器内可显式启用 `allow_non_loopback = true` 并配置用户认证，见 [Docker 部署](DOCKER.md)。默认未配置用户时，本地用户无需登录即可读取所有节点数据。跨机访问可用 SSH 端口转发，或由带身份认证的反向代理提供 HTTPS。不要直接公开看板。
+看板默认只监听回环地址。容器内可显式启用 `allow_non_loopback = true` 并配置用户认证，见 [Docker 部署](DOCKER.md)。默认未配置用户时，本地用户无需登录即可读取所有节点数据。跨机访问可用 SSH 端口转发，在 Server 顶层配置原生 HTTPS，或由带身份认证的反向代理提供 HTTPS。不要直接公开看板。
 
 ## 接口和故障处理
 
@@ -239,7 +239,7 @@ curl -fsS 'http://127.0.0.1:9180/v1/nodes/local/history?limit=2' | jq '.[] | {at
 拉取模式为每个 `[[nodes]]` 添加 `group = "east"` 即可分组。同一管理机可同时接收只上报指标的节点，不需要从管理机访问这些节点的控制端口。
 
 1. Server 顶层设置 `enroll_from_env = true` 和 `interval_secs = 10`。启动前为每台节点单独设置环境变量 `SW_ENROLL_east__edge01` 这样的随机密钥，其中双下划线分隔组名和节点名。Server 启动时读取授权名单，最多 256 个节点，含静态清单。也可用没有 url 的 `[[nodes]]` 指定 name、group 和 push_secret_env。不同上报节点不可共用密钥。
-2. Agent 复用原有指标推送任务。将下例中的 secret 替换为与该节点对应的密钥，限制配置文件的读取权限。跨主机由可信 HTTPS 反向代理转发到 Server 的回环端口。请仅转发所需接口。
+2. Agent 复用原有指标推送任务。将下例中的 secret 替换为与该节点对应的密钥，限制配置文件的读取权限。跨主机可在 Server 开启 HTTPS，Agent 通过 `metrics.tls` 验证私有 CA 或提供客户端证书。使用反向代理时只转发所需接口。
 3. 首次签名正确且时间有效的推送会自动登记该节点。它会出现在分组看板中，详情的 pushed 字段包含运行指标。此模式提供主机摘要，无逐设备详情、业务目标明细或远程写权限。Agent 原有指标推送只有一个目的地址。
 
 ```toml
@@ -351,7 +351,7 @@ curl -fsS -H "Authorization: Bearer $SW_VIEW_TOKEN" 'http://127.0.0.1:9180/v1/re
 cargo build --release -p monitor-agent --bin monitor-server --no-default-features --features postgres
 ```
 
-在 Server 顶层增加 `postgres_env = "SW_DATABASE"`。该变量使用 PostgreSQL 连接字符串，例如 `host=127.0.0.1 port=5432 user=service_watch dbname=service_watch`。仅允许单个回环 IP，连接不使用 TLS，需要远端存储时通过本机受保护的代理连接。请使用专用数据库和账户。首次使用创建 service_watch_samples 表及索引，需相应权限。
+在 Server 顶层增加 `postgres_env = "SW_DATABASE"`。该变量使用 PostgreSQL 连接字符串，例如 `host=127.0.0.1 port=5432 user=service_watch dbname=service_watch`。未配置 `postgres_tls` 时仅允许单个回环 IP。启用 `postgres_tls` 后要求加密和证书校验，可使用与证书匹配的单个数据库主机名或 IP。请使用专用数据库和账户。首次使用创建 service_watch_samples 表及索引，需相应权限。
 
 启用后接口读取数据库，按 archive_id 升序返回最近 720 个样本。使用最早一条的 archive_id 作为 `?before_id=1234` 可向前翻页。命名分组的新记录在 node 列使用 `组名/节点名`，未分组仍使用节点名。限定账号只读当前组键，全局账号还可读同名旧记录。换组后原组记录不会转给新组。不要复用节点名。请更新依赖旧键的外部查询，回退旧 Server 时将看不到新组键数据。保留期由数据库管理员按 recorded_at 管理。归档使用独立的 1024 项有界队列，故障或过载可能丢样本；历史查询不可用时返回 503，实时看板和本机恢复继续工作。审计、用户、事件和节点清单不在此表中。
 
@@ -364,6 +364,7 @@ cargo build --release -p monitor-agent --bin monitor-server --no-default-feature
 | 看板能打开，清单为空 | 确认启动时传入了 Server 配置。清除分组筛选。上报节点要等首次有效心跳才出现在列表中 |
 | 数据 API 返回 401 | 核对 Server 的用户令牌。该令牌与 Agent 的控制令牌分别配置 |
 | 拉取显示 unauthorized 或 unsupported | 前者检查 token_env 与 Agent token 是否一致。后者在 Agent 上核对是否提供 GET /v1/overview |
+| 拉取显示 tls_error | 检查 CA、证书有效期、主机名或 IP、客户端证书和信任链。握手未完成时不能用更换 Bearer 令牌解决 |
 | 拉取显示 unreachable、http_error、incomplete、oversized 或 invalid_report | 依次核对连接与 TLS、响应状态、传输完整性、1 MiB 大小限制和响应结构 |
 | 心跳返回 401、409 或 422 | 401 检查节点名、密钥及代理是否改写请求体。409 检查时钟偏差与重复采样。422 检查 last_collect_at 是否存在 |
 | 管理请求返回 403 或 409 | 403 核查角色、managed 和全部目标节点。409 表示另一个批次正在执行 |

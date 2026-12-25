@@ -8,6 +8,10 @@ Cross-platform service and hardware monitoring tool built with Rust 2024. Core l
 - Control plane hardened for remote use: optional Bearer token, HTTPS and mTLS client certificates. Target-level alert silencing, recurring maintenance windows, journal tail query, effective-config view, webhook HMAC signing, custom delivery headers, JSONL metrics-history persistence, read-only web status page with history sparklines, Prometheus exposition, terminal watch, and hot reload of the target topology.
 - Optional `collect-deep-hardware` deep collection providing Linux hwmon and macOS AppleSMC fan and voltage readings.
 
+## TLS and mutual authentication
+
+The Agent, Fleet Server and Updater can serve HTTPS and require client certificates. Configure private trust anchors and client identities separately for each destination. See the [TLS deployment guide](docs/TLS.md) for `monitorctl --ca-cert`, desktop, signed heartbeats, PostgreSQL, probes, webhooks and Docker.
+
 ## Local diagnostics
 
 Track per-process RSS peaks and recent changes, including direct Windows command-shell children. Optional `[collect.memory_threshold_mib]` limits capture evidence in the local journal without triggering recovery.

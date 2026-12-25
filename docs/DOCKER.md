@@ -10,6 +10,7 @@
 | `./docker-deploy.sh agent` | 只运行 Agent，默认不托管业务进程 | http://127.0.0.1:9170/ui |
 | `./docker-deploy.sh both` | 同机启动 Server 和 Agent，自动连接 local 节点 | http://127.0.0.1:9180 |
 | `./docker-deploy.sh both-ui` | 同机启动并额外开放 Agent 回环端口 | http://127.0.0.1:9180 和 http://127.0.0.1:9170/ui |
+| `./docker-deploy.sh mtls` | 双端 mTLS，独立项目和数据卷 | https://127.0.0.1:9180 和 https://127.0.0.1:9170/ui |
 | `./docker-deploy.sh multi` | 4 个 Agent 和 1 个 Server | http://127.0.0.1:9180 和 http://127.0.0.1:9170/ui |
 
 多节点演示包含 local、api-01、api-02、worker-01。新增节点仅在共享网络命名空间的回环端口 9171 至 9173 监听，复用本机 Agent 令牌，每个容器使用独立数据卷。节点共享底层 CPU、内存和网络视图，适合验证节点切换与分组。用 `./docker-deploy.sh multi ps` 查看状态。回到单节点前先执行 `./docker-deploy.sh multi down`，再启动 both-ui。
@@ -19,6 +20,28 @@ multi、both-ui 与 both 共用 Compose 项目、配置和数据卷。切换模�
 - 登录 Server 网页或 GPUI 查看器时使用 SW_VIEW_TOKEN。默认角色为 viewer。
 - 直接调用 Agent 时使用 SW_AGENT_TOKEN，与 Server 用户令牌分开。浏览器打开 /ui，输入 SW_AGENT_TOKEN。登录页只有静态资源，令牌仅存于当前页面内存。GET /health 与 GET /ui 无需认证，根路径及所有数据接口仍需 Bearer 令牌。
 - 端口通过 SW_SERVER_PORT、SW_AGENT_PORT 调整。默认映射只允许宿主机访问。对外提供访问时使用 HTTPS 反向代理或安全隧道。
+
+## 双端 mTLS
+
+使用 [mTLS 覆盖文件](../docker-compose.mtls.yml)、[Agent 配置](../docker-mtls-agent.toml)和 [Server 配置](../docker-mtls-server.toml)。该模式以独立的 Compose 项目 `service-watch-mtls` 运行。默认宿主机端口仍为 9170、9180，需避免与其他模式冲突。
+
+在仓库外准备两个证书目录，分别只读挂载到对应容器的 `/run/tls`。服务进程和健康检查以镜像内的 UID 10001 运行，需要对对应文件有读取权限。目录中仅放部署证书和所需的叶证书私钥，不要放入 CA 签名私钥。
+
+| 子目录 | 文件 |
+| --- | --- |
+| `agent/` | `ca.crt`、`server.crt`、`server.key`、`health.crt`、`health.key` |
+| `server/` | 上述同名文件，另加 `agent-client.crt`、`agent-client.key` 供 Fleet 拉取 Agent |
+
+示例采用一个共同的受信 CA 包。两份 server.crt 的 SAN 都要包含回环 IP 127.0.0.1。每个服务和探针应使用各自身份。为浏览器另行安装受信 CA 和客户端身份。更多说明见 [TLS 指南](TLS.md)。
+
+```sh
+export SW_TLS_DIR=/etc/service-watch/docker-tls
+./docker-deploy.sh mtls config
+./docker-deploy.sh mtls up
+./docker-deploy.sh mtls ps
+```
+
+健康检查会携带探针证书，Agent 还需要令牌。登录后核对 local 节点在线和采样时效。健康检查失败时先检查证书路径、文件权限、IP 和用途，再检查令牌。下线时保持 `SW_TLS_DIR` 设置并运行 `./docker-deploy.sh mtls down`。
 
 ## 启动与检查
 
