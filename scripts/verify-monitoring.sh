@@ -19,6 +19,11 @@ case "${1:-test}" in
     else
       echo "PostgreSQL integration skipped. Set SW_TEST_PG to a disposable loopback database."
     fi
+    if [[ -n ${SW_BACKUP_PG:-} && -n ${SW_RESTORE_PG:-} ]]; then
+      cargo test --locked -p monitor-core --features postgres --lib archive_migration_restore_and_scoped_retention -- --ignored
+    else
+      echo "Archive restore skipped. Set SW_BACKUP_PG and SW_RESTORE_PG to separate empty disposable databases."
+    fi
     ;;
   *) echo "Usage: $0 [test|bench]" >&2; exit 2 ;;
 esac

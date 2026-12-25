@@ -87,8 +87,11 @@ jobs:
           address=$(docker port "$id" 5432/tcp)
           for attempt in {1..30}; do
             if docker exec "$id" pg_isready -h 127.0.0.1 -U postgres; then
-              SW_TEST_PG="host=127.0.0.1 port=${address##*:} user=postgres dbname=postgres" \
-                cargo test --locked --workspace --features collect-deep-hardware,monitor-agent/postgres,monitor-agent/updater reconnect_and_read_by_node -- --ignored
+              docker exec "$id" createdb -U postgres backup_source
+              docker exec "$id" createdb -U postgres backup_target
+              base="host=127.0.0.1 port=${address##*:} user=postgres"
+              SW_TEST_PG="$base dbname=postgres" SW_BACKUP_PG="$base dbname=backup_source" SW_RESTORE_PG="$base dbname=backup_target" \
+                cargo test --locked --workspace --features collect-deep-hardware,monitor-agent/postgres,monitor-agent/updater server::postgres:: -- --ignored
               exit 0
             fi
             echo "Waiting for PostgreSQL ($attempt/30)"

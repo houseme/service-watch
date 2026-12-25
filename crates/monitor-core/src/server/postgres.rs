@@ -4,6 +4,10 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_postgres::{Client, NoTls, config::Host, types::Type};
 
 const MAX_BATCH: usize = 64;
+const SCHEMA:&str="CREATE TABLE IF NOT EXISTS service_watch_samples (
+            id BIGSERIAL PRIMARY KEY, node TEXT NOT NULL, recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(), sample TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS service_watch_node_id ON service_watch_samples(node,id DESC)";
+mod maintenance;
 
 // Group and name cannot contain '/'. Old rows have no group attribution.
 pub(super) fn archive_key(group: &str, node: &str) -> String {
@@ -228,9 +232,7 @@ async fn database<'a>(
         driver.spawn(async move {
             let _ = connection.await;
         });
-        db.batch_execute("CREATE TABLE IF NOT EXISTS service_watch_samples (
-            id BIGSERIAL PRIMARY KEY, node TEXT NOT NULL, recorded_at TIMESTAMPTZ NOT NULL DEFAULT now(), sample TEXT NOT NULL);
-            CREATE INDEX IF NOT EXISTS service_watch_node_id ON service_watch_samples(node,id DESC)").await?;
+        db.batch_execute(SCHEMA).await?;
         *session = Some(Session {
             db,
             _driver: driver,
