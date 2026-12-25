@@ -1474,10 +1474,27 @@ fn submit(
     headers: &axum::http::HeaderMap,
     cmd: ControlCommand,
 ) -> axum::response::Response {
+    use crate::model::operation::{ReservationError, valid_id};
     use axum::response::IntoResponse;
-    if !headers
-        .get("x-track-operation")
-        .is_some_and(|v| v == "true")
+    let key = match headers.get("idempotency-key") {
+        None => None,
+        Some(v) => match v.to_str() {
+            Ok(id) if valid_id(id) && headers.get_all("idempotency-key").iter().count() == 1 => {
+                Some(id)
+            }
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "use a unique 16-64 digit hex or hyphen identifier",
+                )
+                    .into_response();
+            }
+        },
+    };
+    if key.is_none()
+        && !headers
+            .get("x-track-operation")
+            .is_some_and(|v| v == "true")
     {
         return send_command(shared, cmd).into_response();
     }
@@ -1488,21 +1505,25 @@ fn submit(
         ControlCommand::Reload { .. } => ("reload", None),
         _ => return StatusCode::BAD_REQUEST.into_response(),
     };
-    let Some((id, ticket)) = shared.operations.begin(action, target) else {
+    let Ok(permit) = shared.cmd_tx.try_reserve() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    let (status, message) = send_command(
-        shared,
-        ControlCommand::Tracked {
-            ticket: ticket.clone(),
-            command: Box::new(cmd),
-        },
-    );
-    if status != StatusCode::ACCEPTED {
-        ticket.finish("rejected", "queue_unavailable");
-        return (status, message).into_response();
-    }
-    (status, [("x-operation-id", id)], message).into_response()
+    let (id, ticket) = match shared.operations.reserve(action, target, key) {
+        Ok(pair) => pair,
+        Err(ReservationError::Duplicate) => {
+            return (
+                StatusCode::CONFLICT,
+                "operation ID already used; query its receipt",
+            )
+                .into_response();
+        }
+        Err(ReservationError::Full) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+    };
+    permit.send(ControlCommand::Tracked {
+        ticket,
+        command: Box::new(cmd),
+    });
+    (StatusCode::ACCEPTED, [("x-operation-id", id)], "accepted").into_response()
 }
 
 /// `POST /v1/restart/{target}`:Fatal(经 status watch 判定)→ 409 + 提示
@@ -1919,6 +1940,54 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(bind_and_serve(listener, shared, None));
         format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn client_operation_id_is_reserved_once_and_only_after_authentication() {
+        let (shared, mut rx, _s, _m) = shared_with_token(4, Some("operator"));
+        let key = "abc0123456789def-01";
+        let base = spawn_server(shared).await;
+        let client = reqwest::Client::new();
+        let post = || {
+            client
+                .post(format!("{base}/v1/restart/test"))
+                .header("idempotency-key", key)
+        };
+        assert_eq!(post().send().await.unwrap().status(), 401);
+        let first = post().bearer_auth("operator").send().await.unwrap();
+        assert_eq!(first.status(), 202);
+        assert_eq!(
+            first
+                .headers()
+                .get("x-operation-id")
+                .and_then(|v| v.to_str().ok()),
+            Some(key)
+        );
+        assert_eq!(
+            post()
+                .bearer_auth("operator")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            409
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/v1/reset/test"))
+                .header("idempotency-key", "bad")
+                .bearer_auth("operator")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            400
+        );
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            ControlCommand::Tracked { .. }
+        ));
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]

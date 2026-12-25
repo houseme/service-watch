@@ -79,6 +79,10 @@ struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     client_key: Option<PathBuf>,
 
+    /// Reserve a unique request identifier before sending an operation.
+    #[arg(long, global = true, value_name = "ID")]
+    operation_id: Option<String>,
+
     /// Wait at most SECS for a check, reset, reload or restart receipt.
     #[arg(long,global=true,value_name="SECS",value_parser=clap::value_parser!(u64).range(1..=300))]
     wait: Option<u64>,
@@ -205,6 +209,7 @@ async fn main() {
                 token.as_deref(),
                 cli.insecure,
                 cli.wait,
+                cli.operation_id.as_deref(),
             )
             .await
         }
@@ -227,6 +232,7 @@ async fn main() {
                 token.as_deref(),
                 cli.insecure,
                 cli.wait,
+                cli.operation_id.as_deref(),
             )
             .await
         }
@@ -238,6 +244,7 @@ async fn main() {
                 token.as_deref(),
                 cli.insecure,
                 cli.wait,
+                cli.operation_id.as_deref(),
             )
             .await
         }
@@ -249,6 +256,7 @@ async fn main() {
                 token.as_deref(),
                 cli.insecure,
                 cli.wait,
+                cli.operation_id.as_deref(),
             )
             .await
         }
@@ -478,7 +486,7 @@ async fn receipt(
     token: Option<&str>,
     wait: Option<u64>,
 ) -> i32 {
-    if id.is_empty() || id.len() > 96 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+    if !monitor_core::model::operation::valid_id(id) {
         eprintln!("invalid operation ID");
         return 1;
     }
@@ -530,6 +538,7 @@ async fn cmd_post(
     token: Option<&str>,
     insecure: bool,
     wait: Option<u64>,
+    key: Option<&str>,
 ) -> i32 {
     let client = client_or_exit(insecure);
     let mut url = format!("{}/v1/{op}", base.trim_end_matches('/'));
@@ -537,10 +546,15 @@ async fn cmd_post(
         url.push('/');
         url.push_str(&percent_encode_path_segment(target));
     }
-    let resp = match with_auth(client.post(&url).header("x-track-operation", "true"), token)
-        .send()
-        .await
-    {
+    let mut request = client.post(&url).header("x-track-operation", "true");
+    if let Some(id) = key {
+        if !monitor_core::model::operation::valid_id(id) {
+            eprintln!("invalid operation ID");
+            return 1;
+        }
+        request = request.header("idempotency-key", id);
+    }
+    let resp = match with_auth(request, token).send().await {
         Ok(r) => r,
         Err(e) => {
             eprintln!("agent unreachable ({url}): {e}");
@@ -562,7 +576,14 @@ async fn cmd_post(
             return 2;
         }
     }
-    // 409 = Fatal 闩锁：附 reset 处置长提示 (silence/unsilence 无此提示)。
+    if let Some(id) = key
+        && resp.status().as_u16() == 409
+    {
+        eprintln!(
+            "conflict: query monitorctl operation {id} and verify target status before proceeding"
+        );
+        return 2;
+    }
     let fatal_hint = format!("; target is in fatal state — run `monitorctl reset {target}` first");
     report_op_response(op, target, resp, &fatal_hint).await
 }

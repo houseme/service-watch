@@ -49,7 +49,7 @@ use crate::model::alert::{Category, Severity};
 use crate::model::ids::ProcessIdentity;
 
 /// Bump on incompatible changes to journal, checkpoint or spool replay.
-pub const STATE_FORMAT: &str = "service-watch-jsonl-checkpoint-1";
+pub const STATE_FORMAT: &str = "service-watch-jsonl-checkpoint-2";
 
 /// 关键事件入队及落盘确认的总等待上限。超时后停止当前运行实例的恢复动作。
 const CRITICAL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -214,6 +214,9 @@ impl JournalSender {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum JournalEvent {
+    Operation {
+        receipt: Box<crate::model::operation::Receipt>,
+    },
     Memory {
         phase: String,
         at: SystemTime,
@@ -320,6 +323,7 @@ pub struct PendingSpawn {
 /// 重放结果 (agent 启动时加载)。
 #[derive(Debug, Default, Clone)]
 pub struct JournalState {
+    pub operations: std::collections::VecDeque<crate::model::operation::Receipt>,
     /// target → 窗口内自动重启时间戳 (重放时按 restart_window 过滤由调用方做)。
     pub restarts: BTreeMap<String, Vec<SystemTime>>,
     pub fatal: HashSet<String>,
@@ -577,6 +581,11 @@ fn compact(state: JournalState, at: SystemTime, retention: u64) -> Result<Vec<u8
         data.push(b'\n');
         Ok(())
     };
+    for receipt in state.operations {
+        emit(JournalEvent::Operation {
+            receipt: Box::new(receipt),
+        })?;
+    }
     for (target, time) in state.last_reset {
         emit(JournalEvent::Reset {
             at: time,
@@ -939,6 +948,9 @@ fn reset_one(state: &mut JournalState, target: &str, at: SystemTime) {
 /// 按行顺序应用单条事件 (Reset 之后同 target 的新 Fatal 仍要置位)。
 fn apply(event: &JournalEvent, state: &mut JournalState) {
     match event {
+        JournalEvent::Operation { receipt } => {
+            crate::model::operation::remember(&mut state.operations, receipt)
+        }
         JournalEvent::Restart { at, target, .. } => {
             state.restarts.entry(target.clone()).or_default().push(*at);
         }
@@ -2100,6 +2112,45 @@ mod tests {
                 (round < 3).then_some(1)
             );
         }
+        cleanup(&dir);
+    }
+
+    #[tokio::test]
+    async fn operation_receipts_survive_rotation_and_restart_without_reexecution() {
+        use crate::model::operation::{Operations, ReservationError};
+        let dir = tmp_dir("receipts");
+        cleanup(&dir);
+        let path = dir.join("journal.jsonl");
+        let (tx, writer, _) = spawn_writer_with_limit(&path, 2048);
+        let operations = Operations::default();
+        let key = "fedcba9876543210";
+        let (_, pending) = operations
+            .reserve("restart", Some("api".into()), Some(key))
+            .ok()
+            .unwrap();
+        let (id, done) = operations.begin("check", Some("db".into())).unwrap();
+        for ticket in [&pending, &done] {
+            tx.send(JournalEvent::Operation {
+                receipt: Box::new(ticket.snapshot()),
+            })
+            .await
+            .unwrap();
+        }
+        done.complete(&tx, "completed", "probe_observed").await;
+        for _ in 0..4 {
+            tx.send(audit("x".repeat(2200))).await.unwrap();
+        }
+        drop(tx);
+        writer.await.unwrap().unwrap();
+        let log = Operations::restore(replay_checked(&path).unwrap().operations);
+        let unknown = log.lookup(key).unwrap();
+        assert_eq!(unknown.state, "unknown");
+        assert_eq!(unknown.detail, "agent_restarted");
+        assert_eq!(log.lookup(&id).unwrap().state, "completed");
+        assert!(matches!(
+            log.reserve("restart", Some("api".into()), Some(key)),
+            Err(ReservationError::Duplicate)
+        ));
         cleanup(&dir);
     }
 

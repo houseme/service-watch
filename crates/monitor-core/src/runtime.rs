@@ -179,7 +179,7 @@ pub async fn run_with_config(cfg: Config, config_path: Option<PathBuf>) -> Resul
     let journal_path = cfg.agent.data_dir.join("journal.jsonl");
     // Both generations are streamed, but replay can still block on file I/O.
     let replay_path = journal_path.clone();
-    let replayed = tokio::task::spawn_blocking(move || journal::replay_checked(&replay_path))
+    let mut replayed = tokio::task::spawn_blocking(move || journal::replay_checked(&replay_path))
         .await
         .map_err(|e| {
             crate::error::CoreError::Recover(format!("journal replay task failed: {e}"))
@@ -351,6 +351,8 @@ pub async fn run_with_config(cfg: Config, config_path: Option<PathBuf>) -> Resul
     // tx 推送新值，控制面经 rx 只读透传 (reload 后即新值)。
     let (config_view_tx, config_view_rx) =
         tokio::sync::watch::channel(Arc::new(serde_json::json!(cfg.redacted())));
+    let operations =
+        crate::model::operation::Operations::restore(std::mem::take(&mut replayed.operations));
     let handles = crate::eval::SchedulerHandles {
         snapshot_rx: snapshot_rx.clone(),
         alert: queue.clone(),
@@ -375,7 +377,7 @@ pub async fn run_with_config(cfg: Config, config_path: Option<PathBuf>) -> Resul
     // 无 control-http feature 时立即 drop(eval 侧 send 失败仅 debug 日志)。
     type ControlTask = tokio::task::JoinHandle<Result<()>>;
     let shared = Arc::new(crate::control::ControlShared {
-        operations: Default::default(),
+        operations,
         started_at,
         ready: ready_flag.clone(),
         status_rx,

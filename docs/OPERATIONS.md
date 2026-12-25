@@ -51,14 +51,16 @@ HTTP 客户端可对 check、restart、reset、reload 的 POST 请求加 `X-Trac
 | rejected / failed | 读取 detail 并处理目标、依赖、启动或配置问题 |
 | unknown / 404 / 旧版无编号 | 对照状态、实例及 journal 人工核实。禁止自动重发有副作用的命令 |
 
-回执为每个 Agent 进程最近 256 条的内存记录。优先淘汰已结束项，未完成项五分钟后转为未知。Agent 重启后按未知处理。历史操作以 Server 审计、Agent 日志和业务检查共同核对。
+Agent 在执行跟踪命令前同步记录意图，结果确认后再发布终态，最多保留 256 条回执。重启后可继续查询，只有意图的记录标记为 `unknown / agent_restarted`。重放不会执行命令。入队后、写入意图前若 Agent 退出，编号可能查不到，仍需对照审计和实例状态核实。
+
+需要在请求断开后核对操作时，为每次操作生成唯一编号，通过 `monitorctl --operation-id ID` 或 HTTP `Idempotency-Key` 预先指定。编号只能包含 16–64 个十六进制字符或连字符，不能使用凭据。使用该请求头自动启用跟踪。编号仍在表中时重复提交返回 409，不再次派发。客户端指定的编号至少保留五分钟，全部占用时新请求返回 503。超出保留范围后不能依靠旧编号去重。旧 Agent 可能忽略请求头，不能盲目重试。
 
 ## 值班诊断
 
 - 单机页和指标显示 `alerts_queued`、`alerts_dropped`、`spool_pending`、`spool_oldest_age_secs`、`spool_expired_total`、`spool_write_failures_total` 和 `spool_unavailable`。按 incident、目标、检查项与时间查重试和解除。渠道接收不能证明有人确认。磁盘确认失败时计数可能滞后，接收端要能处理重复。
 - 节点列表和详情的 `diagnostics` 区分 `queue_ms`、`request_ms`、`since_success_ms`、`refresh_ms` 和上报时的 `sample_age_ms`。推送节点没有拉取耗时。可选的 Server 顶层 `offline_webhook_env` 指向存放 HTTPS 或本机回环 HTTP 地址的环境变量。仅在离线、恢复边沿发送一次 JSON，字段为 node、event、at、error。队列上限 256，投递失败记日志，仍需独立监测 Server 本身。
 - 无分组限制的管理员可查询 `GET /v1/diagnostics`。数据库关闭时 archive 为空。查看队列深度、入队丢弃、写入未确认样本数、读取失败与最后成功时间。超时可能发生在数据库已提交之后，不能据此推断精确丢样数。
-- 在 Web 的「操作核对」查看最近批次。普通操作员只能查看自己的授权批次，管理员仍受分组约束。查询 `GET /v1/actions/recent` 最多读取审计尾部 4 MiB、返回 64 批。遇到截断请查完整文件。操作返回头 `X-Batch-Id` 与审计的 batch_id 一致。`POST /v1/actions/{id}/review` 仅查询 Agent 回执并追加核对记录，不会再次派发动作。缺结果行时按未知处理，旧 Agent 无 ID 时人工核实。before 和 after 是 Server 最近的观测快照，evidence 才是 Agent 命令执行证据。
+- 在 Web 的「操作核对」查看最近批次。普通操作员只能查看自己的授权批次，管理员仍受分组约束。查询 `GET /v1/actions/recent` 最多读取审计尾部 4 MiB、返回 64 批。遇到截断请查完整文件。操作返回头 `X-Batch-Id` 与审计的 batch_id 一致。`POST /v1/actions/{id}/review` 仅查询 Agent 回执并追加核对记录，不会再次派发动作。派发前即将节点操作编号写入批次意图，缺结果行时仍可按该编号查询。旧 Agent 无回执时人工核实。before 和 after 是 Server 最近的观测快照，evidence 才是 Agent 命令执行证据。
 
 ## 节点身份、保留和交接
 

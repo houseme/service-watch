@@ -334,7 +334,7 @@ async fn read_batches(
             let results = intent
                 .nodes
                 .iter()
-                .map(|n| (n.clone(), serde_json::json!({"result":"unknown"})))
+                .map(|n| (n.clone(), serde_json::json!({"result":"unknown","actor":owner,"batch_id":id,"node":n,"operation_id":v["operations"][n]})))
                 .collect();
             batches.push_back(BatchReview {
                 batch_id: id.into(),
@@ -555,16 +555,25 @@ async fn execute_batch(
             (n.clone(), serde_json::json!([s.group, s.identity]))
         })
         .collect::<BTreeMap<_, _>>();
+    // Commit each request ID before sending anything. Even if the response
+    // or result audit is lost, a review can ask the Agent without resubmitting.
+    let operations = batch
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|_| batch.action != Action::Upgrade)
+        .map(|(index, n)| (n.clone(), format!("{batch_id}-{index:x}")))
+        .collect::<BTreeMap<_, _>>();
     audit(
         audit_path.clone(),
-        serde_json::json!({"at":started,"batch_id":batch_id,"actor":actor.name,"intent":batch,"inventory":inventory}),
+        serde_json::json!({"at":started,"batch_id":batch_id,"actor":actor.name,"intent":batch,"inventory":inventory,"operations":operations}),
     )
     .await?;
     let mut results = BTreeMap::new();
     for name in &batch.nodes {
         let source = &fleet.sources[name];
         let before = observed(source);
-        let mut operation_id = None;
+        let mut operation_id = operations.get(name).cloned();
         let result = if batch.action == Action::Upgrade {
             let version = batch.version.as_ref().unwrap();
             upgrade(
@@ -592,6 +601,7 @@ async fn execute_batch(
                 .client
                 .post(url)
                 .header("x-track-operation", "true")
+                .header("idempotency-key", &operations[name])
                 .bearer_auth(source.token.as_ref().unwrap());
             if let Some(version) = &batch.version {
                 req = req.json(&serde_json::json!({"path":policy.configs[version]}));
@@ -964,7 +974,7 @@ mod tests {
         admin.role = Role::Admin;
         server.access.audit = Some(path.clone());
         server.sources.get_mut("one").unwrap().managed = true;
-        audit(path.clone(),serde_json::json!({"actor":"alice","batch_id":"test","intent":{"nodes":["one"],"action":"restart","target":"web"},"inventory":{"one":["east",null]}})).await.unwrap();
+        audit(path.clone(),serde_json::json!({"actor":"alice","batch_id":"test","operations":{"one":"abcdef1234567890"},"intent":{"nodes":["one"],"action":"restart","target":"web"},"inventory":{"one":["east",null]}})).await.unwrap();
         use std::io::Write;
         std::fs::OpenOptions::new()
             .append(true)
@@ -975,6 +985,7 @@ mod tests {
         let (truncated, rows) = read_batches(&server, &admin).await.unwrap();
         assert!(truncated);
         assert_eq!(rows[0].results["one"]["result"], "unknown");
+        assert_eq!(rows[0].results["one"]["operation_id"], "abcdef1234567890");
         assert!(read_batches(&server, &Actor::local_viewer()).await.is_err());
         audit(
             path.clone(),
@@ -1004,6 +1015,9 @@ mod tests {
                             body: String| {
                     assert_eq!(headers["authorization"], "Bearer node-key");
                     assert_eq!(headers["x-track-operation"], "true");
+                    assert!(crate::model::operation::valid_id(
+                        headers["idempotency-key"].to_str().unwrap()
+                    ));
                     tx.send((path, body)).await.unwrap();
                     (StatusCode::ACCEPTED, [("x-operation-id", "abc-1")])
                 },

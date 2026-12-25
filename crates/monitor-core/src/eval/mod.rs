@@ -1101,7 +1101,7 @@ impl Scheduler {
             }
         }
 
-        self.finish_receipts(h);
+        self.finish_receipts(h).await;
         // 4) 状态上报 (每轮重建;watch send 失败 = 无接收者，忽略)。
         let mut report = self.build_status(h, now_mono);
         self.memory
@@ -2199,15 +2199,29 @@ impl Scheduler {
             ticket.finish("unknown", "deadline");
             return;
         }
+        if let ControlCommand::Restart { target } = &*command {
+            ticket.update(|r| r.before = h.pm.identity(target));
+        }
+        // An interrupted intent is queryable but never becomes another command.
+        if h.journal_tx
+            .send(JournalEvent::Operation {
+                receipt: Box::new(ticket.snapshot()),
+            })
+            .await
+            .is_err()
+        {
+            ticket.finish("unknown", "persistence_unavailable");
+            return;
+        }
         let result = self
-            .handle_control((*command).clone(), now, SystemTime::now(), h)
+            .handle_control((*command).clone(), Instant::now(), SystemTime::now(), h)
             .await;
         if h.journal_tx.counters().has_failed() {
             ticket.finish("unknown", "persistence_unavailable");
             return;
         }
         if result != "applied" {
-            ticket.finish("rejected", result);
+            ticket.complete(&h.journal_tx, "rejected", result).await;
             return;
         }
         let pending = match *command {
@@ -2226,8 +2240,7 @@ impl Scheduler {
                     ticket.finish("unknown", "removed");
                     return;
                 };
-                let old = h.pm.identity(&target);
-                ticket.update(|r| r.before = old);
+                let old = ticket.snapshot().before;
                 Pending::Restart {
                     index,
                     attempts: self.svcs[index].fsm.restarts_total(),
@@ -2235,18 +2248,19 @@ impl Scheduler {
                 }
             }
             _ => {
-                ticket.finish("completed", "applied");
+                ticket.complete(&h.journal_tx, "completed", "applied").await;
                 return;
             }
         };
         ticket.update(|r| {
-            r.state = "running";
-            r.detail = "awaiting_evidence";
+            r.state = "running".into();
+            r.detail = "awaiting_evidence".into();
         });
         self.receipts.push((ticket, pending));
     }
 
-    fn finish_receipts(&mut self, h: &SchedulerHandles) {
+    async fn finish_receipts(&mut self, h: &SchedulerHandles) {
+        let mut completed = Vec::new();
         self.receipts.retain(|(ticket, pending)| {
             if ticket.expired() || h.journal_tx.counters().has_failed() {
                 ticket.finish("unknown", "evidence_unavailable");
@@ -2265,7 +2279,7 @@ impl Scheduler {
                         all &= ok;
                     }
                     ticket.update(|r| r.checks_ok = Some(all));
-                    ticket.finish("completed", "probe_observed");
+                    completed.push((ticket.clone(), "completed", "probe_observed"));
                 }
                 Pending::Restart {
                     index,
@@ -2276,7 +2290,7 @@ impl Scheduler {
                     if s.fsm.is_fatal()
                         || s.fsm.restarts_total() > *attempts && s.spawn_error.is_some()
                     {
-                        ticket.finish("failed", "restart_failed");
+                        completed.push((ticket.clone(), "failed", "restart_failed"));
                         return false;
                     }
                     let id = h.pm.identity(&s.cfg.name);
@@ -2300,14 +2314,18 @@ impl Scheduler {
                             );
                         }
                     });
-                    ticket.finish(
+                    completed.push((
+                        ticket.clone(),
                         "completed",
                         if scm { "scm_running" } else { "new_instance" },
-                    );
+                    ));
                 }
             }
             false
         });
+        for (ticket, state, reason) in completed {
+            ticket.complete(&h.journal_tx, state, reason).await;
+        }
     }
 
     async fn handle_control(
@@ -3075,7 +3093,9 @@ impl Scheduler {
 
         // ---- 重装 + 绑定重建 + 标签漂移的 incident 清理 ----
         for (ticket, _) in self.receipts.drain(..) {
-            ticket.finish("unknown", "configuration_changed");
+            ticket
+                .complete(&h.journal_tx, "unknown", "configuration_changed")
+                .await;
         }
         self.watches = new_watches;
         self.svcs = new_svcs;
@@ -6409,10 +6429,10 @@ mod tests {
                 &mut h,
             )
             .await;
-        scheduler.finish_receipts(&h);
+        scheduler.finish_receipts(&h).await;
         assert_eq!(log.lookup(&id).unwrap().state, "running");
         scheduler.checks[0].observed = Some((1, false));
-        scheduler.finish_receipts(&h);
+        scheduler.finish_receipts(&h).await;
         let r = log.lookup(&id).unwrap();
         assert_eq!(r.state, "completed");
         assert_eq!(r.checks_ok, Some(false));
