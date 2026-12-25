@@ -1,4 +1,16 @@
 'use strict';
+// Pull cadence is configured by the server. Push cadence is independent.
+function markHistoryGaps(rows, intervalSecs) {
+  let gaps = 0;
+  for (let i = 1; i < rows.length; i++) {
+    const delta = rows[i].at.secs_since_epoch - rows[i-1].at.secs_since_epoch +
+      (rows[i].at.nanos_since_epoch - rows[i-1].at.nanos_since_epoch) / 1e9;
+    rows[i].gap = delta < 0 || (intervalSecs > 0 && delta > 1.8 * intervalSecs);
+    if (rows[i].gap) gaps++;
+  }
+  return gaps;
+}
+
 // One shared time scale per grid, including gaps and samples with missing fields.
 function timeline(grid, rows, specs) {
   const node = (tag, cls, text) => {

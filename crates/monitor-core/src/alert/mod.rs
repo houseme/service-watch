@@ -82,7 +82,7 @@ pub struct AlertCounters {
     pub sent: AtomicU64,
     pub delivery_failures: AtomicU64,
     pub dropped: AtomicU64,
-    queued: AtomicU64,
+    queued: Mutex<(u64, Option<std::time::SystemTime>)>,
     spool: Mutex<SpoolStatus>,
 }
 
@@ -97,12 +97,17 @@ struct SpoolStatus {
 
 impl AlertCounters {
     pub fn to_metrics(&self) -> MetricsReport {
+        let (queued, oldest) = *self
+            .queued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let s = self
             .spool
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         MetricsReport {
-            alerts_queued: self.queued.load(Ordering::Relaxed),
+            alerts_queued: queued,
+            alerts_oldest_age_secs: oldest.map(|t| t.elapsed().unwrap_or_default().as_secs()),
             spool_pending: s.pending,
             spool_oldest_age_secs: s.oldest.map(|t| t.elapsed().unwrap_or_default().as_secs()),
             spool_expired_total: s.expired,
@@ -151,9 +156,7 @@ impl AlertQueue {
                 None
             };
             q.push_back(event);
-            self.counters
-                .queued
-                .store(q.len() as u64, Ordering::Relaxed);
+            self.record_queue(&q);
             dropped
         };
         if let Some(event) = dropped {
@@ -161,6 +164,16 @@ impl AlertQueue {
             tracing::warn!(incident=event.incident, target = %event.target, check = %event.check, "alert queue full: dropped oldest");
         }
         self.notify.notify_one();
+    }
+
+    // The bounded queue can contain events received out of timestamp order.
+    fn record_queue(&self, q: &std::collections::VecDeque<AlertEvent>) {
+        *self
+            .counters
+            .queued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            (q.len() as u64, q.iter().map(|event| event.last_seen).min());
     }
 
     /// 队列当前长度 (停机审计用)。
@@ -197,9 +210,7 @@ impl AlertQueue {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let event = q.pop_front();
-                self.counters
-                    .queued
-                    .store(q.len() as u64, Ordering::Relaxed);
+                self.record_queue(&q);
                 event
             };
             if let Some(ev) = maybe {
@@ -486,6 +497,22 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use std::time::SystemTime;
+
+    #[tokio::test]
+    async fn backlog_age_tracks_out_of_order_events_and_clears_on_drain() {
+        let counters = Arc::new(AlertCounters::default());
+        let queue = AlertQueue::new(counters.clone());
+        let mut event = sample_event_seq(0);
+        event.last_seen = SystemTime::now();
+        queue.push(event);
+        queue.push(sample_event_seq(1));
+        let (_, rx) = watch::channel(false);
+        assert!(counters.to_metrics().alerts_oldest_age_secs.unwrap() > 3600);
+        queue.clone().pop(rx.clone()).await.unwrap();
+        assert!(counters.to_metrics().alerts_oldest_age_secs.unwrap() > 3600);
+        queue.pop(rx).await.unwrap();
+        assert_eq!(counters.to_metrics().alerts_oldest_age_secs, None);
+    }
 
     /// drop-oldest:队列满时丢最旧并计数 (F5 验收:"队列满丢最旧有审计")。
     #[test]

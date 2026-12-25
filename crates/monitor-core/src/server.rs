@@ -127,8 +127,9 @@ impl Source {
             .as_ref()
             .map_or_else(|| name.to_owned(), |(id, start)| format!("@{id}/{start}"))
     }
-    fn diagnostics(&self, r: &Reading) -> serde_json::Value {
+    fn diagnostics(&self, r: &Reading, interval: Duration) -> serde_json::Value {
         serde_json::json!({
+            "interval_secs":interval.as_secs(),
             "node_id":self.identity.as_ref().map(|x|&x.0),
             "effective_from":self.identity.as_ref().map(|x|x.1),
             "queue_ms":r.queue_ms,"request_ms":r.request_ms,
@@ -1022,7 +1023,7 @@ async fn nodes(
                 let usable = collection.is_none_or(CollectionStats::healthy);
                 let host = r.metrics().and_then(|m| m.host.as_ref()).filter(|_| usable);
                 Some(Summary {
-                    diagnostics: Some(rx.diagnostics(&r)),
+                    diagnostics: Some(rx.diagnostics(&r, fleet.interval)),
                     collection,
                     disk_max_used_percent: host.and_then(|h| h.disk_max_used_percent),
                     net_rx_bytes_per_sec: host.and_then(|h| h.net_rx_bytes_per_sec),
@@ -1081,7 +1082,7 @@ async fn detail(
             r.error,
             r.data.clone(),
             r.pushed.clone(),
-            rx.diagnostics(&r),
+            rx.diagnostics(&r, fleet.interval),
         )
     };
     #[derive(Serialize)]

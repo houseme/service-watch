@@ -194,7 +194,7 @@ pub(super) async fn diagnostics(
     let archive = Option::<serde_json::Value>::None;
     let notifications=fleet.notifications.as_ref().map(|queue|{
         let m=queue.counters().to_metrics();
-        serde_json::json!({"queued":m.alerts_queued,"sent":m.alerts_sent,"failed":m.alert_delivery_failures,
+        serde_json::json!({"queued":m.alerts_queued,"queue_oldest_age_secs":m.alerts_oldest_age_secs,"sent":m.alerts_sent,"failed":m.alert_delivery_failures,
           "dropped":m.alerts_dropped,"pending":m.spool_pending,"oldest_age_secs":m.spool_oldest_age_secs,
           "expired":m.spool_expired_total,"write_errors":m.spool_write_failures_total,"unavailable":m.spool_unavailable})
     });

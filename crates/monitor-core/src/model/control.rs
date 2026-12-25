@@ -252,6 +252,8 @@ pub struct MetricsReport {
     pub alert_delivery_failures: u64,
     pub alerts_dropped: u64,
     pub alerts_queued: u64,
+    #[serde(default)]
+    pub alerts_oldest_age_secs: Option<u64>,
     pub spool_pending: u64,
     pub spool_oldest_age_secs: Option<u64>,
     pub spool_expired_total: u64,

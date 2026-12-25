@@ -422,9 +422,10 @@ function updateFocus() {
     if (id !== focusRequest) return;
     grid.replaceChildren();
     if (!data.length) { info.textContent = '等待首次采样'; focusKey = ''; return; }
+    const gaps = markHistoryGaps(data, n.push ? null : n.diagnostics?.interval_secs);
     timeline(grid,data,[charts.cpu,charts.memory,charts.disk,charts.network]);
     info.textContent = (online(n) ? '' : '节点离线 · 历史数据 · ') + date(data[0].at) + ' — ' +
-      date(data.at(-1).at) + ' · ' + data.length + ' 次采样' + (grid.childElementCount ? '' : ' · 无有效资源读数');
+      date(data.at(-1).at) + ' · ' + data.length + ' 次采样' + (gaps ? ' · '+gaps+' 处断点' : '') + (grid.childElementCount ? '' : ' · 无有效资源读数');
   }).catch(err => {
     if (id !== focusRequest) return;
     focusKey = '';
@@ -607,12 +608,7 @@ function renderDetail() {
           ['启动尝试累计',String,'#487bd7',[['含首次',s=>s.services?.restarts_total]]],
           ['故障累计',String,'#c44a39',[['意外退出',s=>s.services?.unexpected_exits_total],['启动失败',s=>s.services?.spawn_failures_total,'#c17b23']]]],
       };
-      let gaps=0;
-      for (let i=1; i<windowSamples.length; i++) {
-        const delta=stamp(windowSamples[i].at)-stamp(windowSamples[i-1].at);
-        windowSamples[i].gap=delta>1.8*details.interval_secs*1000 || delta<0;
-        if (windowSamples[i].gap) gaps++;
-      }
+      const gaps = markHistoryGaps(windowSamples, details.pushed ? null : details.interval_secs);
       if(gaps) panel.append(el('small','发现 '+gaps+' 处采样间隔异常，曲线已断开。'));
       timeline(grid,windowSamples,group === 'all' ? Object.values(groups).flat() : groups[group]);
       panel.append(grid.childElementCount ? grid : empty('pulse','该时段无此类指标','可尝试切换分组或时间范围。'));
@@ -1068,6 +1064,7 @@ async function loadReport(group) {
       if(notifications) $('#reportBody').append(el('h3','节点连接通知'),
         pair('已接收 / 投递失败',notifications.sent+' / '+notifications.failed),
         pair('队列 / 磁盘重投',notifications.queued+' / '+(notifications.unavailable?'待核查':notifications.pending)),
+        pair('最老事件（内存 / 磁盘）',[notifications.queue_oldest_age_secs,notifications.oldest_age_secs].map(age=>age==null?'—':age+'s').join(' / ')),
         pair('丢弃 / 过期 / 写盘失败',notifications.dropped+' / '+notifications.expired+' / '+notifications.write_errors));
       const a=diag?.archive;
       if(a)$('#reportBody').append(el('h3','归档状态 · 本次运行'),pair('队列深度 / 丢弃',a.queue_depth+' / '+a.dropped),

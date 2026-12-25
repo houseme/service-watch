@@ -611,6 +611,7 @@ fn merged_metrics(shared: &ControlShared) -> MetricsReport {
     report.alert_delivery_failures = alerts.alert_delivery_failures;
     report.alerts_dropped = alerts.alerts_dropped;
     report.alerts_queued = alerts.alerts_queued;
+    report.alerts_oldest_age_secs = alerts.alerts_oldest_age_secs;
     report.spool_pending = alerts.spool_pending;
     report.spool_oldest_age_secs = alerts.spool_oldest_age_secs;
     report.spool_expired_total = alerts.spool_expired_total;
@@ -653,6 +654,12 @@ fn render_prometheus(m: &MetricsReport) -> String {
             "Notifications queued in memory",
             "gauge",
             m.alerts_queued,
+        ),
+        (
+            "alerts_oldest_age_secs",
+            "Oldest event age in the in-memory notification queue",
+            "gauge",
+            m.alerts_oldest_age_secs.unwrap_or_default(),
         ),
         (
             "spool_pending",

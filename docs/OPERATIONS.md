@@ -59,7 +59,8 @@ Agent 在执行跟踪命令前同步记录意图，结果确认后再发布终�
 
 ## 值班诊断
 
-- 单机页和指标显示 `alerts_queued`、`alerts_dropped`、`spool_pending`、`spool_oldest_age_secs`、`spool_expired_total`、`spool_write_failures_total` 和 `spool_unavailable`。按 incident、目标、检查项与时间查重试和解除。渠道接收不能证明有人确认。磁盘确认失败时计数可能滞后，接收端要能处理重复。
+- 单机页和指标显示 `alerts_queued`、`alerts_oldest_age_secs`、`alerts_dropped`、`spool_pending`、`spool_oldest_age_secs`、`spool_expired_total`、`spool_write_failures_total` 和 `spool_unavailable`。按 incident、目标、检查项与时间查重试和解除。渠道接收不能证明有人确认。磁盘确认失败时计数可能滞后，接收端要能处理重复。
+- `alerts_oldest_age_secs` 取内存队列中最早的 `last_seen` 距当前的秒数，`spool_oldest_age_secs` 统计磁盘重投队列。内存计数不包含已出队的在途请求，磁盘计数在重投确认后更新。空队列在 JSON 中返回 null，Prometheus 中为 0，请结合数量判断。旧 Agent 不提供内存年龄。Fleet 管理员在连接通知诊断中可查 `queue_oldest_age_secs` 和 `oldest_age_secs`。
 - 节点列表和详情的 `diagnostics` 区分 `queue_ms`、`request_ms`、`since_success_ms`、`refresh_ms` 和上报时的 `sample_age_ms`。推送节点没有拉取耗时。可选的 Server 顶层 `offline_webhook_env` 指向存放 HTTPS 或本机回环 HTTP 地址的环境变量。只在离线、恢复边沿生成事件，字段为 node、event、at、error、incident。内存队列上限 256，满时丢最旧项并计数。默认投递一次。为每个目的地配置独立的绝对路径 `offline_spool_dir` 后，失败事件写入其 `connectivity/pending.jsonl`，启动时及每 60 秒重试一批，7 天过期。接收端按节点、事件和时间去重，延迟通知应按原始时间排序。变更接收端前处理积压并切换目录。重试只覆盖已落盘的失败事件，Server 本身仍需独立探活。
 - 无分组限制的管理员可查询 `GET /v1/diagnostics`。notifications 展示连接通知的排队、失败、过期、丢弃和写盘异常计数。数据库关闭时 archive 为空。查看队列深度、入队丢弃、写入未确认样本数、读取失败与最后成功时间。超时可能发生在数据库已提交之后，不能据此推断精确丢样数。
 - 在 Web 的「操作核对」查看最近批次。普通操作员只能查看自己的授权批次，管理员仍受分组约束。查询 `GET /v1/actions/recent` 最多读取审计尾部 4 MiB、返回 64 批。遇到截断请查完整文件。操作返回头 `X-Batch-Id` 与审计的 batch_id 一致。`POST /v1/actions/{id}/review` 仅查询 Agent 回执并追加核对记录，不会再次派发动作。派发前即将节点操作编号写入批次意图，缺结果行时仍可按该编号查询。旧 Agent 无回执时人工核实。before 和 after 是 Server 最近的观测快照，evidence 才是 Agent 命令执行证据。
