@@ -2284,7 +2284,9 @@ impl Scheduler {
         self.receipts.push((ticket, pending));
     }
 
-    async fn finish_receipts(&mut self, h: &SchedulerHandles) {
+    // Keep the scheduler's exclusive borrow across journal writes. Windows
+    // job handles can move with the task but cannot be shared between tasks.
+    async fn finish_receipts(&mut self, h: &mut SchedulerHandles) {
         let mut completed = Vec::new();
         self.receipts.retain(|(ticket, pending)| {
             if ticket.expired() || h.journal_tx.counters().has_failed() {
@@ -6516,10 +6518,10 @@ mod tests {
                 &mut h,
             )
             .await;
-        scheduler.finish_receipts(&h).await;
+        scheduler.finish_receipts(&mut h).await;
         assert_eq!(log.lookup(&id).unwrap().state, "running");
         scheduler.checks[0].observed = Some((1, false));
-        scheduler.finish_receipts(&h).await;
+        scheduler.finish_receipts(&mut h).await;
         let r = log.lookup(&id).unwrap();
         assert_eq!(r.state, "completed");
         assert_eq!(r.checks_ok, Some(false));

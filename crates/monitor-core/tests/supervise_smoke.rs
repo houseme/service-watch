@@ -233,7 +233,7 @@ async fn kill9_child_is_restarted() {
         .await
         .unwrap();
     let after = wait_for(&mut h.status_rx, Duration::from_secs(8), |r| {
-        r.targets[0].identity.is_some_and(|id| id != second)
+        r.targets[0].identity.is_some_and(|id| id.pid != second.pid)
     })
     .await;
     assert_eq!(after.targets[0].restarts_in_window, 1);
@@ -322,9 +322,10 @@ async fn launch_failure_exposes_category_and_retry_without_command_or_fake_exit(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_tcp_only_restarts_explicitly_bound_service() {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    drop(listener);
+    // Reserve a port without listening so parallel tests cannot claim it.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = socket.local_addr().unwrap();
     let check = |name: &str, recover_service: Option<String>| monitor_core::config::CheckCfg {
         tls: None,
         name: name.into(),
@@ -357,11 +358,13 @@ async fn failed_tcp_only_restarts_explicitly_bound_service() {
             .identity
             .unwrap()
     };
+    // A live child's provisional spawn time can be corrected on the first
+    // kernel sample. Require a new PID as well as the restart budget change.
     let managed = id("manage");
     let report = wait_for(&mut h.status_rx, Duration::from_secs(10), |r| {
         r.targets
             .iter()
-            .any(|t| t.name == "manage" && t.identity.is_some_and(|i| i != managed))
+            .any(|t| t.name == "manage" && t.identity.is_some_and(|i| i.pid != managed.pid))
     })
     .await;
     let observe = report
@@ -369,7 +372,7 @@ async fn failed_tcp_only_restarts_explicitly_bound_service() {
         .iter()
         .find(|t| t.name == "observe" && t.service.is_some())
         .unwrap();
-    assert_eq!(observe.identity, Some(id("observe")));
+    assert_eq!(observe.identity.unwrap().pid, id("observe").pid);
     assert_eq!(observe.restarts_in_window, 0);
     assert_eq!(
         report
@@ -409,9 +412,12 @@ async fn tracked_restart_proves_pid_change() {
     })
     .await;
     let receipt = log.lookup(&id).unwrap();
-    assert_eq!(receipt.before, before);
-    assert_ne!(receipt.before, receipt.after);
-    assert_eq!(receipt.after, report.targets[0].identity);
+    assert_eq!(receipt.before.unwrap().pid, before.unwrap().pid);
+    assert_ne!(receipt.before.unwrap().pid, receipt.after.unwrap().pid);
+    assert_eq!(
+        receipt.after.unwrap().pid,
+        report.targets[0].identity.unwrap().pid
+    );
     assert_eq!(report.targets[0].restarts_in_window, 0);
     h.task.abort();
 }
