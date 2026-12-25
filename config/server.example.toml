@@ -6,6 +6,7 @@ max_concurrent_polls = 32
 # Optional top-level settings. See docs/FLEET.md for roles and rollout policy.
 # enroll_from_env = true
 # postgres_env = "SW_DATABASE"
+# offline_webhook_env = "SW_OFFLINE_URL"  # HTTPS or loopback HTTP, offline/recovered edges
 # audit_path = "/var/lib/monitor-server/actions.jsonl"
 # [[users]]
 # name = "observer"
@@ -16,6 +17,8 @@ max_concurrent_polls = 32
 [[nodes]]
 name = "local"
 group = "local"
+# node_id = "asset-0001"                  # enable together with effective_from
+# effective_from = 1704067200             # start of this group assignment, UTC epoch seconds
 url = "http://127.0.0.1:9170"
 # token_env = "LOCAL_AGENT_TOKEN"
 

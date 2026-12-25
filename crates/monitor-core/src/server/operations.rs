@@ -181,6 +181,22 @@ pub(super) async fn authenticate(
     );
     resp
 }
+pub(super) async fn diagnostics(
+    State(fleet): State<Fleet>,
+    Extension(actor): Extension<Actor>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if actor.role != Role::Admin || actor.scoped() {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    #[cfg(feature = "postgres")]
+    let archive = fleet.database.as_ref().map(|db| db.diagnostics());
+    #[cfg(not(feature = "postgres"))]
+    let archive = Option::<serde_json::Value>::None;
+    Ok(Json(
+        serde_json::json!({"archive":archive,"poll_permits_available":fleet.polls.available_permits(),"interval_secs":fleet.interval.as_secs()}),
+    ))
+}
+
 pub(super) async fn session(Extension(actor): Extension<Actor>) -> Json<Actor> {
     Json(actor)
 }

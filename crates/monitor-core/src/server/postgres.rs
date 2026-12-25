@@ -72,7 +72,16 @@ struct Session {
     db: Client,
     _driver: tokio::task::JoinSet<()>,
 }
+#[derive(Default, Serialize)]
+struct ArchiveStats {
+    dropped: u64,
+    unconfirmed: u64,
+    read_failures: u64,
+    saved: u64,
+    last_success: Option<SystemTime>,
+}
 pub(super) struct Database {
+    stats: Arc<Mutex<ArchiveStats>>,
     config: tokio_postgres::Config,
     tx: mpsc::Sender<Job>,
     rx: Mutex<Option<mpsc::Receiver<Job>>>,
@@ -95,7 +104,14 @@ impl Database {
             config,
             tx,
             rx: Mutex::new(Some(rx)),
+            stats: Default::default(),
         })
+    }
+    pub(super) fn diagnostics(&self) -> serde_json::Value {
+        let stats = self.stats.lock().unwrap();
+        let mut v = serde_json::json!(&*stats);
+        v["queue_depth"] = serde_json::json!(self.tx.max_capacity() - self.tx.capacity());
+        v
     }
     // Independent read-only connection. A monthly scan must not block the
     // bounded live archive worker or create tables on an empty database.
@@ -111,7 +127,7 @@ impl Database {
         db.query_typed(
             "WITH period AS (SELECT make_date($1,$2,1)::timestamp AS start_at),
              activity AS (
-                 SELECT DISTINCT node, (recorded_at AT TIME ZONE 'UTC')::date AS day
+                 SELECT DISTINCT CASE WHEN split_part(node,'/',2) LIKE '@%' THEN split_part(node,'/',2) ELSE node END AS node, (recorded_at AT TIME ZONE 'UTC')::date AS day
                  FROM service_watch_samples, period
                  WHERE recorded_at >= (start_at AT TIME ZONE 'UTC')
                    AND recorded_at < ((start_at + interval '1 month') AT TIME ZONE 'UTC')
@@ -130,6 +146,7 @@ impl Database {
 
     pub(super) fn start(&self, workers: &mut tokio::task::JoinSet<()>) {
         let mut rx = self.rx.lock().unwrap().take().unwrap();
+        let stats = self.stats.clone();
         let config = self.config.clone();
         workers.spawn(async move {
             let mut session = None;
@@ -138,15 +155,27 @@ impl Database {
             while rx.recv_many(&mut batch, MAX_BATCH).await > 0 {
                 let mut jobs = batch.drain(..).peekable();
                 while let Some(job) = jobs.next() {
+                    let write = matches!(&job, Job::Save(..));
+                    let before = jobs.len();
                     let outcome = tokio::time::timeout(
                         Duration::from_secs(5),
                         execute(&config, &mut session, job, &mut jobs),
                     )
                     .await;
+                    let count = (before - jobs.len() + 1) as u64;
                     if !matches!(outcome, Ok(Ok(()))) {
+                        if write {
+                            stats.lock().unwrap().unconfirmed += count;
+                        } else {
+                            stats.lock().unwrap().read_failures += 1;
+                        }
                         session = None;
                         eprintln!("PostgreSQL archive unavailable, operation dropped");
                         tokio::time::sleep(Duration::from_secs(1)).await;
+                    } else if write {
+                        let mut s = stats.lock().unwrap();
+                        s.saved += count;
+                        s.last_success = Some(SystemTime::now());
                     }
                 }
             }
@@ -157,6 +186,7 @@ impl Database {
         if let Ok(slot) = self.tx.try_reserve() {
             slot.send(Job::Save(node.into(), Box::new(sample.clone())));
         } else {
+            self.stats.lock().unwrap().dropped += 1;
             eprintln!("PostgreSQL archive queue full, sample dropped");
         }
     }
@@ -305,6 +335,7 @@ mod tests {
         save(2);
         db.start(&mut workers);
         let before_last = rx.await.unwrap();
+        assert!(db.diagnostics()["saved"].as_u64().unwrap() >= 2);
         assert_eq!(
             before_last.iter().map(|s| s.critical).collect::<Vec<_>>(),
             [0, 1]
@@ -435,6 +466,7 @@ async fn unreachable_archive_fails_history_without_blocking_collection() {
             .unwrap(),
         tx,
         rx: Mutex::new(Some(rx)),
+        stats: Default::default(),
     };
     let mut workers = tokio::task::JoinSet::new();
     db.start(&mut workers);

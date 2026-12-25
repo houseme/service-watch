@@ -33,6 +33,7 @@ struct Config {
     allow_non_loopback: bool,
     interval_secs: Option<u64>,
     max_concurrent_polls: Option<usize>,
+    offline_webhook_env: Option<String>,
     nodes: Vec<Node>,
     enroll_from_env: bool,
     users: Vec<operations::User>,
@@ -45,6 +46,8 @@ struct Config {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Node {
+    node_id: Option<String>,
+    effective_from: Option<u64>,
     name: String,
     #[serde(default)]
     group: String,
@@ -92,6 +95,7 @@ fn secret(key: &str) -> Result<String, String> {
         .ok_or_else(|| "missing or invalid credential environment variable".into())
 }
 struct Source {
+    identity: Option<(String, u64)>,
     updater: Option<(Url, String)>,
     group: String,
     url: Option<Url>,
@@ -100,8 +104,29 @@ struct Source {
     managed: bool,
     reading: Mutex<Reading>,
 }
+impl Source {
+    #[cfg(any(feature = "postgres", test))]
+    fn archive_name(&self, name: &str) -> String {
+        self.identity
+            .as_ref()
+            .map_or_else(|| name.to_owned(), |(id, start)| format!("@{id}/{start}"))
+    }
+    fn diagnostics(&self, r: &Reading) -> serde_json::Value {
+        serde_json::json!({
+            "node_id":self.identity.as_ref().map(|x|&x.0),
+            "effective_from":self.identity.as_ref().map(|x|x.1),
+            "queue_ms":r.queue_ms,"request_ms":r.request_ms,
+            "since_success_ms":r.received.map(|t|t.elapsed().as_millis() as u64),
+            "refresh_ms":r.refresh_ms,
+            "sample_age_ms":r.metrics().and_then(|m|m.collection).map(|c|c.age_ms)
+        })
+    }
+}
+
 pub struct Server {
-    polls: tokio::sync::Semaphore,
+    offline_webhook: Option<Url>,
+    notifications: Option<tokio::sync::mpsc::Sender<serde_json::Value>>,
+    polls: Arc<tokio::sync::Semaphore>,
     listen: SocketAddr,
     started_at: SystemTime,
     interval: Duration,
@@ -115,6 +140,9 @@ pub struct Server {
 type Fleet = Arc<Server>;
 #[derive(Default)]
 struct Reading {
+    queue_ms: Option<u64>,
+    request_ms: Option<u64>,
+    refresh_ms: Option<u64>,
     observed: report::Observations,
     last_success: Option<SystemTime>,
     received: Option<Instant>,
@@ -234,6 +262,7 @@ impl Reading {
 }
 #[derive(Serialize, Deserialize)]
 struct Summary<T = &'static str> {
+    diagnostics: Option<serde_json::Value>,
     collection: Option<CollectionStats>,
     #[serde(default)]
     node_ips: Vec<IpAddr>,
@@ -292,6 +321,8 @@ impl Server {
                     return Err("invalid enrollment group".into());
                 }
                 cfg.nodes.push(Node {
+                    node_id: None,
+                    effective_from: None,
                     name: name.into(),
                     group: group.into(),
                     url: None,
@@ -318,7 +349,10 @@ impl Server {
             cfg.upgrade_adapters,
         )?;
         let mut sources = BTreeMap::<String, Source>::new();
+        let mut identities = std::collections::BTreeSet::new();
         for Node {
+            node_id,
+            effective_from,
             name,
             group,
             mut url,
@@ -332,6 +366,13 @@ impl Server {
             {
                 return Err("invalid group or duplicate/invalid node".into());
             }
+            let identity=match (node_id,effective_from){
+                (None,None)=>None,
+                (Some(id),Some(start)) if valid(&id) && !group.is_empty() && start>0 &&
+                 start<=SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs() &&
+                 identities.insert(id.clone())=>Some((id,start)),
+                _=>return Err("node_id must be unique and requires group and effective_from (UTC epoch seconds, not future)".into())
+            };
             let token = token_env.as_deref().map(secret).transpose()?;
             let push = push_secret_env.as_deref().map(secret).transpose()?;
             if let Some(url) = &mut url {
@@ -367,6 +408,7 @@ impl Server {
             sources.insert(
                 name,
                 Source {
+                    identity,
                     group,
                     url,
                     token,
@@ -378,8 +420,27 @@ impl Server {
             );
         }
         access.validate_inventory(&sources)?;
+        let offline_webhook = cfg
+            .offline_webhook_env
+            .as_deref()
+            .map(|key| {
+                let url = Url::parse(&secret(key)?).map_err(|_| "invalid offline webhook")?;
+                let local = matches!(url.host(),Some(url::Host::Ipv4(ip)) if ip.is_loopback())
+                    || matches!(url.host(),Some(url::Host::Ipv6(ip)) if ip.is_loopback());
+                if !(url.scheme() == "https" || local && url.scheme() == "http")
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.fragment().is_some()
+                {
+                    return Err("expected HTTPS or loopback webhook URL".to_owned());
+                }
+                Ok(url)
+            })
+            .transpose()?;
         Ok(Self {
-            polls: tokio::sync::Semaphore::new(limit),
+            offline_webhook,
+            notifications: None,
+            polls: Arc::new(tokio::sync::Semaphore::new(limit)),
             listen,
             started_at: SystemTime::now(),
             interval: Duration::from_secs(interval),
@@ -411,9 +472,27 @@ impl Server {
         let (app, _workers) = self.start();
         axum::serve(listener, app).await
     }
-    pub(crate) fn start(self) -> (Router, tokio::task::JoinSet<()>) {
-        let fleet = Arc::new(self);
+    pub(crate) fn start(mut self) -> (Router, tokio::task::JoinSet<()>) {
         let mut workers = tokio::task::JoinSet::new();
+        if let Some(url) = self.offline_webhook.take() {
+            let client = self.client.clone();
+            let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+            self.notifications = Some(tx);
+            workers.spawn(async move {
+                while let Some(event) = rx.recv().await {
+                    if !client
+                        .post(url.clone())
+                        .json(&event)
+                        .send()
+                        .await
+                        .is_ok_and(|r| r.status().is_success())
+                    {
+                        eprintln!("Fleet connectivity notification failed");
+                    }
+                }
+            });
+        }
+        let fleet = Arc::new(self);
         #[cfg(feature = "postgres")]
         if let Some(db) = &fleet.database {
             db.start(&mut workers);
@@ -434,12 +513,17 @@ impl Server {
                         }
                         // Share the limit only across pull requests. Push expiry and
                         // operator actions must not queue behind unreachable nodes.
+                        let queued = Instant::now();
                         let Ok(permit) = fleet.polls.acquire().await else {
                             break;
                         };
+                        let started = Instant::now();
                         let result = fetch(request).await;
+                        let elapsed = started.elapsed();
                         drop(permit);
                         let mut r = source.reading.lock().unwrap();
+                        r.queue_ms = Some(started.duration_since(queued).as_millis() as u64);
+                        r.request_ms = Some(elapsed.as_millis() as u64);
                         let previous = r.health();
                         match result {
                             Ok(data) => {
@@ -465,6 +549,7 @@ impl Server {
         }
         let protected = Router::new()
             .route("/v1/session", get(operations::session))
+            .route("/v1/diagnostics", get(operations::diagnostics))
             .route("/v1/report", get(report::snapshot))
             .route("/v1/nodes", get(nodes))
             .route("/v1/nodes/{name}", get(detail))
@@ -508,6 +593,11 @@ impl Server {
     fn record(&self, name: &str, r: &mut Reading, previous: Health) {
         let at = SystemTime::now();
         let current = r.health();
+        if current.error.is_some()!=previous.error.is_some()
+            && let Some(tx)=&self.notifications
+            && tx.try_send(serde_json::json!({"node":name,"event":if current.error.is_some(){"offline"}else{"recovered"},"at":at,"error":current.error})).is_err(){
+            eprintln!("Fleet notification queue full");
+        }
         let (unexpected_exits, spawn_failures) =
             r.observed
                 .record(&previous, &current, r.last_success.is_some());
@@ -555,6 +645,7 @@ impl Server {
             return;
         }
         r.last_success = Some(at);
+        r.refresh_ms = r.received.map(|t| t.elapsed().as_millis() as u64);
         r.received = Some(Instant::now());
         let m = r.metrics().unwrap();
         let usable = m.collection.is_none_or(CollectionStats::healthy);
@@ -590,7 +681,10 @@ impl Server {
         #[cfg(feature = "postgres")]
         if let Some(db) = &self.database {
             db.enqueue(
-                &postgres::archive_key(&self.sources[name].group, name),
+                &postgres::archive_key(
+                    &self.sources[name].group,
+                    &self.sources[name].archive_name(name),
+                ),
                 &sample,
             );
         }
@@ -701,9 +795,9 @@ async fn history(
     if let Some(db) = &fleet.database {
         return db
             .history(
-                &name,
+                &source.archive_name(&name),
                 &source.group,
-                !actor.scoped(),
+                source.identity.is_none() && !actor.scoped(),
                 query.before_id,
                 limit,
             )
@@ -776,6 +870,7 @@ async fn nodes(
                 let usable = collection.is_none_or(CollectionStats::healthy);
                 let host = r.metrics().and_then(|m| m.host.as_ref()).filter(|_| usable);
                 Some(Summary {
+                    diagnostics: Some(rx.diagnostics(&r)),
                     collection,
                     disk_max_used_percent: host.and_then(|h| h.disk_max_used_percent),
                     net_rx_bytes_per_sec: host.and_then(|h| h.net_rx_bytes_per_sec),
@@ -827,18 +922,28 @@ async fn detail(
     let Some(rx) = fleet.visible_source(&name, &actor) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let (last_success, error, data, pushed) = {
+    let (last_success, error, data, pushed, diagnostics) = {
         let r = rx.reading.lock().unwrap();
-        (r.last_success, r.error, r.data.clone(), r.pushed.clone())
+        (
+            r.last_success,
+            r.error,
+            r.data.clone(),
+            r.pushed.clone(),
+            rx.diagnostics(&r),
+        )
     };
     #[derive(Serialize)]
     struct Detail<'a> {
+        diagnostics: serde_json::Value,
+        interval_secs: u64,
         pushed: Option<MetricsReport>,
         last_success: Option<SystemTime>,
         error: Option<&'static str>,
         overview: Option<&'a Overview>,
     }
     Json(Detail {
+        diagnostics,
+        interval_secs: fleet.interval.as_secs(),
         pushed,
         last_success,
         error,
@@ -892,6 +997,17 @@ mod tests {
 
     #[test]
     fn standalone_and_source_validation() {
+        let configured = "[[nodes]]\nname='east-1'\ngroup='east'\nurl='http://127.0.0.1'\nnode_id='host1'\neffective_from=1000";
+        let s = Server::from_toml(configured).unwrap();
+        assert_eq!(s.sources["east-1"].archive_name("east-1"), "@host1/1000");
+        assert!(
+            Server::from_toml(&format!(
+                "{configured}\n{}",
+                configured.replace("east-1", "east-2")
+            ))
+            .is_err()
+        );
+        assert!(Server::from_toml(&configured.replace("effective_from=1000", "")).is_err());
         assert!(Server::from_toml("").unwrap().sources.is_empty());
         for invalid in [
             "listen='0.0.0.0:9180'",
@@ -909,6 +1025,81 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "collect-sysinfo")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "manual loopback capacity matrix, about two minutes"]
+    async fn fleet_capacity_matrix() {
+        use sysinfo::{ProcessesToUpdate, System};
+        let mut system = System::new().unwrap();
+        let pid = sysinfo::get_current_pid().unwrap();
+        let mut agents = tokio::task::JoinSet::new();
+        let mut addresses = vec![];
+        for slow in [false, true] {
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            addresses.push(socket.local_addr().unwrap());
+            let app=Router::new().route("/v1/overview",get(async move ||{
+                if slow {tokio::time::sleep(Duration::from_secs(3)).await;}
+                Json(serde_json::json!({"status":{"started_at":SystemTime::now(),"ready":true,"targets":[]},"metrics":{},
+                    "sampled_at":SystemTime::now(),"disks":[],"networks":[],"temperatures":[],"fans":[],"voltages":[],"processes":[],"degradations":[]}))
+            }));
+            agents.spawn(async move { axum::serve(socket, app).await.unwrap() });
+        }
+        for n in [32usize, 128, 256] {
+            for percent in [0usize, 10, 50] {
+                let slow = (n * percent + 50) / 100;
+                let mut cfg = "interval_secs=2\n".to_owned();
+                for i in 0..n {
+                    cfg.push_str(&format!(
+                        "[[nodes]]\nname='n{i:03}'\nurl='http://{}'\n",
+                        addresses[usize::from(i < slow)]
+                    ));
+                }
+                let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/v1/nodes", socket.local_addr().unwrap());
+                let server = Server::from_toml(&cfg).unwrap();
+                let polls = server.polls.clone();
+                let mut runners = tokio::task::JoinSet::new();
+                runners.spawn(server.serve(socket));
+                let client = reqwest::Client::builder().no_proxy().build().unwrap();
+                let mut times = vec![];
+                let mut previous = BTreeMap::new();
+                let (mut peak, mut rss) = (0, 0);
+                let started = Instant::now();
+                while started.elapsed() < Duration::from_secs(13) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    peak = peak.max(32 - polls.available_permits());
+                    system.refresh_processes(ProcessesToUpdate::Some(&[pid]), false);
+                    rss = rss.max(system.process(pid).unwrap().memory());
+                    let rows = client
+                        .get(&url)
+                        .send()
+                        .await
+                        .unwrap()
+                        .json::<Vec<Summary<String>>>()
+                        .await
+                        .unwrap();
+                    for row in rows {
+                        if let Some(t) = row.last_success
+                            && let Some(old) = previous.insert(row.name, t)
+                            && old != t
+                        {
+                            times.push(t.duration_since(old).unwrap().as_millis());
+                        }
+                    }
+                }
+                runners.shutdown().await;
+                assert_eq!(previous.len(), n - slow);
+                times.sort_unstable();
+                let p = |k: usize| times[(k * times.len()).div_ceil(100) - 1];
+                println!(
+                    "nodes={n} slow={slow} intervals={} p95_ms={} p99_ms={} sampled_peak={peak} rss_bytes={rss}",
+                    times.len(),
+                    p(95),
+                    p(99)
+                );
+            }
+        }
+    }
     #[tokio::test]
     async fn pull_workers_share_a_concurrency_limit() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -947,6 +1138,33 @@ mod tests {
         }
         assert_eq!(peak.load(Ordering::SeqCst), 2);
         worker.abort();
+    }
+
+    #[test]
+    fn connectivity_alerts_fire_only_on_edges() {
+        let mut server = Server::from_toml("").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        server.notifications = Some(tx);
+        let mut r = Reading {
+            pushed: Some(MetricsReport::default()),
+            ..Default::default()
+        };
+        for error in [
+            None,
+            Some("timeout"),
+            Some("timeout"),
+            Some("unreachable"),
+            None,
+            None,
+        ] {
+            let old = r.health();
+            r.error = error;
+            server.record("node", &mut r, old);
+        }
+        assert_eq!(rx.try_recv().unwrap()["event"], "offline");
+        assert_eq!(rx.try_recv().unwrap()["event"], "recovered");
+        assert!(rx.try_recv().is_err());
+        assert!(r.refresh_ms.is_some());
     }
 
     #[tokio::test]
@@ -1041,6 +1259,7 @@ mod tests {
         server.sources.insert(
             "edge".into(),
             Source {
+                identity: None,
                 group: String::new(),
                 managed: false,
                 updater: None,
@@ -1114,6 +1333,7 @@ mod heartbeat_tests {
         server.sources.insert(
             "edge".into(),
             Source {
+                identity: None,
                 group: "east".into(),
                 managed: false,
                 updater: None,
