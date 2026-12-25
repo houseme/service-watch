@@ -56,7 +56,18 @@ impl Server {
                 active_nodes = count;
             }
         }
+        let days = match month {
+            2 if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        let missing = (1..=days)
+            .map(|day| format!("{period}-{day:02}"))
+            .filter(|day| !daily.contains_key(day))
+            .collect::<Vec<_>>();
         Ok(serde_json::json!({
+            "days_without_samples":missing,
             "basis":"archived_node_days_utc", "provisional":true,
             "group":group, "month":period, "active_nodes":active_nodes,
             "active_node_days":daily.values().sum::<i64>(),
@@ -418,6 +429,8 @@ mod tests {
         let report = server.usage_report(&group, "2024-02").await.unwrap();
         assert_eq!(report["active_nodes"], 2);
         assert_eq!(report["active_node_days"], 3);
+        assert_eq!(report["days_without_samples"].as_array().unwrap().len(), 27);
+        assert_eq!(report["days_without_samples"][0], "2024-02-02");
         assert_eq!(
             report["daily"],
             serde_json::json!({"2024-02-01":1,"2024-02-29":2})

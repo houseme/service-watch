@@ -40,7 +40,10 @@ fn digest(path: &FilePath) -> Output<String> {
     if !path.symlink_metadata()?.is_file() {
         return Err("expected regular file".into());
     }
-    let mut f = File::open(path)?;
+    digest_reader(File::open(path)?)
+}
+
+fn digest_reader(mut f: impl Read) -> Output<String> {
     let mut buf = [0; 65536];
     let mut hash = Sha256::new();
     loop {
@@ -56,6 +59,38 @@ fn digest(path: &FilePath) -> Output<String> {
         write!(hex, "{b:02x}")?;
     }
     Ok(hex)
+}
+
+fn offline_config(text: &str) -> Output<crate::server::Config> {
+    // Restoring a revoked account must never require recovering its token.
+    // Full environment-dependent validation belongs to --check-config before startup.
+    toml::from_str(text).map_err(|_| "invalid backup configuration".into())
+}
+
+fn samples(path: &FilePath) -> Output<impl Iterator<Item = Output<ArchiveRow>>> {
+    let mut last = 0;
+    Ok(BufReader::new(File::open(path)?).lines().map(move |line| {
+        let row: ArchiveRow = serde_json::from_str(&line?)?;
+        if row.id <= last || row.node.is_empty() {
+            return Err("invalid archive row or order".into());
+        }
+        let _: Sample = serde_json::from_str(&row.sample)?;
+        last = row.id;
+        Ok(row)
+    }))
+}
+
+fn damaged_lines(path: &FilePath) -> Output<u64> {
+    let mut bad = 0;
+    for line in BufReader::new(File::open(path)?).split(b'\n') {
+        let line = line?;
+        if !line.iter().all(u8::is_ascii_whitespace)
+            && !serde_json::from_slice::<serde_json::Value>(&line).is_ok_and(|v| v.is_object())
+        {
+            bad += 1;
+        }
+    }
+    Ok(bad)
 }
 
 impl Database {
@@ -120,12 +155,8 @@ impl Database {
         let statement=tx.prepare("INSERT INTO service_watch_samples(id,node,recorded_at,sample) VALUES ($1,$2,$3,$4)").await?;
         let mut last = 0;
         let mut count = 0u64;
-        for line in BufReader::new(File::open(path)?).lines() {
-            let row: ArchiveRow = serde_json::from_str(&line?)?;
-            if row.id <= last {
-                return Err("invalid archive order".into());
-            }
-            let _: Sample = serde_json::from_str(&row.sample)?;
+        for row in samples(path)? {
+            let row = row?;
             tx.execute(
                 &statement,
                 &[&row.id, &row.node, &row.recorded_at, &row.sample],
@@ -154,16 +185,21 @@ impl Server {
     pub async fn backup(config: &FilePath, out: &FilePath) -> Output<serde_json::Value> {
         let start = Instant::now();
         let text = fs::read_to_string(config)?;
-        let server = Self::from_toml(&text)?;
+        let server = offline_config(&text)?;
+        let database = server
+            .postgres_env
+            .as_deref()
+            .map(Database::new)
+            .transpose()?;
         private_dir(out)?;
         write_local(&out.join(FILES[0]), text.as_bytes())?;
         let mut audit = File::create_new(out.join(FILES[1]))?;
-        if let Some(path) = server.access.audit {
+        if let Some(path) = server.audit_path {
             std::io::copy(&mut File::open(path)?, &mut audit)?;
         }
         audit.sync_all()?;
         let mut samples = File::create_new(out.join(FILES[2]))?;
-        let rows = match &server.database {
+        let rows = match &database {
             Some(db) => db.export(&mut samples).await?,
             None => 0,
         };
@@ -186,7 +222,7 @@ impl Server {
             output.sync_all()?;
             files.insert(NOTIFICATIONS, digest(&out.join(NOTIFICATIONS))?);
         }
-        let manifest = json!({"format":1,"files":files,"rows":rows,"postgres":server.database.is_some(),"at":SystemTime::now(),"elapsed_ms":start.elapsed().as_millis()});
+        let manifest = json!({"format":1,"files":files,"rows":rows,"postgres":database.is_some(),"at":SystemTime::now(),"elapsed_ms":start.elapsed().as_millis()});
         write_local(
             &out.join("manifest.json"),
             &serde_json::to_vec_pretty(&manifest)?,
@@ -195,7 +231,7 @@ impl Server {
     }
 
     pub fn verify_backup(source: &FilePath) -> Output<serde_json::Value> {
-        let manifest: serde_json::Value =
+        let mut manifest: serde_json::Value =
             serde_json::from_reader(File::open(source.join("manifest.json"))?)?;
         if manifest["format"] != 1
             || !manifest["postgres"].is_boolean()
@@ -208,13 +244,25 @@ impl Server {
                 return Err(format!("checksum mismatch: {name}").into());
             }
         }
-        let cfg: toml::Table = fs::read_to_string(source.join(FILES[0]))?
-            .parse()
-            .map_err(|_| "invalid backup configuration")?;
-        if cfg.contains_key("offline_spool_dir") {
+        let cfg = offline_config(&fs::read_to_string(source.join(FILES[0]))?)?;
+        if manifest["postgres"] != cfg.postgres_env.is_some() {
+            return Err("database mode mismatch".into());
+        }
+        let mut count = 0u64;
+        for row in samples(&source.join(FILES[2]))? {
+            row?;
+            count += 1;
+        }
+        if manifest["rows"] != count || (cfg.postgres_env.is_none() && count != 0) {
+            return Err("sample count mismatch".into());
+        }
+        manifest["invalid_audit_lines"] = json!(damaged_lines(&source.join(FILES[1]))?);
+        if cfg.offline_spool_dir.is_some() {
             if manifest["files"][NOTIFICATIONS] != digest(&source.join(NOTIFICATIONS))? {
                 return Err("notification spool checksum mismatch".into());
             }
+            manifest["invalid_notification_lines"] =
+                json!(damaged_lines(&source.join(NOTIFICATIONS))?);
         } else if manifest["files"].get(NOTIFICATIONS).is_some() {
             return Err("unexpected notification spool".into());
         }
@@ -235,7 +283,11 @@ impl Server {
                     .into(),
             );
         }
-        let mut cfg: toml::Table = fs::read_to_string(source.join(FILES[0]))?
+        let raw = fs::read(source.join(FILES[0]))?;
+        if digest_reader(raw.as_slice())? != manifest["files"][FILES[0]] {
+            return Err("configuration changed during restore".into());
+        }
+        let mut cfg: toml::Table = std::str::from_utf8(&raw)?
             .parse()
             .map_err(|_| "invalid backup configuration")?;
         if cfg.contains_key("postgres_env") != destination.is_some() {
@@ -270,7 +322,7 @@ impl Server {
             cfg.insert("postgres_env".into(), toml::Value::String(key.into()));
         }
         let text = toml::to_string(&cfg)?;
-        let server = Self::from_toml(&text)?;
+        let db = destination.map(Database::new).transpose()?;
         let mut audit = File::create_new(path.join(FILES[1]))?;
         std::io::copy(&mut File::open(source.join(FILES[1]))?, &mut audit)?;
         audit.sync_all()?;
@@ -279,12 +331,12 @@ impl Server {
         }
         let staging = path.join("server.toml.pending");
         write_local(&staging, text.as_bytes())?;
-        if let Some(db) = server.database {
+        if let Some(db) = db {
             db.import(&source.join(FILES[2]), &manifest).await?;
         }
         fs::rename(staging, path.join(FILES[0]))?;
         Ok(
-            json!({"rows":manifest["rows"],"backup_at":manifest["at"],"restored_at":SystemTime::now(),"elapsed_ms":start.elapsed().as_millis()}),
+            json!({"rows":manifest["rows"],"backup_at":manifest["at"],"restored_at":SystemTime::now(),"elapsed_ms":start.elapsed().as_millis(),"invalid_audit_lines":manifest["invalid_audit_lines"],"invalid_notification_lines":manifest["invalid_notification_lines"]}),
         )
     }
 
@@ -455,6 +507,10 @@ mod tests {
         let backup = root.join("backup");
         let dest = root.join("destination");
         Server::backup(&config, &backup).await.unwrap();
+        assert_eq!(
+            Server::verify_backup(&backup).unwrap()["invalid_notification_lines"],
+            1
+        );
         Server::restore_backup(&backup, &dest, None).await.unwrap();
         let restored =
             Server::from_toml(&fs::read_to_string(dest.join("server.toml")).unwrap()).unwrap();
@@ -466,6 +522,34 @@ mod tests {
         assert_eq!(fs::read(file).unwrap(), b"pending\n");
         fs::write(backup.join(NOTIFICATIONS), b"other").unwrap();
         assert!(Server::verify_backup(&backup).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn offline_verification_checks_sample_counts_without_service_credentials() {
+        let root = std::env::temp_dir().join(format!(
+            "sw-verify-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        private_dir(&root).unwrap();
+        let cfg = root.join("config.toml");
+        fs::write(
+            &cfg,
+            "[[users]]\nrole='viewer'\nname='old'\ntoken_env='SW_TEST_REVOKED_OPERATOR_40'",
+        )
+        .unwrap();
+        let archive = root.join("snapshot");
+        let mut manifest = Server::backup(&cfg, &archive).await.unwrap();
+        Server::restore_backup(&archive, &root.join("restore"), None)
+            .await
+            .unwrap();
+        manifest["rows"] = json!(2);
+        fs::write(archive.join("manifest.json"), manifest.to_string()).unwrap();
+        assert!(Server::verify_backup(&archive).is_err());
         fs::remove_dir_all(root).unwrap();
     }
 
