@@ -3,4 +3,5 @@
 pub mod alert;
 pub mod control;
 pub mod ids;
+pub mod operation;
 pub mod snapshot;

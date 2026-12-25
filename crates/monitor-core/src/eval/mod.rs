@@ -196,9 +196,7 @@ pub async fn run(cfg: Config, mut h: SchedulerHandles) -> Result<()> {
             }
         }
         if let Some(cmd) = pending_cmd.take() {
-            sched
-                .handle_control(cmd, Instant::now(), SystemTime::now(), &mut h)
-                .await;
+            sched.dispatch(cmd, &mut h).await;
         }
         sched.tick(&mut h).await;
     }
@@ -210,6 +208,7 @@ pub async fn run(cfg: Config, mut h: SchedulerHandles) -> Result<()> {
 
 /// 单个 check 的运行时条目。
 struct CheckRt {
+    observed: Option<(u64, bool)>,
     cfg: CheckCfg,
     /// 绑定的 supervise 服务索引 (process 检查按名称匹配绑定;None = 独立目标)。
     bound_service: Option<usize>,
@@ -335,6 +334,7 @@ struct SilenceEntry {
 
 /// 调度器全部状态 (单写者独占，零锁)。
 struct Scheduler {
+    receipts: Vec<(crate::model::operation::Ticket, Pending)>,
     memory: memory::Tracker,
     checks: Vec<CheckRt>,
     svcs: Vec<SvcRt>,
@@ -389,6 +389,15 @@ struct Scheduler {
     /// 开/关各写恰好一条 journal Audit;缺失视为 false (agent 启动即处于
     /// 窗口内时，首轮 tick 写一条 opened —— 提示运维当前处于抑制窗口)。
     maintenance_in_window: std::collections::HashMap<usize, bool>,
+}
+
+enum Pending {
+    Check(Vec<(usize, u64)>),
+    Restart {
+        index: usize,
+        attempts: u64,
+        old: Option<ProcessIdentity>,
+    },
 }
 
 impl Drop for Scheduler {
@@ -578,6 +587,7 @@ impl Scheduler {
                 skipped: 0,
                 executed: 0,
                 last_transition_wall: None,
+                observed: None,
             })
             .collect();
 
@@ -614,6 +624,7 @@ impl Scheduler {
             active_cfg: cfg.clone(),
             startup_config_view: Arc::new(serde_json::json!(cfg.redacted())),
             thresholds,
+            receipts: Vec::new(),
             pending_reap: Vec::new(),
             retired_orphans: std::collections::HashMap::new(),
             metrics_history: Arc::new(std::sync::Mutex::new(VecDeque::new())),
@@ -1095,6 +1106,7 @@ impl Scheduler {
             }
         }
 
+        self.finish_receipts(h);
         // 4) 状态上报 (每轮重建;watch send 失败 = 无接收者，忽略)。
         let mut report = self.build_status(h, now_mono);
         self.memory
@@ -1246,6 +1258,7 @@ impl Scheduler {
             return;
         }
         let ok = result.is_ok();
+        self.checks[idx].observed = Some((self.checks[idx].executed, ok));
         let reason = result.reason().to_string();
         let observed = result.observed().map(str::to_string);
         let check_name = self.checks[idx].cfg.name.clone();
@@ -2173,17 +2186,139 @@ impl Scheduler {
         }
     }
 
+    async fn dispatch(&mut self, cmd: ControlCommand, h: &mut SchedulerHandles) {
+        let now = Instant::now();
+        let ControlCommand::Tracked { ticket, command } = cmd else {
+            self.handle_control(cmd, now, SystemTime::now(), h).await;
+            return;
+        };
+        if ticket.expired() {
+            ticket.finish("unknown", "deadline");
+            return;
+        }
+        let result = self
+            .handle_control((*command).clone(), now, SystemTime::now(), h)
+            .await;
+        if h.journal_tx.counters().has_failed() {
+            ticket.finish("unknown", "persistence_unavailable");
+            return;
+        }
+        if result != "applied" {
+            ticket.finish("rejected", result);
+            return;
+        }
+        let pending = match *command {
+            ControlCommand::Check { target } => {
+                let checks = self
+                    .checks
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, c)| c.cfg.name == target || self.labels(*idx).0 == target)
+                    .map(|(i, c)| (i, c.executed))
+                    .collect();
+                Pending::Check(checks)
+            }
+            ControlCommand::Restart { target } => {
+                let Some(index) = self.svcs.iter().position(|s| s.cfg.name == target) else {
+                    ticket.finish("unknown", "removed");
+                    return;
+                };
+                let old = h.pm.identity(&target);
+                ticket.update(|r| r.before = old);
+                Pending::Restart {
+                    index,
+                    attempts: self.svcs[index].fsm.restarts_total(),
+                    old,
+                }
+            }
+            _ => {
+                ticket.finish("completed", "applied");
+                return;
+            }
+        };
+        ticket.update(|r| {
+            r.state = "running";
+            r.detail = "awaiting_evidence";
+        });
+        self.receipts.push((ticket, pending));
+    }
+
+    fn finish_receipts(&mut self, h: &SchedulerHandles) {
+        self.receipts.retain(|(ticket, pending)| {
+            if ticket.expired() || h.journal_tx.counters().has_failed() {
+                ticket.finish("unknown", "evidence_unavailable");
+                return false;
+            }
+            match pending {
+                Pending::Check(items) => {
+                    let mut all = true;
+                    for &(idx, baseline) in items {
+                        let Some((generation, ok)) = self.checks[idx].observed else {
+                            return true;
+                        };
+                        if generation <= baseline {
+                            return true;
+                        }
+                        all &= ok;
+                    }
+                    ticket.update(|r| r.checks_ok = Some(all));
+                    ticket.finish("completed", "probe_observed");
+                }
+                Pending::Restart {
+                    index,
+                    attempts,
+                    old,
+                } => {
+                    let s = &self.svcs[*index];
+                    if s.fsm.is_fatal()
+                        || s.fsm.restarts_total() > *attempts && s.spawn_error.is_some()
+                    {
+                        ticket.finish("failed", "restart_failed");
+                        return false;
+                    }
+                    let id = h.pm.identity(&s.cfg.name);
+                    let scm = s.cfg.windows_service.is_some();
+                    if s.fsm.restarts_total() <= *attempts
+                        || s.fsm.state() != RecoveryState::Running
+                        || !h.pm.is_running(&s.cfg.name)
+                        || (!scm && (id.is_none() || id == *old))
+                    {
+                        return true;
+                    }
+                    ticket.update(|r| {
+                        r.after = id;
+                        if !s.checks.is_empty()
+                            && s.checks.iter().all(|&i| self.checks[i].observed.is_some())
+                        {
+                            r.checks_ok = Some(
+                                s.checks
+                                    .iter()
+                                    .all(|&i| self.checks[i].observed.is_some_and(|(_, ok)| ok)),
+                            );
+                        }
+                    });
+                    ticket.finish(
+                        "completed",
+                        if scm { "scm_running" } else { "new_instance" },
+                    );
+                }
+            }
+            false
+        });
+    }
+
     async fn handle_control(
         &mut self,
         cmd: ControlCommand,
         now_mono: Instant,
         now_wall: SystemTime,
         h: &mut SchedulerHandles,
-    ) {
+    ) -> &'static str {
         if h.journal_tx.counters().has_failed() {
-            return;
+            return "persistence_unavailable";
         }
         match cmd {
+            ControlCommand::Tracked { .. } => return "nested_operation",
             ControlCommand::Check { target } => {
                 let mut hit = false;
                 for c in &mut self.checks {
@@ -2219,6 +2354,7 @@ impl Scheduler {
                             message: format!("check request for unknown target {target}"),
                         },
                     );
+                    return "unknown_target";
                 }
             }
             ControlCommand::Restart { target } => {
@@ -2233,13 +2369,13 @@ impl Scheduler {
                             ),
                         },
                     );
-                    return;
+                    return "not_supervised";
                 };
                 if self.svcs[sidx].planned_stop.is_some()
                     || h.pm.stop_requested_at(&target).is_some()
                 {
                     tracing::info!(%target, "restart already in progress");
-                    return;
+                    return "already_stopping";
                 }
                 if self.svcs[sidx].orphan.is_some()
                     || self.svcs[sidx].reload_stop_deadline.is_some()
@@ -2253,7 +2389,7 @@ impl Scheduler {
                             ),
                         },
                     );
-                    return;
+                    return "reconciling";
                 }
                 if self.svcs[sidx].orphan_suspected {
                     // 崩溃启动事务：未知实例窗口未关闭前，restart 的"未运行即拉起"
@@ -2271,7 +2407,7 @@ impl Scheduler {
                             ),
                         },
                     );
-                    return;
+                    return "pending_spawn";
                 }
                 if !h.pm.is_running(&target) && !self.deps_satisfied(&self.svcs[sidx], h) {
                     // P3(第五轮):restart 遵守 F20 启动门控 —— 服务未运行且依赖
@@ -2286,7 +2422,7 @@ impl Scheduler {
                             ),
                         },
                     );
-                    return;
+                    return "dependencies";
                 }
                 if self.svcs[sidx].fsm.is_fatal() {
                     // 无法回 409(eval 不持有 HTTP 上下文):记 warn + journal Audit。
@@ -2300,7 +2436,7 @@ impl Scheduler {
                             ),
                         },
                     );
-                    return;
+                    return "fatal";
                 }
                 // F20 停止顺序：先停 (传递) 被依赖方 (逆拓扑，叶子先停),
                 // 登记级联 —— target 回 Running 后自动拉回。
@@ -2386,6 +2522,7 @@ impl Scheduler {
                                     }
                                 }
                             }
+                            return "stop_failed";
                         }
                     }
                 } else {
@@ -2414,7 +2551,7 @@ impl Scheduler {
                         .await
                     {
                         tracing::error!(source = %e, "reset aborted: journal unavailable");
-                        return;
+                        return "persistence_unavailable";
                     }
                     let child = h
                         .pm
@@ -2451,7 +2588,7 @@ impl Scheduler {
                         .await
                     {
                         tracing::error!(source = %e, "reset aborted: journal unavailable");
-                        return;
+                        return "persistence_unavailable";
                     }
                     let (t, c) = self.labels(i);
                     self.tracker.clear(&t, &c);
@@ -2468,7 +2605,7 @@ impl Scheduler {
                         .await
                     {
                         tracing::error!(source = %e, "reset aborted: journal unavailable");
-                        return;
+                        return "persistence_unavailable";
                     }
                     for &i in &self.watches[widx].checks {
                         let (t, c) = self.labels(i);
@@ -2484,6 +2621,7 @@ impl Scheduler {
                             message: format!("reset request for unknown target {target}"),
                         },
                     );
+                    return "unknown_target";
                 }
             }
             ControlCommand::Reload { path } => {
@@ -2515,6 +2653,7 @@ impl Scheduler {
                                     message: format!("reload rejected: {e}"),
                                 },
                             );
+                            return "reload_rejected";
                         }
                     }
                     Ok(Err(e)) => {
@@ -2530,6 +2669,7 @@ impl Scheduler {
                                 message: format!("reload rejected: {e}"),
                             },
                         );
+                        return "reload_rejected";
                     }
                     Err(join) => {
                         tracing::error!(
@@ -2544,6 +2684,7 @@ impl Scheduler {
                                 message: format!("reload rejected: {join}"),
                             },
                         );
+                        return "reload_rejected";
                     }
                 }
             }
@@ -2569,7 +2710,7 @@ impl Scheduler {
                             ),
                         },
                     );
-                    return;
+                    return "invalid_duration";
                 }
                 // target 校验 (ROADMAP F27「不存在的 target 由 eval 侧拒绝」):
                 // 与 AlertEvent.target 同一命名空间 —— 独立检查名 / supervise
@@ -2587,7 +2728,7 @@ impl Scheduler {
                             message: format!("silence rejected: {target} is not a known target"),
                         },
                     );
-                    return;
+                    return "unknown_target";
                 }
                 // deadline = 单调时钟 (now + duration),与墙钟无关;重复设置
                 // 后到覆盖 (新条目整体替换，抑制可见性边沿随新窗口复位)。
@@ -2646,6 +2787,7 @@ impl Scheduler {
                 }
             }
         }
+        "applied"
     }
 
     // -----------------------------------------------------------------
@@ -2763,6 +2905,7 @@ impl Scheduler {
                         skipped: 0,
                         executed: 0,
                         last_transition_wall: None,
+                        observed: None,
                     });
                 }
             }
@@ -2912,6 +3055,9 @@ impl Scheduler {
         }
 
         // ---- 重装 + 绑定重建 + 标签漂移的 incident 清理 ----
+        for (ticket, _) in self.receipts.drain(..) {
+            ticket.finish("unknown", "configuration_changed");
+        }
         self.watches = new_watches;
         self.svcs = new_svcs;
         self.checks = new_checks;
@@ -6195,6 +6341,47 @@ mod tests {
                 .any(|identity| identity.pid.0 == 1234),
             "raw PID checks must be collected"
         );
+    }
+
+    #[tokio::test]
+    async fn tracked_controls_confirm_new_probes_and_rejections() {
+        let cfg = reload_test_cfg();
+        let (mut h, _j, _s, _m) = reload_handles();
+        let mut scheduler = Scheduler::build(&cfg);
+        let log = crate::model::operation::Operations::default();
+        let (id, ticket) = log.begin("restart", None).unwrap();
+        scheduler
+            .dispatch(
+                ControlCommand::Tracked {
+                    ticket,
+                    command: Box::new(ControlCommand::Restart {
+                        target: "absent".into(),
+                    }),
+                },
+                &mut h,
+            )
+            .await;
+        assert_eq!(log.lookup(&id).unwrap().state, "rejected");
+        let (id, ticket) = log.begin("check", None).unwrap();
+        scheduler.checks[0].observed = Some((0, true));
+        scheduler
+            .dispatch(
+                ControlCommand::Tracked {
+                    ticket,
+                    command: Box::new(ControlCommand::Check {
+                        target: cfg.checks[0].name.clone(),
+                    }),
+                },
+                &mut h,
+            )
+            .await;
+        scheduler.finish_receipts(&h);
+        assert_eq!(log.lookup(&id).unwrap().state, "running");
+        scheduler.checks[0].observed = Some((1, false));
+        scheduler.finish_receipts(&h);
+        let r = log.lookup(&id).unwrap();
+        assert_eq!(r.state, "completed");
+        assert_eq!(r.checks_ok, Some(false));
     }
 
     #[tokio::test]

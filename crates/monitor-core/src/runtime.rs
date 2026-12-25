@@ -375,6 +375,7 @@ pub async fn run_with_config(cfg: Config, config_path: Option<PathBuf>) -> Resul
     // 无 control-http feature 时立即 drop(eval 侧 send 失败仅 debug 日志)。
     type ControlTask = tokio::task::JoinHandle<Result<()>>;
     let shared = Arc::new(crate::control::ControlShared {
+        operations: Default::default(),
         started_at,
         ready: ready_flag.clone(),
         status_rx,

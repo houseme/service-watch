@@ -326,6 +326,39 @@ async fn launch_failure_exposes_category_and_retry_without_command_or_fake_exit(
     h.task.abort();
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn tracked_restart_proves_pid_change() {
+    use monitor_core::model::{control::ControlCommand, operation::Operations};
+    let mut h = spawn_agent(vec![service_cfg("example", "/bin/sleep", &["12"], 5)]).await;
+    let before = wait_for(&mut h.status_rx, Duration::from_secs(5), |s| {
+        s.targets.first().is_some_and(|t| t.identity.is_some())
+    })
+    .await
+    .targets[0]
+        .identity;
+    let log = Operations::default();
+    let (id, ticket) = log.begin("restart", Some("example".into())).unwrap();
+    h.cmd_tx
+        .send(ControlCommand::Tracked {
+            ticket,
+            command: Box::new(ControlCommand::Restart {
+                target: "example".into(),
+            }),
+        })
+        .await
+        .unwrap();
+    let report = wait_for(&mut h.status_rx, Duration::from_secs(8), |_| {
+        log.lookup(&id).unwrap().state == "completed"
+    })
+    .await;
+    let receipt = log.lookup(&id).unwrap();
+    assert_eq!(receipt.before, before);
+    assert_ne!(receipt.before, receipt.after);
+    assert_eq!(receipt.after, report.targets[0].identity);
+    assert_eq!(report.targets[0].restarts_in_window, 0);
+    h.task.abort();
+}
+
 /// ④ 控制面 restart(P0-2 回归):优雅退出的服务在 deadline 到期后
 /// **不得**被残留的强杀兜底误杀 —— 新进程必须存活超过 stop_grace。
 #[tokio::test(flavor = "multi_thread")]

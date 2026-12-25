@@ -48,6 +48,11 @@ impl MetricsHistory {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase", tag = "op")]
 pub enum ControlCommand {
+    #[serde(skip)]
+    Tracked {
+        ticket: super::operation::Ticket,
+        command: Box<ControlCommand>,
+    },
     Restart {
         target: String,
     },

@@ -133,6 +133,7 @@ use axum::{Json, Router};
 
 /// 控制平面共享状态 (runtime 装配，只读快照 + 命令出口)。
 pub struct ControlShared {
+    pub operations: crate::model::operation::Operations,
     pub started_at: SystemTime,
     pub ready: Arc<std::sync::atomic::AtomicBool>,
     pub status_rx: watch::Receiver<Arc<StatusReport>>,
@@ -417,6 +418,7 @@ fn router(shared: Arc<ControlShared>) -> Router {
         .route("/ready", get(ready))
         .route("/status", get(status))
         .route("/v1/overview", get(overview))
+        .route("/v1/operations/{id}", get(operation))
         .route("/metrics", get(metrics))
         .route("/metrics/history", get(metrics_history))
         .route("/v1/restart/{target}", post(restart))
@@ -1432,41 +1434,93 @@ fn journal_tail_read(path: &std::path::Path) -> (Option<String>, bool) {
     )
 }
 
+#[cfg(feature = "control-http")]
+async fn operation(
+    State(shared): State<Arc<ControlShared>>,
+    Path(id): Path<String>,
+) -> std::result::Result<Json<crate::model::operation::Receipt>, StatusCode> {
+    shared
+        .operations
+        .lookup(&id)
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+#[cfg(feature = "control-http")]
+fn submit(
+    shared: &ControlShared,
+    headers: &axum::http::HeaderMap,
+    cmd: ControlCommand,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if !headers
+        .get("x-track-operation")
+        .is_some_and(|v| v == "true")
+    {
+        return send_command(shared, cmd).into_response();
+    }
+    let (action, target) = match &cmd {
+        ControlCommand::Check { target } => ("check", Some(target.clone())),
+        ControlCommand::Reset { target } => ("reset", Some(target.clone())),
+        ControlCommand::Restart { target } => ("restart", Some(target.clone())),
+        ControlCommand::Reload { .. } => ("reload", None),
+        _ => return StatusCode::BAD_REQUEST.into_response(),
+    };
+    let Some((id, ticket)) = shared.operations.begin(action, target) else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    let (status, message) = send_command(
+        shared,
+        ControlCommand::Tracked {
+            ticket: ticket.clone(),
+            command: Box::new(cmd),
+        },
+    );
+    if status != StatusCode::ACCEPTED {
+        ticket.finish("rejected", "queue_unavailable");
+        return (status, message).into_response();
+    }
+    (status, [("x-operation-id", id)], message).into_response()
+}
+
 /// `POST /v1/restart/{target}`:Fatal(经 status watch 判定)→ 409 + 提示
 /// reset;其余入队 202(Full/Closed → 503)。
 #[cfg(feature = "control-http")]
 async fn restart(
     State(shared): State<Arc<ControlShared>>,
+    headers: axum::http::HeaderMap,
     Path(target): Path<String>,
-) -> (StatusCode, &'static str) {
+) -> axum::response::Response {
     let is_fatal = shared.status_rx.borrow().targets.iter().any(|t| {
         t.name == target && t.recovery == Some(crate::model::control::RecoveryState::Fatal)
     });
     if is_fatal {
-        return (
+        return axum::response::IntoResponse::into_response((
             StatusCode::CONFLICT,
             "target is latched Fatal; run `monitorctl reset <target>` after fixing the root cause",
-        );
+        ));
     }
-    send_command(&shared, ControlCommand::Restart { target })
+    submit(&shared, &headers, ControlCommand::Restart { target })
 }
 
 /// `POST /v1/check/{target}`:绑定检查的 next_due 立即到期 (eval 侧处理)。
 #[cfg(feature = "control-http")]
 async fn check(
     State(shared): State<Arc<ControlShared>>,
+    headers: axum::http::HeaderMap,
     Path(target): Path<String>,
-) -> (StatusCode, &'static str) {
-    send_command(&shared, ControlCommand::Check { target })
+) -> axum::response::Response {
+    submit(&shared, &headers, ControlCommand::Check { target })
 }
 
 /// `POST /v1/reset/{target}`:解除 Fatal 闩锁 + 清空预算 (eval 侧写审计)。
 #[cfg(feature = "control-http")]
 async fn reset(
     State(shared): State<Arc<ControlShared>>,
+    headers: axum::http::HeaderMap,
     Path(target): Path<String>,
-) -> (StatusCode, &'static str) {
-    send_command(&shared, ControlCommand::Reset { target })
+) -> axum::response::Response {
+    submit(&shared, &headers, ControlCommand::Reset { target })
 }
 
 /// `POST /v1/reload` 请求体 (可选):`{"path": "..."}` 指定配置文件;
@@ -1484,22 +1538,23 @@ struct ReloadBody {
 #[cfg(feature = "control-http")]
 async fn reload(
     State(shared): State<Arc<ControlShared>>,
+    headers: axum::http::HeaderMap,
     body: String,
-) -> (StatusCode, &'static str) {
+) -> axum::response::Response {
     let path = if body.trim().is_empty() {
         None
     } else {
         match serde_json::from_str::<ReloadBody>(&body) {
             Ok(parsed) => parsed.path,
             Err(_) => {
-                return (
+                return axum::response::IntoResponse::into_response((
                     StatusCode::BAD_REQUEST,
                     "invalid reload body; expected {\"path\": \"...\"} or empty",
-                );
+                ));
             }
         }
     };
-    send_command(&shared, ControlCommand::Reload { path })
+    submit(&shared, &headers, ControlCommand::Reload { path })
 }
 
 /// `POST /v1/silence/{target}` 请求体 (F27):`{"duration": <秒>, "reason":
@@ -1790,6 +1845,7 @@ mod tests {
         let (_config_view_tx, config_view_rx) = watch::channel(Arc::new(config_view));
         (
             Arc::new(ControlShared {
+                operations: Default::default(),
                 started_at: SystemTime::now(),
                 ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 status_rx,

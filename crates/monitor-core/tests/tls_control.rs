@@ -108,6 +108,7 @@ fn shared_for_test() -> Arc<ControlShared> {
     let (_snapshot_tx, snapshot_rx) = watch::channel(initial);
     let (cmd_tx, _cmd_rx) = mpsc::channel(16);
     Arc::new(ControlShared {
+        operations: Default::default(),
         started_at: SystemTime::now(),
         ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         status_rx,

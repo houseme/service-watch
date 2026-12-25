@@ -79,12 +79,20 @@ struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     client_key: Option<PathBuf>,
 
+    /// Wait at most SECS for a check, reset, reload or restart receipt.
+    #[arg(long,global=true,value_name="SECS",value_parser=clap::value_parser!(u64).range(1..=300))]
+    wait: Option<u64>,
+
     #[command(subcommand)]
     command: Cmd,
 }
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
+    /// Reload the Agent's startup configuration.
+    Reload,
+    /// Inspect an earlier operation without resubmitting it.
+    Operation { id: String },
     /// 查看 target 状态摘要 (GET /status)
     Status {
         /// 原样输出 agent 返回的 JSON
@@ -189,15 +197,60 @@ async fn main() {
         .set(identity)
         .expect("client identity must be set exactly once at startup");
     let code = match cli.command {
+        Cmd::Reload => {
+            cmd_post(
+                &cli.url,
+                "reload",
+                "",
+                token.as_deref(),
+                cli.insecure,
+                cli.wait,
+            )
+            .await
+        }
+        Cmd::Operation { id } => {
+            receipt(
+                &client_or_exit(cli.insecure),
+                &cli.url,
+                &id,
+                token.as_deref(),
+                cli.wait,
+            )
+            .await
+        }
         Cmd::Status { json } => cmd_status(&cli.url, json, token.as_deref(), cli.insecure).await,
         Cmd::Restart { target } => {
-            cmd_post(&cli.url, "restart", &target, token.as_deref(), cli.insecure).await
+            cmd_post(
+                &cli.url,
+                "restart",
+                &target,
+                token.as_deref(),
+                cli.insecure,
+                cli.wait,
+            )
+            .await
         }
         Cmd::Check { target } => {
-            cmd_post(&cli.url, "check", &target, token.as_deref(), cli.insecure).await
+            cmd_post(
+                &cli.url,
+                "check",
+                &target,
+                token.as_deref(),
+                cli.insecure,
+                cli.wait,
+            )
+            .await
         }
         Cmd::Reset { target } => {
-            cmd_post(&cli.url, "reset", &target, token.as_deref(), cli.insecure).await
+            cmd_post(
+                &cli.url,
+                "reset",
+                &target,
+                token.as_deref(),
+                cli.insecure,
+                cli.wait,
+            )
+            .await
         }
         Cmd::Metrics { prom } => cmd_metrics(&cli.url, prom, token.as_deref(), cli.insecure).await,
         Cmd::DumpSnapshot { config } => cmd_dump_snapshot(config.as_deref()),
@@ -418,20 +471,97 @@ async fn fetch_text(
 }
 
 /// `restart|check|reset`:POST /v1/{op}/{target};非 2xx → 2(409 附提示),连接失败 → 4。
-async fn cmd_post(base: &str, op: &str, target: &str, token: Option<&str>, insecure: bool) -> i32 {
+async fn receipt(
+    client: &reqwest::Client,
+    base: &str,
+    id: &str,
+    token: Option<&str>,
+    wait: Option<u64>,
+) -> i32 {
+    if id.is_empty() || id.len() > 96 || !id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        eprintln!("invalid operation ID");
+        return 1;
+    }
+    let url = format!("{}/v1/operations/{id}", base.trim_end_matches('/'));
+    let poll = async {
+        loop {
+            let Ok(resp) = with_auth(client.get(&url), token).send().await else {
+                eprintln!("operation {id} unknown, connection failed");
+                return 4;
+            };
+            if !resp.status().is_success() {
+                eprintln!("operation {id} unknown (HTTP {})", resp.status());
+                return 2;
+            }
+            let Ok(value) = resp.json::<serde_json::Value>().await else {
+                return 2;
+            };
+            if value["id"] != id {
+                return 2;
+            }
+            match value["state"].as_str() {
+                Some("queued" | "running") if wait.is_some() => {
+                    tokio::time::sleep(Duration::from_millis(250)).await
+                }
+                Some("queued" | "running" | "completed") => {
+                    println!("{value}");
+                    return 0;
+                }
+                _ => {
+                    eprintln!("{value}");
+                    return 2;
+                }
+            }
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(wait.unwrap_or(5)), poll).await {
+        Ok(code) => code,
+        Err(_) => {
+            eprintln!("operation {id} unknown after timeout, do not resubmit");
+            2
+        }
+    }
+}
+
+async fn cmd_post(
+    base: &str,
+    op: &str,
+    target: &str,
+    token: Option<&str>,
+    insecure: bool,
+    wait: Option<u64>,
+) -> i32 {
     let client = client_or_exit(insecure);
-    let url = format!(
-        "{}/v1/{op}/{}",
-        base.trim_end_matches('/'),
-        percent_encode_path_segment(target)
-    );
-    let resp = match with_auth(client.post(&url), token).send().await {
+    let mut url = format!("{}/v1/{op}", base.trim_end_matches('/'));
+    if op != "reload" {
+        url.push('/');
+        url.push_str(&percent_encode_path_segment(target));
+    }
+    let resp = match with_auth(client.post(&url).header("x-track-operation", "true"), token)
+        .send()
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             eprintln!("agent unreachable ({url}): {e}");
             return 4;
         }
     };
+    if resp.status().as_u16() == 202 {
+        if let Some(id) = resp
+            .headers()
+            .get("x-operation-id")
+            .and_then(|v| v.to_str().ok())
+        {
+            println!("operation {id}");
+            if wait.is_some() {
+                return receipt(&client, base, id, token, wait).await;
+            }
+        } else if wait.is_some() {
+            eprintln!("accepted by legacy agent, completion unknown");
+            return 2;
+        }
+    }
     // 409 = Fatal 闩锁：附 reset 处置长提示 (silence/unsilence 无此提示)。
     let fatal_hint = format!("; target is in fatal state — run `monitorctl reset {target}` first");
     report_op_response(op, target, resp, &fatal_hint).await
