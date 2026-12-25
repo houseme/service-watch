@@ -26,6 +26,9 @@ interval = "5s"                           # global collection interval (hardware
 # example-app = 1024
 
 [alert]
+# Optional HTTPS client settings. Configure each destination separately.
+# tls = { ca_cert = "/etc/sw/webhook-ca.pem", client_cert = "/etc/sw/bot.pem", client_key = "/etc/sw/bot.key" }
+# deadman_tls = { ca_cert = "/etc/sw/deadman-ca.pem" }
 webhook_url = ""                          # empty = no delivery (events still go to journal/logs)
 webhook_format = "json"                   # json = AlertEvent; slack = summary; feishu = Feishu bot text
 timeout = "10s"                           # per-delivery timeout
@@ -44,6 +47,7 @@ deadman_url = ""                          # optional heartbeat POST; failures ar
 # [[alert.routes]]
 # match = "edge-"
 # url = "https://hooks.example.com/edge"
+# tls = { ca_cert = "/etc/sw/edge-ca.pem" }
 # format = "slack"                        # json | slack | feishu
 # secret = "edge-only"                    # optional route-level signing key (F29); falls back to webhook_secret
 # headers = { X-Team = "edge" }           # optional route-level headers (F37): same-name keys override global headers
@@ -59,6 +63,7 @@ deadman_url = ""                          # optional heartbeat POST; failures ar
 # days = ["mon", "wed", "fri"]            # optional; default = every day
 
 [metrics]                                 # periodic metrics push (POST JSON MetricsReport; success = 2xx)
+# tls = { ca_cert = "/etc/sw/fleet-ca.pem", client_cert = "/etc/sw/push.pem", client_key = "/etc/sw/push.key" }
 enabled = false
 url = ""                                  # empty = GET /metrics exposure only; single attempt, no retry, a failure is overwritten next round
 interval = "60s"
@@ -71,6 +76,7 @@ timeout = "10s"                           # per-push timeout
 [[check]]
 name = "example-http"
 kind = "http"                             # http | tcp | process
+# tls = { ca_cert = "/etc/sw/app-ca.pem", client_cert = "/etc/sw/probe.pem", client_key = "/etc/sw/probe.key" } # HTTPS probes only
 # recover_service = "my-app"              # opt in only for a configured supervised service
 url = "http://127.0.0.1:8080/healthz"     # required for http
 expected_status = "200-299"               # default 200-299 (inclusive)

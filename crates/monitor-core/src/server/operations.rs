@@ -402,9 +402,10 @@ pub(super) async fn review(
             continue;
         }
         let source = &fleet.sources[name];
-        let mut url = source.url.clone().ok_or(StatusCode::FORBIDDEN)?;
+        let endpoint = source.endpoint.as_ref().ok_or(StatusCode::FORBIDDEN)?;
+        let mut url = endpoint.url.clone();
         url.set_path(&format!("/v1/operations/{op}"));
-        let response = fleet
+        let response = endpoint
             .client
             .get(url)
             .bearer_auth(source.token.as_ref().ok_or(StatusCode::FORBIDDEN)?)
@@ -527,9 +528,9 @@ async fn execute_batch(
         && batch.version.as_deref() == Some("latest")
         && let Some((base, key)) = &fleet.sources[&batch.nodes[0]].updater
     {
-        let version = fleet
+        let version = base
             .client
-            .get(base.join("v1/release").unwrap())
+            .get(base.url.join("v1/release").unwrap())
             .bearer_auth(key)
             .timeout(Duration::from_secs(260))
             .send()
@@ -584,7 +585,6 @@ async fn execute_batch(
         let result = if batch.action == Action::Upgrade {
             let version = batch.version.as_ref().unwrap();
             upgrade(
-                &fleet,
                 policy.upgrades.get(version).map(PathBuf::as_path),
                 name,
                 version,
@@ -592,7 +592,8 @@ async fn execute_batch(
             )
             .await
         } else {
-            let mut url = source.url.clone().unwrap();
+            let endpoint = source.endpoint.as_ref().ok_or(StatusCode::FORBIDDEN)?;
+            let mut url = endpoint.url.clone();
             let action = match batch.action {
                 Action::Check => "check",
                 Action::Reset => "reset",
@@ -604,7 +605,7 @@ async fn execute_batch(
             if let Some(target) = &batch.target {
                 url.path_segments_mut().unwrap().push(target);
             }
-            let mut req = fleet
+            let mut req = endpoint
                 .client
                 .post(url)
                 .header("x-track-operation", "true")
@@ -643,7 +644,6 @@ async fn execute_batch(
 }
 
 async fn upgrade(
-    fleet: &Fleet,
     adapter: Option<&std::path::Path>,
     name: &str,
     version: &str,
@@ -651,9 +651,10 @@ async fn upgrade(
 ) -> String {
     use std::process::Stdio;
     let probe = || {
-        let request = fleet
+        let endpoint = source.endpoint.as_ref().expect("managed pull node");
+        let request = endpoint
             .client
-            .get(source.url.as_ref().unwrap().clone())
+            .get(endpoint.url.clone())
             .bearer_auth(source.token.as_ref().unwrap());
         fetch(request)
     };
@@ -665,9 +666,9 @@ async fn upgrade(
         _ => return "preflight_failed".into(),
     }
     if let Some((base, key)) = &source.updater {
-        let response = fleet
+        let response = base
             .client
-            .post(base.join("v1/upgrade").unwrap())
+            .post(base.url.join("v1/upgrade").unwrap())
             .bearer_auth(key)
             .timeout(Duration::from_secs(900))
             .json(&serde_json::json!({"version":version}))
@@ -743,7 +744,10 @@ mod tests {
             node.managed = true;
             node.token = Some("agent-key".into());
             node.updater = Some((
-                format!("http://{addr}").parse().unwrap(),
+                Endpoint {
+                    url: format!("http://{addr}").parse().unwrap(),
+                    client: reqwest::Client::new(),
+                },
                 format!("key-{name}"),
             ));
         }
@@ -813,12 +817,11 @@ mod tests {
         let node = &fleet.sources["one"];
         let fail = std::path::Path::new("/usr/bin/false");
         assert_eq!(
-            upgrade(&fleet, Some(fail), "one", "new", node).await,
+            upgrade(Some(fail), "one", "new", node).await,
             "adapter_failed"
         );
         assert_eq!(
             upgrade(
-                &fleet,
                 Some(std::path::Path::new("/usr/bin/true")),
                 "one",
                 "new",
@@ -828,7 +831,7 @@ mod tests {
             "verified"
         );
         assert_eq!(
-            upgrade(&fleet, Some(fail), "one", "new", node).await,
+            upgrade(Some(fail), "one", "new", node).await,
             "already_current"
         );
     }
@@ -883,7 +886,7 @@ mod tests {
         .unwrap();
         for name in ["a", "b", "c"] {
             let src = server.sources.get_mut(name).unwrap();
-            src.url = None;
+            src.endpoint = None;
             src.push = Some(format!("push-{name}"));
             if name == "c" {
                 continue;

@@ -95,25 +95,82 @@ struct ArchiveStats {
     saved: u64,
     last_success: Option<SystemTime>,
 }
+#[derive(Clone)]
+struct ConnectionConfig {
+    pg: tokio_postgres::Config,
+    tls: Option<tokio_postgres_rustls::MakeRustlsConnect>,
+}
+
+impl ConnectionConfig {
+    fn parse(dsn: &str, tls: Option<&ClientTls>) -> Result<Self, String> {
+        use tokio_postgres::config::{SslMode, SslNegotiation};
+        let mut pg: tokio_postgres::Config = dsn.parse().map_err(|_| "invalid PostgreSQL DSN")?;
+        let [Host::Tcp(host)] = pg.get_hosts() else {
+            return Err("PostgreSQL requires one TCP host".into());
+        };
+        if host.is_empty() || !pg.get_hostaddrs().is_empty() {
+            return Err("PostgreSQL requires a single host without hostaddr".into());
+        }
+        let tls = if let Some(settings) = tls {
+            if pg.get_ssl_mode() == SslMode::Disable {
+                return Err("postgres_tls conflicts with sslmode=disable".into());
+            }
+            pg.ssl_mode(SslMode::Require);
+            Some(crate::tls::postgres(
+                settings,
+                pg.get_ssl_negotiation() == SslNegotiation::Direct,
+            )?)
+        } else {
+            if !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+                || pg.get_ssl_mode() == SslMode::Require
+            {
+                return Err(
+                    "PostgreSQL requires a single loopback IP or configured postgres_tls".into(),
+                );
+            }
+            None
+        };
+        Ok(Self { pg, tls })
+    }
+
+    async fn connect(&self) -> Result<Session, tokio_postgres::Error> {
+        let mut driver = tokio::task::JoinSet::new();
+        let db = match &self.tls {
+            Some(tls) => {
+                let (db, conn) = self.pg.connect(tls.clone()).await?;
+                driver.spawn(async move {
+                    let _ = conn.await;
+                });
+                db
+            }
+            None => {
+                let (db, conn) = self.pg.connect(NoTls).await?;
+                driver.spawn(async move {
+                    let _ = conn.await;
+                });
+                db
+            }
+        };
+        Ok(Session {
+            db,
+            _driver: driver,
+        })
+    }
+}
+
 pub(super) struct Database {
     stats: Arc<Mutex<ArchiveStats>>,
-    config: tokio_postgres::Config,
+    config: ConnectionConfig,
     tx: mpsc::Sender<Job>,
     rx: Mutex<Option<mpsc::Receiver<Job>>>,
 }
 
 impl Database {
-    pub(super) fn new(key: &str) -> Result<Self, String> {
-        let config: tokio_postgres::Config = std::env::var(key)
-            .map_err(|_| "missing PostgreSQL DSN")?
-            .parse()
-            .map_err(|_| "invalid PostgreSQL DSN")?;
-        // NoTls is restricted to literal loopback, including hostaddr overrides.
-        if !matches!(config.get_hosts(),[Host::Tcp(host)] if host.parse::<std::net::IpAddr>().is_ok_and(|ip|ip.is_loopback()))
-            || !config.get_hostaddrs().is_empty()
-        {
-            return Err("PostgreSQL requires a single loopback IP".into());
-        }
+    pub(super) fn new(key: &str, tls: Option<&ClientTls>) -> Result<Self, String> {
+        let config = ConnectionConfig::parse(
+            &std::env::var(key).map_err(|_| "missing PostgreSQL DSN")?,
+            tls,
+        )?;
         let (tx, rx) = mpsc::channel(1024);
         Ok(Self {
             config,
@@ -136,10 +193,8 @@ impl Database {
         year: i32,
         month: i32,
     ) -> Result<Vec<tokio_postgres::Row>, tokio_postgres::Error> {
-        let (db, connection) = self.config.connect(NoTls).await?;
-        let mut driver = tokio::task::JoinSet::new();
-        driver.spawn(connection);
-        db.query_typed(
+        let session = self.config.connect().await?;
+        session.db.query_typed(
             "WITH period AS (SELECT make_date($1,$2,1)::timestamp AS start_at),
              activity AS (
                  SELECT DISTINCT CASE WHEN split_part(node,'/',2) LIKE '@%' THEN split_part(node,'/',2) ELSE node END AS node, (recorded_at AT TIME ZONE 'UTC')::date AS day
@@ -234,26 +289,19 @@ impl Database {
 }
 
 async fn database<'a>(
-    config: &tokio_postgres::Config,
+    config: &ConnectionConfig,
     session: &'a mut Option<Session>,
 ) -> Result<&'a Client, tokio_postgres::Error> {
     if session.as_ref().is_none_or(|s| s.db.is_closed()) {
-        let (db, connection) = config.connect(NoTls).await?;
-        let mut driver = tokio::task::JoinSet::new();
-        driver.spawn(async move {
-            let _ = connection.await;
-        });
-        db.batch_execute(SCHEMA).await?;
-        *session = Some(Session {
-            db,
-            _driver: driver,
-        });
+        let next = config.connect().await?;
+        next.db.batch_execute(SCHEMA).await?;
+        *session = Some(next);
     }
     Ok(&session.as_ref().unwrap().db)
 }
 
 async fn execute(
-    config: &tokio_postgres::Config,
+    config: &ConnectionConfig,
     session: &mut Option<Session>,
     job: Job,
     jobs: &mut std::iter::Peekable<impl Iterator<Item = Job>>,
@@ -307,11 +355,40 @@ async fn execute(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn postgres_tls_requires_verified_transport_for_non_loopback_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert = rcgen::generate_simple_self_signed(vec!["db.example.org".into()]).unwrap();
+        let ca = dir.path().join("root.pem");
+        std::fs::write(&ca, cert.cert.pem()).unwrap();
+        let tls = ClientTls {
+            ca_cert: Some(ca),
+            ..Default::default()
+        };
+        let remote = "host=db.example.org user=test";
+        assert!(ConnectionConfig::parse(remote, None).is_err());
+        assert!(ConnectionConfig::parse(remote, Some(&ClientTls::default())).is_err());
+        assert!(
+            ConnectionConfig::parse("host=db.example.org sslmode=disable", Some(&tls)).is_err()
+        );
+        assert!(ConnectionConfig::parse("host=127.0.0.1 sslmode=require", None).is_err());
+        assert!(
+            ConnectionConfig::parse("host=db.example.org hostaddr=127.0.0.1", Some(&tls)).is_err()
+        );
+        let config = ConnectionConfig::parse(remote, Some(&tls)).unwrap();
+        assert_eq!(
+            config.pg.get_ssl_mode(),
+            tokio_postgres::config::SslMode::Require
+        );
+        assert!(config.tls.is_some());
+        assert!(Server::from_toml("[postgres_tls]\nca_cert='ca.crt'").is_err());
+    }
     #[tokio::test]
     #[ignore = "requires a disposable PostgreSQL database in SW_TEST_PG"]
     async fn reconnect_and_read_by_node() {
         let node = format!("test-{:?}", SystemTime::now());
-        let db = Database::new("SW_TEST_PG").unwrap();
+        let db = Database::new("SW_TEST_PG", None).unwrap();
         let mut workers = tokio::task::JoinSet::new();
         // Queue everything before starting the worker so one batch must stop at the read.
         let save = |n| {
@@ -361,7 +438,7 @@ mod tests {
             3
         );
         drop(workers);
-        let db = Database::new("SW_TEST_PG").unwrap();
+        let db = Database::new("SW_TEST_PG", None).unwrap();
         let mut workers = tokio::task::JoinSet::new();
         db.start(&mut workers);
         let saved = db
@@ -405,7 +482,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         );
-        let (client, conn) = db.config.connect(NoTls).await.unwrap();
+        let (client, conn) = db.config.pg.connect(NoTls).await.unwrap();
         let driver = tokio::spawn(conn);
         client
             .execute(
@@ -476,8 +553,7 @@ async fn unreachable_archive_fails_history_without_blocking_collection() {
     drop(socket);
     let (tx, rx) = mpsc::channel(4);
     let db = Database {
-        config: format!("host=127.0.0.1 port={port} user=test")
-            .parse()
+        config: ConnectionConfig::parse(&format!("host=127.0.0.1 port={port} user=test"), None)
             .unwrap(),
         tx,
         rx: Mutex::new(Some(rx)),

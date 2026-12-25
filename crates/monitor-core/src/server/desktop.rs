@@ -26,30 +26,48 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 impl Server {
     pub async fn run_desktop(self) -> Result<()> {
+        self.run_desktop_with_tls(None).await
+    }
+
+    pub async fn run_desktop_with_tls(self, settings: Option<crate::tls::ClientTls>) -> Result<()> {
+        let https = self.tls.is_some();
         let listener = tokio::net::TcpListener::bind(self.listen).await?;
         let address = listener.local_addr()?;
         let server = tokio::spawn(self.serve(listener));
-        let result = open(address);
+        let result = open_with_tls(address, https, settings);
         server.abort();
         result
     }
 }
 
 pub fn open(address: SocketAddr) -> Result<()> {
+    open_with_tls(address, false, None)
+}
+
+pub fn open_with_tls(
+    address: SocketAddr,
+    https: bool,
+    settings: Option<crate::tls::ClientTls>,
+) -> Result<()> {
     if !address.ip().is_loopback() || address.port() == 0 {
         return Err("desktop requires a loopback Server address and non-zero port".into());
     }
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .timeout(Duration::from_secs(8))
-        .build()?;
+        .timeout(Duration::from_secs(8));
+    let scheme = if https { "https" } else { "http" };
+    let base = format!("{scheme}://{address}/v1");
+    let client = match settings {
+        Some(tls) => tls.client(&url::Url::parse(&base)?, client)?,
+        None => client.build()?,
+    };
     let (query, requests) = watch::channel(Query {
         token: std::env::var("SERVICE_WATCH_SERVER_TOKEN").unwrap_or_default(),
         ..Default::default()
     });
     let (results, updates) = mpsc::channel(1);
-    let worker = tokio::spawn(poll(client, address, requests, results));
+    let worker = tokio::spawn(poll(client, base, requests, results));
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
@@ -188,8 +206,7 @@ fn priority(n: &Node) -> u8 {
         3
     }
 }
-async fn snapshot(client: &reqwest::Client, address: SocketAddr, q: &Query) -> Response<Data> {
-    let base = format!("http://{address}/v1");
+async fn snapshot(client: &reqwest::Client, base: &str, q: &Query) -> Response<Data> {
     let events_url = format!("{base}/events?limit={RECENT_EVENTS}");
     let nodes_url = format!("{base}/nodes");
     let (mut nodes, events) =
@@ -233,7 +250,7 @@ async fn snapshot(client: &reqwest::Client, address: SocketAddr, q: &Query) -> R
 }
 async fn poll(
     client: reqwest::Client,
-    address: SocketAddr,
+    base: String,
     mut queries: watch::Receiver<Query>,
     results: mpsc::Sender<Update>,
 ) {
@@ -241,7 +258,7 @@ async fn poll(
         let query = queries.borrow_and_update().clone();
         let result = tokio::select! {
             changed=queries.changed()=>{if changed.is_err(){break} continue},
-            data=snapshot(&client,address,&query)=>data
+            data=snapshot(&client,&base,&query)=>data
         };
         if results.send((query.generation, result)).await.is_err() {
             break;
@@ -939,7 +956,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let data = snapshot(&client, addr, &Query::default())
+        let data = snapshot(&client, &format!("http://{addr}/v1"), &Query::default())
             .await
             .ok()
             .unwrap();
@@ -963,7 +980,7 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let result = tokio::time::timeout(
             Duration::from_secs(3),
-            snapshot(&client, addr, &Query::default()),
+            snapshot(&client, &format!("http://{addr}/v1"), &Query::default()),
         )
         .await;
         assert!(matches!(result, Ok(Err(Failure::Unauthorized))));
@@ -982,7 +999,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let task = tokio::spawn(server.serve(listener));
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let data = snapshot(&client, addr, &Query::default())
+        let data = snapshot(&client, &format!("http://{addr}/v1"), &Query::default())
             .await
             .ok()
             .unwrap();
@@ -991,7 +1008,7 @@ mod tests {
         task.abort();
         let _ = task.await;
         assert!(matches!(
-            snapshot(&client, addr, &Query::default()).await,
+            snapshot(&client, &format!("http://{addr}/v1"), &Query::default()).await,
             Err(Failure::Unavailable)
         ));
     }
@@ -1017,17 +1034,23 @@ mod tests {
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let mut query = Query::default();
         assert!(matches!(
-            snapshot(&client, addr, &query).await,
+            snapshot(&client, &format!("http://{addr}/v1"), &query).await,
             Err(Failure::Unauthorized)
         ));
         query.token = "fixture".into();
-        let data = snapshot(&client, addr, &query).await.ok().unwrap();
+        let data = snapshot(&client, &format!("http://{addr}/v1"), &query)
+            .await
+            .ok()
+            .unwrap();
         assert_eq!(data.nodes[0].name, "down");
         assert_eq!(data.selected.as_deref(), Some("edge"));
         assert_eq!(data.detail.unwrap().pushed.unwrap().checks_ok, 3);
         assert!(data.history.is_none());
         query.selected = Some("down".into());
-        let data = snapshot(&client, addr, &query).await.ok().unwrap();
+        let data = snapshot(&client, &format!("http://{addr}/v1"), &query)
+            .await
+            .ok()
+            .unwrap();
         assert_eq!(data.selected.as_deref(), Some("down"));
         assert!(data.detail.is_none());
     }

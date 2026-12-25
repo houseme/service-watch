@@ -65,7 +65,7 @@
 //!   同列早失败点),失败 → `Err` → runtime 早退 → main 退出码 2;错误只含
 //!   路径与解析原因，**私钥内容不进错误/日志**(与 token 同纪律)。
 //! - **provider**:axum-server `tls-rustls` feature 优先复用进程级已装的
-//!   `CryptoProvider`(reqwest 同线 aws-lc-rs),否则按自身 feature 经
+//!   `CryptoProvider`(reqwest 同线 aws-lc-rs),否则由共享 TLS 模块经
 //!   `builder_with_provider` 局部构造 aws-lc provider —— **不调用
 //!   `install_default`**,无进程级重复安装 panic 面。
 //! - **停机**:TLS 接受循环与 HTTP 模式同口径，由 runtime abort 本任务完成
@@ -157,199 +157,26 @@ pub struct ControlShared {
     pub config_view: watch::Receiver<Arc<serde_json::Value>>,
 }
 
-/// F32/F38:控制面 TLS 配置装配 (启动期早失败点):`cert`/`key` 皆 `None` →
-/// `Ok(None)`(纯 HTTP，现状);成对有值 → `RustlsConfig::from_pem_file` 加载
-/// PEM 证书/私钥，失败 → `Err`(runtime 在装配期 await 本函数，Err 早退 →
-/// main 退出码 2，与端口占用同列)。单边有值 (程序化构造绕过 config 校验时)
-/// → `Err(Config)`。错误信息仅含路径与解析原因 —— 文件内容 (尤其私钥) 不进
-/// 错误/日志。provider 选型与停机语义见模块 doc「F32 控制面 HTTPS」。
-///
-/// F38:`client_ca = Some(ca)`(config 校验强制与 cert/key 同配) 时以
-/// `build_mtls_config` 构建**带客户端证书校验**的 ServerConfig(严格
-/// WebPkiClientVerifier，见模块 doc「F38 控制面 mTLS」);`None` → F32 现状
-/// 路径零改动。
+/// Load and validate TLS material before starting the scheduler.
 #[cfg(feature = "control-http")]
 pub async fn load_tls_config(
     cert: Option<&std::path::Path>,
     key: Option<&std::path::Path>,
     client_ca: Option<&std::path::Path>,
 ) -> Result<Option<axum_server::tls_rustls::RustlsConfig>> {
-    match (cert, key) {
-        (None, None) => {
-            // 兜底 (config validate 已拒绝):client_ca 不得脱离 HTTPS 单配。
-            if client_ca.is_some() {
-                return Err(crate::error::CoreError::Config(
-                    "control: client_ca_cert 必须与 tls_cert/tls_key 同时配置 (mTLS 建立在 HTTPS 之上)"
-                        .into(),
-                ));
-            }
-            Ok(None)
-        }
-        (Some(cert), Some(key)) => match client_ca {
-            None => {
-                // from_pem_file:IO 错误自带路径上下文 (fs-err),PEM 解析错误只
-                // 描述格式问题，均不回显文件内容。
-                axum_server::tls_rustls::RustlsConfig::from_pem_file(cert, key)
-                    .await
-                    .map(Some)
-                    .map_err(|e| {
-                        crate::error::CoreError::Control(format!("control tls load failed: {e}"))
-                    })
-            }
-            Some(ca) => build_mtls_config(cert, key, ca).await.map(Some),
-        },
-        _ => Err(crate::error::CoreError::Config(
-            "control: tls_cert / tls_key 必须同时配置 (或都不配 = 纯 HTTP)".into(),
-        )),
+    if cert.is_none() && key.is_none() && client_ca.is_none() {
+        return Ok(None);
     }
-}
-
-/// F38 mTLS provider 选型：与 axum-server 内部 helper 同口径 —— 进程级
-/// `CryptoProvider::get_default()` 优先 (reqwest/axum-server 同线 aws-lc-rs),
-/// 否则按 feature 合并结果局部构造 aws-lc provider。**不调用
-/// `install_default`**,无进程级重复安装 panic 面 (模块 doc「F32 provider」)。
-#[cfg(feature = "control-http")]
-fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    if let Some(provider) = rustls::crypto::CryptoProvider::get_default() {
-        return provider.clone();
-    }
-    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
-}
-
-/// F38:带客户端证书校验的 TLS 配置装配 (mTLS)。CA/server 证书与私钥的
-/// 文件 IO + PEM 解析放 `spawn_blocking`(启动期一次性，避免阻塞 worker;
-/// 与 axum-server `from_pem_file` 内部同做法)。失败 → `Err`(装配期早退，
-/// 与 F32 同列);错误只含路径与解析原因，证书/私钥内容不进错误/日志。
-#[cfg(feature = "control-http")]
-async fn build_mtls_config(
-    cert: &std::path::Path,
-    key: &std::path::Path,
-    ca: &std::path::Path,
-) -> Result<axum_server::tls_rustls::RustlsConfig> {
-    let cert = cert.to_path_buf();
-    let key = key.to_path_buf();
-    let ca = ca.to_path_buf();
-    tokio::task::spawn_blocking(move || build_mtls_config_blocking(&cert, &key, &ca))
-        .await
-        .map_err(|e| {
-            crate::error::CoreError::Control(format!("control tls load task failed: {e}"))
-        })?
-}
-
-/// [`build_mtls_config`] 的阻塞实现 (spawn_blocking 内执行)。
-///
-/// CA 证书解析为**严格模式**:逐段 `RootCertStore::add`,证书段损坏
-/// (证书段损坏;非证书段会被静默跳过) 即 `Err` —— 信任链配置错误宁可启动失败，不做
-/// `add_parsable_certificates` 宽容收集 (静默丢根 = 拒信面扩大)。
-#[cfg(feature = "control-http")]
-fn build_mtls_config_blocking(
-    cert: &std::path::Path,
-    key: &std::path::Path,
-    ca: &std::path::Path,
-) -> Result<axum_server::tls_rustls::RustlsConfig> {
-    use rustls::RootCertStore;
-    use rustls::pki_types::CertificateDer;
-    use rustls::server::{ServerConfig, WebPkiClientVerifier};
-
-    // 客户端 CA 信任锚：文件缺失/坏 PEM/空文件全部装配期拒绝 (错误带路径，
-    // 不回显内容)。
-    let mut ca_reader = std::io::BufReader::new(std::fs::File::open(ca).map_err(|e| {
-        crate::error::CoreError::Control(format!(
-            "control client CA open failed ({}): {e}",
-            ca.display()
-        ))
-    })?);
-    let mut roots = RootCertStore::empty();
-    for item in rustls_pemfile::certs(&mut ca_reader) {
-        let der = item.map_err(|e| {
-            crate::error::CoreError::Control(format!(
-                "control client CA parse failed ({}): {e}",
-                ca.display()
-            ))
-        })?;
-        roots.add(der).map_err(|e| {
-            crate::error::CoreError::Control(format!(
-                "control client CA add failed ({}): {e}",
-                ca.display()
-            ))
-        })?;
-    }
-    if roots.is_empty() {
-        return Err(crate::error::CoreError::Control(format!(
-            "control client CA contains no certificate ({})",
-            ca.display()
-        )));
-    }
-
-    // 服务端证书链 + 私钥 (rustls-pemfile 2;私钥支持 PKCS#1/#8/SEC1)。
-    let mut cert_reader = std::io::BufReader::new(std::fs::File::open(cert).map_err(|e| {
-        crate::error::CoreError::Control(format!(
-            "control tls load failed ({}): {e}",
-            cert.display()
-        ))
-    })?);
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut cert_reader)
-        .collect::<std::io::Result<_>>()
-        .map_err(|e| {
-            crate::error::CoreError::Control(format!(
-                "control tls load failed ({}): {e}",
-                cert.display()
-            ))
-        })?;
-    let mut key_reader = std::io::BufReader::new(std::fs::File::open(key).map_err(|e| {
-        crate::error::CoreError::Control(format!(
-            "control tls load failed ({}): {e}",
-            key.display()
-        ))
-    })?);
-    let key_der = rustls_pemfile::private_key(&mut key_reader)
-        .map_err(|e| {
-            crate::error::CoreError::Control(format!(
-                "control tls load failed ({}): {e}",
-                key.display()
-            ))
-        })?
-        .ok_or_else(|| {
-            crate::error::CoreError::Control(format!(
-                "control tls key contains no private key ({})",
-                key.display()
-            ))
-        })?;
-
-    // 严格客户端证书校验器：必须由 CA 链签发 (不 allow_untrusted /
-    // 不 allow_unauthenticated —— 后者会退化为「证书可选」)。
-    let provider = tls_crypto_provider();
-    let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-        .build()
-        .map_err(|e| {
-            crate::error::CoreError::Control(format!(
-                "control client CA verifier build failed: {e}"
-            ))
-        })?;
-    let mut config = ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| {
-            crate::error::CoreError::Control(format!(
-                "control tls protocol versions unavailable: {e}"
-            ))
-        })?
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(certs, key_der)
-        .map_err(|e| {
-            crate::error::CoreError::Control(format!(
-                "control tls load failed ({} / {}): {e}",
-                cert.display(),
-                key.display()
-            ))
-        })?;
-    // `RustlsConfig::from_config` 不代设 ALPN (其 doc 明示需手工设置):对齐
-    // axum-server 内部 helper 的 ALPN_PROTOCOLS (h2 优先，回退 http/1.1),
-    // 缺失会导致握手后无应用协议协商。
-    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    tracing::info!("control plane mTLS enabled (client certificate required)");
-    Ok(axum_server::tls_rustls::RustlsConfig::from_config(
-        Arc::new(config),
-    ))
+    let (cert, key, ca) = (
+        cert.map(ToOwned::to_owned),
+        key.map(ToOwned::to_owned),
+        client_ca.map(ToOwned::to_owned),
+    );
+    tokio::task::spawn_blocking(move || {
+        crate::tls::server_config(cert.as_deref(), key.as_deref(), ca.as_deref())
+    })
+    .await
+    .map_err(|_| crate::error::CoreError::Control("TLS loader task failed".into()))?
 }
 
 /// 启动控制平面服务 (**无限 future**):绑定 `listen` 后进入服务循环，
@@ -387,21 +214,9 @@ pub(crate) async fn bind_and_serve(
             "control plane bearer token auth enabled; GET /health and static /ui exempt"
         );
     }
-    let app = router(shared);
-    match tls {
-        None => axum::serve(listener, app)
-            .await
-            .map_err(crate::error::CoreError::from),
-        Some(config) => {
-            // TLS 模式：监听器转 std 交 axum-server(from_tcp_rustls 内部会
-            // 重设 non-blocking)。serve 循环与 HTTP 模式同为可 abort 的接受
-            // 循环;错误仅 bind/IO 类别，不含密钥内容。
-            axum_server::from_tcp_rustls(listener.into_std()?, config)?
-                .serve(app.into_make_service())
-                .await
-                .map_err(crate::error::CoreError::from)
-        }
-    }
+    crate::tls::serve(listener, router(shared), tls)
+        .await
+        .map_err(Into::into)
 }
 
 /// axum Router(axum 0.8 路由语法:`{target}`,非 `:target`)。

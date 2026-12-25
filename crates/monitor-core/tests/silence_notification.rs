@@ -103,6 +103,7 @@ impl HealthStub {
 fn silence_test_cfg(webhook: url::Url, probe: String) -> Config {
     Config {
         checks: vec![CheckCfg {
+            tls: None,
             recover_service: None,
             name: "api".into(),
             kind: CheckKindCfg::Http {

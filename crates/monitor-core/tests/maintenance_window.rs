@@ -111,6 +111,7 @@ impl HealthStub {
 fn maintenance_test_cfg(webhook: url::Url, probe: String, windows: Vec<MaintenanceCfg>) -> Config {
     Config {
         checks: vec![CheckCfg {
+            tls: None,
             recover_service: None,
             name: "api".into(),
             kind: CheckKindCfg::Http {

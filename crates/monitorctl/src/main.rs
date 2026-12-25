@@ -65,11 +65,14 @@ struct Cli {
 
     /// F32:跳过 TLS 证书校验 (自签/测试场景;生产走信任链，见 docs/RUNBOOK)。
     /// 对 http:// URL 无影响。
-    #[arg(long, global = true)]
+    #[arg(long,global=true,conflicts_with_all=["ca_cert","client_cert","client_key"])]
     insecure: bool,
 
-    /// F38:mTLS 客户端证书 PEM 路径 (与 --client-key 成对必填;对 http://
-    /// URL 无影响)。agent 配置 client_ca_cert 时，控制面要求由其 CA 签发的
+    /// Only trust the supplied PEM CA bundle for this HTTPS Agent.
+    #[arg(long, global = true, value_name = "PATH")]
+    ca_cert: Option<PathBuf>,
+
+    /// F38:mTLS 客户端证书 PEM 路径 (与 --client-key 成对必填，必须使用 HTTPS)。agent 配置 client_ca_cert 时，控制面要求由其 CA 签发的
     /// 客户端证书 —— 缺失/不可信证书在 TLS 握手层被拒 (连接错误)。
     #[arg(long, global = true, value_name = "PATH")]
     client_cert: Option<PathBuf>,
@@ -185,21 +188,20 @@ async fn main() {
     // F23:token 解析 (flag 优先，env 兜底;解析一次，全命令复用)。
     let env_token = std::env::var("SERVICE_WATCH_TOKEN").ok();
     let token = resolve_token(cli.token.as_deref(), env_token.as_deref());
-    // F38:mTLS 客户端证书解析 (成对校验 + Identity 构建，启动期早失败 ——
-    // 路径错误/不成对不发起任何请求，退出码 2 与「运行错误」同列)。
-    let identity =
-        match resolve_client_identity(cli.client_cert.as_deref(), cli.client_key.as_deref()) {
-            Ok(id) => id,
-            Err(msg) => {
-                eprintln!("client cert/key error: {msg}");
+    if cli.ca_cert.is_some() || cli.client_cert.is_some() || cli.client_key.is_some() {
+        let tls = monitor_core::tls::ClientTls {
+            ca_cert: cli.ca_cert,
+            client_cert: cli.client_cert,
+            client_key: cli.client_key,
+        };
+        match configured_client(&cli.url, &tls) {
+            Ok(client) => TLS_CLIENT.set(client).expect("configure CLI client once"),
+            Err(e) => {
+                eprintln!("TLS configuration error: {e}");
                 std::process::exit(2);
             }
-        };
-    // 注入 build_client 共享出口 (既有 cmd_* 签名与调用形态零改动;设置仅此
-    // 一次，矛盾即程序错误)。
-    CLIENT_IDENTITY
-        .set(identity)
-        .expect("client identity must be set exactly once at startup");
+        }
+    }
     let code = match cli.command {
         Cmd::Reload => {
             cmd_post(
@@ -1279,46 +1281,14 @@ fn fmt_time(t: std::time::SystemTime) -> String {
         .unwrap_or_else(|_| "-".to_string())
 }
 
-/// F38:mTLS 客户端身份的共享出口 (main 启动期一次性写入，build_client 读取;
-/// `None` = 未配置客户端证书，行为与 F32 完全一致)。用 `OnceLock` 而非给
-/// 全部 cmd_* 加参数:identity 在进程内全局唯一，透传只发生在 build_client
-/// 一处 —— 与「flag 解析 → 启动错误 → 全命令复用」的 token 处理同构。
-static CLIENT_IDENTITY: std::sync::OnceLock<Option<reqwest::Identity>> = std::sync::OnceLock::new();
+static TLS_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
 
-/// F38 客户端身份解析 (成对 flag → `reqwest::Identity`;main 启动期调用):
-/// - 双 `None` → `Ok(None)`(不带客户端证书，现状);
-/// - 单边有值 → `Err`(提示成对，启动错误);
-/// - 成对 → 读两文件，证书与私钥 PEM 拼接后
-///   [`reqwest::Identity::from_pem`](reqwest 0.13 rustls 后端唯一 PEM 入口 ——
-///   单 buffer 扫描全部 PEM 段，key 支持 PKCS#8/#1/SEC1;`from_pkcs8_pem`
-///   仅 native-tls feature 提供，本 crate 未启用)。
-///
-/// 错误只含路径与解析原因 —— 证书/私钥内容不进错误输出 (与 agent 端
-/// token/私钥同纪律)。
-fn resolve_client_identity(
-    cert: Option<&Path>,
-    key: Option<&Path>,
-) -> Result<Option<reqwest::Identity>, String> {
-    match (cert, key) {
-        (None, None) => Ok(None),
-        (Some(_), None) | (None, Some(_)) => Err(
-            "--client-cert / --client-key 必须成对提供 (mTLS 客户端证书 + 私钥);\
-             仅提供一个无法构建客户端身份"
-                .into(),
-        ),
-        (Some(cert), Some(key)) => {
-            let cert_pem = std::fs::read(cert)
-                .map_err(|e| format!("read client cert failed ({}): {e}", cert.display()))?;
-            let key_pem = std::fs::read(key)
-                .map_err(|e| format!("read client key failed ({}): {e}", key.display()))?;
-            // 拼接顺序无关:from_pem 扫描整个 buffer 收集证书段与私钥段。
-            let mut buf = cert_pem;
-            buf.extend_from_slice(&key_pem);
-            reqwest::Identity::from_pem(&buf)
-                .map(Some)
-                .map_err(|e| format!("build client identity failed: {e}"))
-        }
-    }
+fn configured_client(
+    base: &str,
+    tls: &monitor_core::tls::ClientTls,
+) -> Result<reqwest::Client, String> {
+    let url = reqwest::Url::parse(base).map_err(|_| "invalid Agent URL")?;
+    tls.client(&url, reqwest::Client::builder().timeout(HTTP_TIMEOUT))
 }
 
 /// 构建共享 HTTP 客户端 (5s 超时)。F32:`insecure = true` 时跳过 TLS 证书
@@ -1337,15 +1307,17 @@ fn client_or_exit(insecure: bool) -> reqwest::Client {
 }
 
 /// `https://` 支持来自 reqwest rustls feature(与 agent 端 axum-server 同线)。
-/// F38:`CLIENT_IDENTITY` 已配置时附带 mTLS 客户端证书 (agent 端
+/// F38:`TLS_CLIENT` 已配置时附带 mTLS 客户端证书 (agent 端
 /// client_ca_cert 校验场景;远程运维/测试用)。
 fn build_client(insecure: bool) -> Result<reqwest::Client, reqwest::Error> {
-    let mut builder = reqwest::Client::builder().timeout(HTTP_TIMEOUT);
+    if let Some(client) = TLS_CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let mut builder = reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none());
     if insecure {
         builder = builder.danger_accept_invalid_certs(true);
-    }
-    if let Some(identity) = CLIENT_IDENTITY.get().and_then(|o| o.as_ref()) {
-        builder = builder.identity(identity.clone());
     }
     builder.build()
 }
@@ -1729,7 +1701,7 @@ mod tests {
     // ---- F38 --client-cert/--client-key / mTLS 客户端 ----
 
     /// `--client-cert`/`--client-key` 全局 flag 解析 (global = true，子命令
-    /// 前后皆可);缺省 = 不带客户端证书。build_client 在 CLIENT_IDENTITY
+    /// 前后皆可);缺省 = 不带客户端证书。build_client 在 TLS_CLIENT
     /// 未设置时与 F32 行为一致 (OnceLock 默认 None)。
     #[test]
     fn parse_client_cert_flags() {
@@ -1762,7 +1734,7 @@ mod tests {
             "缺省不带"
         );
 
-        // build_client 不依赖 CLIENT_IDENTITY 已设置 (未设置 = None = F32 行为)。
+        // build_client 不依赖 TLS_CLIENT 已设置 (未设置 = None = F32 行为)。
         build_client(false).unwrap();
     }
 
@@ -1775,17 +1747,36 @@ mod tests {
     ///   monitorctl 无 rcgen dev 依赖)。
     #[test]
     fn resolve_client_identity_pairing_and_errors() {
-        // 双 None = 不带客户端证书
-        assert!(resolve_client_identity(None, None).unwrap().is_none());
-
-        // 单边 → 成对提示
-        let err = resolve_client_identity(Some(Path::new("/tmp/c.pem")), None)
-            .expect_err("cert without key must be rejected");
-        assert!(err.contains("成对"), "错误提示成对:{err}");
-        let err = resolve_client_identity(None, Some(Path::new("/tmp/k.pem")))
-            .expect_err("key without cert must be rejected");
-        assert!(err.contains("成对"), "错误提示成对:{err}");
-
+        let tls = |cert: Option<&Path>, key: Option<&Path>| monitor_core::tls::ClientTls {
+            client_cert: cert.map(Path::to_owned),
+            client_key: key.map(Path::to_owned),
+            ca_cert: None,
+        };
+        let resolve_client_identity = |cert: Option<&Path>, key: Option<&Path>| {
+            configured_client("https://127.0.0.1", &tls(cert, key))
+        };
+        assert!(
+            resolve_client_identity(Some(Path::new("cert")), None)
+                .unwrap_err()
+                .contains("paired")
+        );
+        assert!(
+            resolve_client_identity(None, Some(Path::new("key")))
+                .unwrap_err()
+                .contains("paired")
+        );
+        assert!(
+            configured_client(
+                "http://127.0.0.1",
+                &tls(Some(Path::new("cert")), Some(Path::new("key")))
+            )
+            .unwrap_err()
+            .contains("https")
+        );
+        assert!(
+            Cli::try_parse_from(["monitorctl", "--insecure", "--ca-cert", "ca.pem", "status"])
+                .is_err()
+        );
         // 文件不存在 → Err 带路径
         let dir = std::env::temp_dir().join(format!(
             "sw-ctl-ident-{}-{}",

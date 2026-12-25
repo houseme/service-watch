@@ -88,6 +88,7 @@ async fn write_previous_session_journal(path: &std::path::Path) {
 fn probe_cfg(addr: std::net::SocketAddr) -> Config {
     Config {
         checks: vec![CheckCfg {
+            tls: None,
             recover_service: None,
             name: TARGET.into(),
             kind: CheckKindCfg::Tcp { addr },

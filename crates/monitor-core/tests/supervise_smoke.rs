@@ -326,6 +326,7 @@ async fn failed_tcp_only_restarts_explicitly_bound_service() {
     let addr = listener.local_addr().unwrap();
     drop(listener);
     let check = |name: &str, recover_service: Option<String>| monitor_core::config::CheckCfg {
+        tls: None,
         name: name.into(),
         recover_service,
         kind: monitor_core::config::CheckKindCfg::Tcp { addr },

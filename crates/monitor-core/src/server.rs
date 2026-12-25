@@ -1,5 +1,6 @@
 //! Fleet polling and signed metrics intake. Management is opt-in.
 use crate::model::control::{CollectionStats, MetricsReport, Overview};
+use crate::tls::{ClientTls, RustlsConfig};
 use axum::{
     Extension, Json, Router,
     extract::{Path, State},
@@ -31,6 +32,10 @@ const DASHBOARD: &str = include_str!("fleet.html");
 #[serde(default, deny_unknown_fields)]
 struct Config {
     listen: Option<SocketAddr>,
+    tls_cert: Option<std::path::PathBuf>,
+    tls_key: Option<std::path::PathBuf>,
+    client_ca_cert: Option<std::path::PathBuf>,
+    offline_webhook_tls: Option<ClientTls>,
     allow_non_loopback: bool,
     interval_secs: Option<u64>,
     max_concurrent_polls: Option<usize>,
@@ -44,10 +49,13 @@ struct Config {
     upgrade_adapters: BTreeMap<String, std::path::PathBuf>,
     #[cfg(feature = "postgres")]
     postgres_env: Option<String>,
+    #[cfg(feature = "postgres")]
+    postgres_tls: Option<ClientTls>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Node {
+    tls: Option<ClientTls>,
     node_id: Option<String>,
     effective_from: Option<u64>,
     name: String,
@@ -63,6 +71,7 @@ struct Node {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpdateEndpoint {
+    tls: Option<ClientTls>,
     url: Url,
     token_env: String,
 }
@@ -96,11 +105,16 @@ fn secret(key: &str) -> Result<String, String> {
         .filter(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_graphic()))
         .ok_or_else(|| "missing or invalid credential environment variable".into())
 }
+struct Endpoint {
+    url: Url,
+    client: reqwest::Client,
+}
+
 struct Source {
     identity: Option<(String, u64)>,
-    updater: Option<(Url, String)>,
+    updater: Option<(Endpoint, String)>,
     group: String,
-    url: Option<Url>,
+    endpoint: Option<Endpoint>,
     token: Option<String>,
     push: Option<String>,
     managed: bool,
@@ -156,7 +170,8 @@ impl crate::alert::Notifier for ConnectivityHook {
 }
 
 pub struct Server {
-    offline_webhook: Option<Url>,
+    tls: Option<RustlsConfig>,
+    offline_webhook: Option<ConnectivityHook>,
     offline_spool_dir: Option<std::path::PathBuf>,
     notifications: Option<Arc<crate::alert::AlertQueue>>,
     polls: Arc<tokio::sync::Semaphore>,
@@ -164,7 +179,6 @@ pub struct Server {
     started_at: SystemTime,
     interval: Duration,
     sources: BTreeMap<String, Source>,
-    client: reqwest::Client,
     access: operations::Access,
     events: Mutex<VecDeque<Arc<Event>>>,
     #[cfg(feature = "postgres")]
@@ -354,6 +368,7 @@ impl Server {
                     return Err("invalid enrollment group".into());
                 }
                 cfg.nodes.push(Node {
+                    tls: None,
                     node_id: None,
                     effective_from: None,
                     name: name.into(),
@@ -369,12 +384,40 @@ impl Server {
         if !(2..=3600).contains(&interval) || cfg.nodes.len() > 256 {
             return Err("expected interval_secs 2..3600 and at most 256 nodes".into());
         }
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
-            .timeout(Duration::from_secs(5.min(interval - 1)))
-            .build()
-            .map_err(|e|format!("cannot initialize Fleet HTTP client; check the system CA certificate bundle: {e}"))?;
+        #[cfg(feature = "postgres")]
+        if cfg.postgres_tls.is_some() && cfg.postgres_env.is_none() {
+            return Err("postgres_tls requires postgres_env".into());
+        }
+        let tls = crate::tls::server_config(
+            cfg.tls_cert.as_deref(),
+            cfg.tls_key.as_deref(),
+            cfg.client_ca_cert.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+        // Only share pools without custom trust or identity. Build the system
+        // client lazily so a private-CA-only installation needs no public roots.
+        let mut system_client = None::<reqwest::Client>;
+        let mut endpoint = |url: Url, settings: Option<ClientTls>| -> Result<Endpoint, String> {
+            let builder = || {
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .no_proxy()
+                    .timeout(Duration::from_secs(5.min(interval - 1)))
+            };
+            let client = match settings {
+                Some(settings) => settings.client(&url, builder())?,
+                None => {
+                    if let Some(client) = &system_client {
+                        client.clone()
+                    } else {
+                        let client=builder().build().map_err(|e|format!("cannot initialize Fleet HTTP client; check the system CA certificate bundle: {e}"))?;
+                        system_client = Some(client.clone());
+                        client
+                    }
+                }
+            };
+            Ok(Endpoint { url, client })
+        };
         let access = operations::Access::new(
             cfg.users,
             cfg.audit_path,
@@ -384,6 +427,7 @@ impl Server {
         let mut sources = BTreeMap::<String, Source>::new();
         let mut identities = std::collections::BTreeSet::new();
         for Node {
+            tls: node_tls,
             node_id,
             effective_from,
             name,
@@ -415,7 +459,10 @@ impl Server {
                     ));
                 }
                 url.set_path("/v1/overview");
-            } else if push.is_none() || token.is_some() || sources.values().any(|s| s.push == push)
+            } else if push.is_none()
+                || node_tls.is_some()
+                || token.is_some()
+                || sources.values().any(|s| s.push == push)
             {
                 return Err(
                     "push nodes require distinct signing secrets and no control token".into(),
@@ -424,26 +471,33 @@ impl Server {
             if managed && (name.starts_with('-') || token.is_none() || access.audit.is_none()) {
                 return Err("managed nodes require token_env and audited users".into());
             }
-            let updater = if let Some(endpoint) = updater {
-                if !managed || !allowed_origin(&endpoint.url, true) {
+            let updater = if let Some(update) = updater {
+                if !managed || !allowed_origin(&update.url, true) {
                     return Err(format!(
                         "{name}: updater requires managed node and HTTPS or loopback origin"
                     ));
                 }
-                let key = secret(&endpoint.token_env)?;
+                let key = secret(&update.token_env)?;
                 if Some(&key) == token.as_ref() {
                     return Err("updater requires a distinct credential".into());
                 }
-                Some((endpoint.url, key))
+                Some((
+                    endpoint(update.url, update.tls).map_err(|e| format!("{name} updater: {e}"))?,
+                    key,
+                ))
             } else {
                 None
             };
+            let endpoint = url
+                .map(|url| endpoint(url, node_tls))
+                .transpose()
+                .map_err(|e| format!("{name}: {e}"))?;
             sources.insert(
                 name,
                 Source {
                     identity,
                     group,
-                    url,
+                    endpoint,
                     token,
                     push,
                     managed,
@@ -470,6 +524,16 @@ impl Server {
                 Ok(url)
             })
             .transpose()?;
+        if cfg.offline_webhook_tls.is_some() && offline_webhook.is_none() {
+            return Err("offline_webhook_tls requires offline_webhook_env".into());
+        }
+        let offline_webhook = offline_webhook
+            .map(|url| endpoint(url, cfg.offline_webhook_tls))
+            .transpose()?
+            .map(|ep| ConnectivityHook {
+                url: ep.url,
+                client: ep.client,
+            });
         if let Some(dir) = &cfg.offline_spool_dir {
             if offline_webhook.is_none() || !dir.is_absolute() {
                 return Err(
@@ -483,6 +547,7 @@ impl Server {
             }
         }
         Ok(Self {
+            tls,
             offline_spool_dir: cfg.offline_spool_dir,
             offline_webhook,
             notifications: None,
@@ -491,14 +556,13 @@ impl Server {
             started_at: SystemTime::now(),
             interval: Duration::from_secs(interval),
             sources,
-            client,
             access,
             events: Mutex::default(),
             #[cfg(feature = "postgres")]
             database: cfg
                 .postgres_env
                 .as_deref()
-                .map(postgres::Database::new)
+                .map(|key| postgres::Database::new(key, cfg.postgres_tls.as_ref()))
                 .transpose()?,
         })
     }
@@ -513,18 +577,17 @@ impl Server {
         let listener = tokio::net::TcpListener::bind(self.listen).await?;
         self.serve(listener).await
     }
-    async fn serve(self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
-        eprintln!("Fleet dashboard http://{}", listener.local_addr()?);
+    async fn serve(mut self, listener: tokio::net::TcpListener) -> std::io::Result<()> {
+        let tls = self.tls.take();
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        eprintln!("Fleet dashboard {scheme}://{}", listener.local_addr()?);
         let (app, _workers) = self.start();
-        axum::serve(listener, app).await
+        crate::tls::serve(listener, app, tls).await
     }
     pub(crate) fn start(mut self) -> (Router, tokio::task::JoinSet<()>) {
         let mut workers = tokio::task::JoinSet::new();
-        if let Some(url) = self.offline_webhook.take() {
-            let hook = Arc::new(ConnectivityHook {
-                url,
-                client: self.client.clone(),
-            });
+        if let Some(webhook) = self.offline_webhook.take() {
+            let hook = Arc::new(webhook);
             let counters = Arc::new(crate::alert::AlertCounters::default());
             let queue = crate::alert::AlertQueue::new(counters.clone());
             self.notifications = Some(queue.clone());
@@ -556,8 +619,8 @@ impl Server {
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     ticker.tick().await;
-                    if let Some(url) = &source.url {
-                        let mut request = fleet.client.get(url.clone());
+                    if let Some(endpoint) = &source.endpoint {
+                        let mut request = endpoint.client.get(endpoint.url.clone());
                         if let Some(token) = &source.token {
                             request = request.bearer_auth(token)
                         }
@@ -901,7 +964,13 @@ async fn history(
 }
 async fn fetch(request: reqwest::RequestBuilder) -> Result<Overview, &'static str> {
     const MAX_BYTES: usize = 1024 * 1024;
-    let mut response = request.send().await.map_err(|_| "unreachable")?;
+    let mut response = request.send().await.map_err(|err| {
+        if crate::tls::handshake_failed(&err) {
+            "tls_error"
+        } else {
+            "unreachable"
+        }
+    })?;
     match response.status().as_u16() {
         200 => (),
         401 | 403 => return Err("unauthorized"),
@@ -1322,7 +1391,8 @@ mod tests {
             "{config}[[nodes]]\nname='dead'\nurl='http://{address}'"
         ))
         .unwrap();
-        first.offline_webhook = Some(format!("http://{address}/notify").parse().unwrap());
+        first.offline_webhook.as_mut().unwrap().url =
+            format!("http://{address}/notify").parse().unwrap();
         let (_app, mut workers) = first.start();
         let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
             .await
@@ -1344,11 +1414,10 @@ mod tests {
         let success = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (tx, mut received) = tokio::sync::mpsc::channel(1);
         let mut second = Server::from_toml(&config).unwrap();
-        second.offline_webhook = Some(
+        second.offline_webhook.as_mut().unwrap().url =
             format!("http://{}/notify", success.local_addr().unwrap())
                 .parse()
-                .unwrap(),
-        );
+                .unwrap();
         tokio::spawn(async move {
             let app = Router::new().route(
                 "/notify",
@@ -1506,7 +1575,7 @@ mod tests {
                 group: String::new(),
                 managed: false,
                 updater: None,
-                url: None,
+                endpoint: None,
                 token: None,
                 push: Some("edge-key".into()),
                 reading: Mutex::new(reading),
@@ -1580,7 +1649,7 @@ mod heartbeat_tests {
                 group: "east".into(),
                 managed: false,
                 updater: None,
-                url: None,
+                endpoint: None,
                 token: None,
                 push: Some("edge-key".into()),
                 reading: Mutex::default(),

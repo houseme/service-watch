@@ -141,9 +141,19 @@ pub struct SchedulerHandles {
 
 /// 主循环。本任务由 runtime abort 停机;control/snapshot 通道关闭不算停机信号
 /// (见模块 doc「停机语义」)。
-pub async fn run(cfg: Config, mut h: SchedulerHandles) -> Result<()> {
+pub async fn run(cfg: Config, h: SchedulerHandles) -> Result<()> {
+    let clients = crate::tls::AgentClients::prepare(&cfg, true)?;
+    run_prepared(cfg, h, clients).await
+}
+
+pub(crate) async fn run_prepared(
+    cfg: Config,
+    mut h: SchedulerHandles,
+    clients: crate::tls::AgentClients,
+) -> Result<()> {
     h.journal_tx.counters().retain_budgets(&cfg.services);
     let mut sched = Scheduler::build(&cfg);
+    sched.tls_clients = clients;
     drop(cfg);
 
     // 冷启动 + journal 重放接线 (F7/§8.7 最小实现):恢复 Fatal 闩锁与预算窗口;
@@ -334,6 +344,7 @@ struct SilenceEntry {
 
 /// 调度器全部状态 (单写者独占，零锁)。
 struct Scheduler {
+    tls_clients: crate::tls::AgentClients,
     receipts: Vec<(crate::model::operation::Ticket, Pending)>,
     memory: memory::Tracker,
     checks: Vec<CheckRt>,
@@ -601,6 +612,7 @@ impl Scheduler {
             .collect();
 
         let mut sched = Scheduler {
+            tls_clients: Default::default(),
             checks,
             svcs,
             watches,
@@ -1057,7 +1069,10 @@ impl Scheduler {
             }
             #[cfg(feature = "probe-http")]
             let http = match &check_cfg.kind {
-                CheckKindCfg::Http { .. } => self.http_for_probe(),
+                CheckKindCfg::Http { .. } => self
+                    .tls_clients
+                    .get(&check_cfg.tls)
+                    .or_else(|| self.http_for_probe()),
                 _ => None,
             };
             let job = ProbeJob {
@@ -2051,7 +2066,13 @@ impl Scheduler {
                         continue;
                     };
                     tracing::info!(target = %name, "running activate hook");
-                    self.svcs[sidx].activate = Some(tokio::spawn(run_activate_hook(activate)));
+                    #[cfg(feature = "http-client")]
+                    let client = self.tls_clients.get(&activate.tls);
+                    self.svcs[sidx].activate = Some(tokio::spawn(run_activate_hook(
+                        activate,
+                        #[cfg(feature = "http-client")]
+                        client,
+                    )));
                 }
                 RecoverAction::MarkFatal { reason } => {
                     let reason = format!("target {name} latched fatal: {reason}");
@@ -2842,6 +2863,12 @@ impl Scheduler {
         now_mono: Instant,
         now_wall: SystemTime,
     ) -> Result<()> {
+        // Load fresh certificate bytes before the first journal write or topology mutation.
+        let (new, tls_clients) = tokio::task::spawn_blocking(move || {
+            crate::tls::AgentClients::prepare(&new, true).map(|clients| (new, clients))
+        })
+        .await
+        .map_err(|_| CoreError::Config("TLS reload task failed".into()))??;
         // 防御性断言：校验层保证三空间 name 唯一，重名 → 整个 reload 拒绝。
         if let Some((label, name)) = reload::first_duplicate_name(&new) {
             return Err(CoreError::Config(format!(
@@ -3101,6 +3128,7 @@ impl Scheduler {
                 .complete(&h.journal_tx, "unknown", "configuration_changed")
                 .await;
         }
+        self.tls_clients = tls_clients;
         self.watches = new_watches;
         self.svcs = new_svcs;
         self.checks = new_checks;
@@ -3136,6 +3164,7 @@ impl Scheduler {
             // A finished but unharvested job is stale too. Never feed a result
             // taken under the old definition into the new target's recovery FSM.
             if (rebound
+                || rt.cfg.tls.is_some()
                 || changed
                 || (old_binding.0 && diff.changed_services.contains(&old_label.0))
                 || (old_binding.1 && diff.changed_watches.contains(&old_label.0)))
@@ -3821,13 +3850,16 @@ fn epoch_secs(t: SystemTime) -> u64 {
 }
 
 /// 激活钩子执行：命令 (tokio process + timeout) 或 HTTP POST。
-async fn run_activate_hook(activate: crate::config::ActivateCfg) -> bool {
+async fn run_activate_hook(
+    activate: crate::config::ActivateCfg,
+    #[cfg(feature = "http-client")] client: Option<reqwest::Client>,
+) -> bool {
     if let Some(cmd) = activate.command {
         run_command_hook(&cmd, activate.timeout).await
     } else if let Some(url) = activate.url {
         #[cfg(feature = "http-client")]
         {
-            run_url_hook(url, activate.timeout).await
+            run_url_hook(url, activate.timeout, client).await
         }
         #[cfg(not(feature = "http-client"))]
         {
@@ -3883,14 +3915,15 @@ async fn run_command_hook(cmd: &str, timeout: Duration) -> bool {
 
 /// HTTP 激活钩子:POST 期望 2xx。
 #[cfg(feature = "http-client")]
-async fn run_url_hook(url: url::Url, timeout: Duration) -> bool {
-    let client = match reqwest::Client::builder().timeout(timeout).build() {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(source = %e, "activate http client build failed");
-            return false;
-        }
-    };
+async fn run_url_hook(url: url::Url, timeout: Duration, client: Option<reqwest::Client>) -> bool {
+    let client =
+        match client.map_or_else(|| reqwest::Client::builder().timeout(timeout).build(), Ok) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(source = %e, "activate http client build failed");
+                return false;
+            }
+        };
     match tokio::time::timeout(timeout, client.post(url.clone()).send()).await {
         Ok(Ok(resp)) => {
             let ok = resp.status().is_success();
@@ -5760,6 +5793,7 @@ mod tests {
         let mut new_cfg = reload_test_cfg();
         new_cfg.checks.retain(|c| c.name != "c1");
         new_cfg.checks.push(CheckCfg {
+            tls: None,
             recover_service: None,
             name: "c2".into(),
             kind: CheckKindCfg::Tcp {
@@ -6083,6 +6117,7 @@ mod tests {
 
         let mut new_cfg = reload_test_cfg();
         new_cfg.checks.push(CheckCfg {
+            tls: None,
             recover_service: None,
             name: "c2".into(),
             kind: CheckKindCfg::Tcp {

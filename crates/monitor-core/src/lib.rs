@@ -16,5 +16,6 @@ pub mod recover;
 pub mod runtime;
 #[cfg(feature = "server")]
 pub mod server;
+pub mod tls;
 #[cfg(feature = "updater")]
 pub mod updater;

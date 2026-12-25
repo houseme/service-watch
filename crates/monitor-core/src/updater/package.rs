@@ -52,7 +52,7 @@ struct Asset {
 
 pub(super) struct Package {
     pub version: Version,
-    url: Url,
+    pub(super) url: Url,
     sha256: String,
     target: &'static str,
 }

@@ -94,20 +94,8 @@ fn damaged_lines(path: &FilePath) -> Output<u64> {
 }
 
 impl Database {
-    async fn session(&self) -> Output<Session> {
-        let (db, conn) = self.config.connect(NoTls).await?;
-        let mut driver = tokio::task::JoinSet::new();
-        driver.spawn(async move {
-            let _ = conn.await;
-        });
-        Ok(Session {
-            db,
-            _driver: driver,
-        })
-    }
-
     async fn export(&self, file: &mut File) -> Output<u64> {
-        let mut connection = self.session().await?;
+        let mut connection = self.config.connect().await?;
         let tx = connection
             .db
             .build_transaction()
@@ -140,7 +128,7 @@ impl Database {
     }
 
     async fn import(&self, path: &FilePath, expected: &serde_json::Value) -> Output<()> {
-        let mut connection = self.session().await?;
+        let mut connection = self.config.connect().await?;
         let tx = connection.db.transaction().await?;
         tx.batch_execute(SCHEMA).await?;
         tx.batch_execute("LOCK TABLE service_watch_samples IN ACCESS EXCLUSIVE MODE NOWAIT")
@@ -189,7 +177,7 @@ impl Server {
         let database = server
             .postgres_env
             .as_deref()
-            .map(Database::new)
+            .map(|key| Database::new(key, server.postgres_tls.as_ref()))
             .transpose()?;
         private_dir(out)?;
         write_local(&out.join(FILES[0]), text.as_bytes())?;
@@ -322,7 +310,10 @@ impl Server {
             cfg.insert("postgres_env".into(), toml::Value::String(key.into()));
         }
         let text = toml::to_string(&cfg)?;
-        let db = destination.map(Database::new).transpose()?;
+        let restored = offline_config(&text)?;
+        let db = destination
+            .map(|key| Database::new(key, restored.postgres_tls.as_ref()))
+            .transpose()?;
         let mut audit = File::create_new(path.join(FILES[1]))?;
         std::io::copy(&mut File::open(source.join(FILES[1]))?, &mut audit)?;
         audit.sync_all()?;
@@ -360,7 +351,8 @@ impl Server {
             .database
             .as_ref()
             .ok_or("postgres_env required")?
-            .session()
+            .config
+            .connect()
             .await?;
         let tx = connection.db.transaction().await?;
         let query = "FROM service_watch_samples WHERE starts_with(node,$1 || '/') AND recorded_at < to_timestamp($2::bigint)";
@@ -394,8 +386,8 @@ mod tests {
         private_dir(&root).unwrap();
         let config = root.join("server.toml");
         fs::write(&config, "postgres_env='SW_BACKUP_PG'").unwrap();
-        let db = Database::new("SW_BACKUP_PG").unwrap();
-        let source = db.session().await.unwrap();
+        let db = Database::new("SW_BACKUP_PG", None).unwrap();
+        let source = db.config.connect().await.unwrap();
         source.db.batch_execute(SCHEMA).await.unwrap();
         assert_eq!(
             source

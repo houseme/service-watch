@@ -67,15 +67,32 @@ impl WebhookNotifier {
         secret: Option<String>,
         headers: std::collections::BTreeMap<String, String>,
     ) -> Result<Self> {
+        Self::with_client(url, format, timeout, secret, headers, None)
+    }
+
+    pub(crate) fn with_client(
+        url: url::Url,
+        format: WebhookFormat,
+        timeout: Duration,
+        secret: Option<String>,
+        headers: std::collections::BTreeMap<String, String>,
+        configured: Option<reqwest::Client>,
+    ) -> Result<Self> {
         if format == WebhookFormat::Feishu && !cfg!(feature = "notify-webhook") {
             return Err(CoreError::Alert("Feishu requires notify-webhook".into()));
         }
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            // 禁用重定向 (评审 P2):reqwest 默认跟随 10 跳，301/303 会把告警
-            // POST 降级为 GET 发往新目标 —— 告警可能"成功"投到错误端点。
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
+        let client = configured
+            .map_or_else(
+                || {
+                    reqwest::Client::builder()
+                        .timeout(timeout)
+                        // 禁用重定向 (评审 P2):reqwest 默认跟随 10 跳，301/303 会把告警
+                        // POST 降级为 GET 发往新目标 —— 告警可能"成功"投到错误端点。
+                        .redirect(reqwest::redirect::Policy::none())
+                        .build()
+                },
+                Ok,
+            )
             .map_err(|e| crate::error::CoreError::Alert(format!("http client build: {e}")))?;
         // F37:自定义头构造期一次性转换（notify 热路径零校验开销）。产品路径
         // 的非法头已被 config.validate 拒绝，这里只兜底库直构：非法名（非

@@ -16,21 +16,23 @@ categories.workspace = true
 
 [features]
 desktop = ["server", "dep:gpui-kit"]
-updater = ["dep:anyhow","dep:semver","dep:tar","dep:flate2","dep:zip","dep:tempfile","dep:axum","dep:reqwest","dep:sha2","dep:sysinfo","dep:windows-service"]
-server = ["dep:semver", "dep:axum", "dep:reqwest", "dep:hmac", "dep:sha2"]
-postgres = ["server", "dep:tokio-postgres"]
+updater = ["tls-server","tls-client","dep:anyhow","dep:semver","dep:tar","dep:flate2","dep:zip","dep:tempfile","dep:sha2","dep:sysinfo","dep:windows-service"]
+server = ["tls-server", "tls-client", "dep:semver", "dep:hmac", "dep:sha2"]
+postgres = ["server", "dep:tokio-postgres", "dep:tokio-postgres-rustls"]
 default = ["collect-sysinfo", "probe-http", "notify-webhook", "control-http"]
 collect-sysinfo = ["dep:sysinfo"]
 collect-deep-hardware = []
 # F34:签名 helper 下沉到 http-client 门控共享层 —— hmac/sha2 随 http-client
 # 拉入 (webhook 投递与 metrics 推送两个消费方共用;纯 Rust，无 C 依赖)。
-http-client = ["dep:reqwest", "dep:hmac", "dep:sha2"]
+http-client = ["tls-client", "dep:hmac", "dep:sha2"]
 probe-http = ["http-client"]
 notify-webhook = ["http-client", "dep:base64"]
 # F32:控制面 HTTPS(axum-server 的 rustls acceptor 随 control-http 一同启用)。
 # F38:mTLS 客户端 CA 解析与 WebPkiClientVerifier 随 control-http 一同启用
 # (rustls 本体类型;provider 显式传入，aws-lc-rs 由 axum-server 合并提供)。
-control-http = ["dep:axum", "dep:axum-server", "dep:rustls-pemfile", "dep:rustls"]
+control-http = ["tls-server"]
+tls-client = ["dep:reqwest", "dep:rustls-pemfile", "dep:rustls"]
+tls-server = ["dep:axum", "dep:axum-server", "dep:rustls-pemfile", "dep:rustls"]
 # ROADMAP「原生 Windows Service 目标恢复」:SCM 目标启停/状态查询 (windows.rs 的
 # RealScmOps)。默认不开 → 默认构建零影响;仅在 cfg(windows) 下拉起依赖，
 # 非 Windows 平台启用本 feature 是无害空操作 (运行时诚实降级为错误)。
@@ -46,6 +48,7 @@ zip = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 tokio.workspace = true
 tokio-postgres = { workspace = true, optional = true }
+tokio-postgres-rustls = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

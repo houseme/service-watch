@@ -515,3 +515,468 @@ async fn runtime_fails_fast_on_bad_tls_material() {
     assert!(!data_dir.exists(), "失败早退不得创建 data_dir");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(feature = "server")]
+#[test]
+fn fleet_tls_configuration_is_strict_and_node_scoped() {
+    use monitor_core::server::Server;
+    let dir = tempfile::tempdir().unwrap();
+    let (ca, issuer) = test_ca();
+    let root = dir.path().join("ca.pem");
+    std::fs::write(&root, ca).unwrap();
+    let (cert, key) = issue_leaf(dir.path(), "server", "127.0.0.1", &issuer);
+    let (client, private) = issue_leaf(dir.path(), "client", "operator", &issuer);
+    let tls = format!("tls_cert={cert:?}\ntls_key={key:?}\nclient_ca_cert={root:?}");
+    let node = "[[nodes]]\nname='edge'\nurl='https://127.0.0.1'";
+    let id = format!("tls={{ca_cert={root:?},client_cert={client:?},client_key={private:?}}}");
+    Server::from_toml(&format!("{tls}\n{node}\n{id}")).unwrap();
+    for invalid in [
+        format!("tls_cert={cert:?}"),
+        format!("client_ca_cert={root:?}"),
+        format!("tls_cert={cert:?}\ntls_key={private:?}"),
+        format!("{node}\ntls={{client_cert={client:?}}}"),
+        format!("{node}\ntls={{client_cert={client:?},client_key={key:?}}}"),
+        format!("{}\n{id}", node.replace("https:", "http:")),
+        format!("{node}\ntls={{ca_cert={private:?}}}"),
+        format!("{node}\ntls={{}}"),
+    ] {
+        assert!(Server::from_toml(&invalid).is_err(), "accepted {invalid}");
+    }
+}
+
+#[cfg(any(feature = "server", feature = "updater"))]
+fn client_for(base: &str, ca: &Path, identity: Option<(&Path, &Path)>) -> reqwest::Client {
+    monitor_core::tls::ClientTls {
+        ca_cert: Some(ca.into()),
+        client_cert: identity.map(|(cert, _)| cert.into()),
+        client_key: identity.map(|(_, key)| key.into()),
+    }
+    .client(
+        &base.parse().unwrap(),
+        reqwest::Client::builder().timeout(Duration::from_secs(3)),
+    )
+    .unwrap()
+}
+
+#[cfg(any(feature = "server", feature = "updater"))]
+async fn ready(client: &reqwest::Client, url: &str) {
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if client
+                .get(url)
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("TLS listener not ready");
+}
+
+#[cfg(feature = "server")]
+#[tokio::test]
+async fn fleet_one_way_tls_rejects_cleartext_and_untrusted_roots() {
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = write_self_signed(dir.path());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = monitor_core::server::Server::from_toml(&format!(
+        "listen='{addr}'\ntls_cert={cert:?}\ntls_key={key:?}"
+    ))
+    .unwrap();
+    drop(listener);
+    let task = tokio::spawn(server.run());
+    let url = format!("https://{addr}/health");
+    let trusted = client_for(&url, &cert, None);
+    ready(&trusted, &url).await;
+    let other = dir.path().join("other.pem");
+    std::fs::write(&other, test_ca().0).unwrap();
+    #[cfg(feature = "probe-http")]
+    {
+        use monitor_core::eval::check::{ProbeCtx, ProbeResult, execute};
+        let wrong = client_for(&url, &other, None);
+        let cfg = monitor_core::config::Config::from_toml_str(&format!(
+            "[[check]]\nname='tls'\nkind='http'\nurl='{url}'"
+        ))
+        .unwrap();
+        let result = execute(
+            &cfg.checks[0],
+            ProbeCtx {
+                http: Some(&wrong),
+                process_snapshot: None,
+                expected_identity: None,
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, ProbeResult::Unavailable { .. }),
+            "{result:?}"
+        );
+    }
+    assert!(
+        client_for(&url, &other, None)
+            .get(&url)
+            .send()
+            .await
+            .is_err()
+    );
+    assert!(
+        reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .is_err()
+    );
+    task.abort();
+}
+
+#[cfg(all(
+    feature = "server",
+    feature = "probe-http",
+    feature = "collect-sysinfo"
+))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn fleet_mtls_pull_push_check_and_review_use_separate_identities() {
+    use monitor_core::{config::Config, runtime, server::Server};
+    use serde_json::{Value, json};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let (agent_root, agent_issuer) = test_ca();
+    let (fleet_root, fleet_issuer) = test_ca();
+    let agent_ca = path.join("agent-ca.pem");
+    let fleet_ca = path.join("fleet-ca.pem");
+    std::fs::write(&agent_ca, agent_root).unwrap();
+    std::fs::write(&fleet_ca, fleet_root).unwrap();
+    let (ac, ak) = issue_leaf(path, "agent", "127.0.0.1", &agent_issuer);
+    let (fc, fk) = issue_leaf(path, "fleet", "127.0.0.1", &fleet_issuer);
+    let (pull_cert, pull_key) = issue_leaf(path, "pull", "poller", &agent_issuer);
+    let (push_cert, push_key) = issue_leaf(path, "push", "sender", &fleet_issuer);
+    let (operator_cert, operator_key) = issue_leaf(path, "operator", "viewer", &fleet_issuer);
+    let pull_tls =
+        format!("{{ca_cert={agent_ca:?},client_cert={pull_cert:?},client_key={pull_key:?}}}");
+    let push_tls =
+        format!("{{ca_cert={fleet_ca:?},client_cert={push_cert:?},client_key={push_key:?}}}");
+    let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let a = first.local_addr().unwrap();
+    let b = second.local_addr().unwrap();
+    let server_url = format!("https://{b}");
+    let agent_url = format!("https://{a}");
+    let token = env!("CARGO_PKG_VERSION");
+    let operator = env!("CARGO_PKG_NAME");
+    let audit = path.join("audit.jsonl");
+    let server = Server::from_toml(&format!(
+        r#"
+        listen="{b}"
+        interval_secs=2
+        tls_cert={fc:?}
+        tls_key={fk:?}
+        client_ca_cert={fleet_ca:?}
+        audit_path={audit:?}
+        [[users]]
+        name="admin"
+        role="admin"
+        token_env="CARGO_PKG_NAME"
+        [[nodes]]
+        name="good"
+        url="{agent_url}"
+        token_env="CARGO_PKG_VERSION"
+        managed=true
+        tls={pull_tls}
+        [[nodes]]
+        name="absent"
+        url="{agent_url}"
+        token_env="CARGO_PKG_VERSION"
+        tls={{ca_cert={agent_ca:?}}}
+        [[nodes]]
+        name="bad-token"
+        url="{agent_url}"
+        token_env="CARGO_PKG_NAME"
+        tls={pull_tls}
+        [[nodes]]
+        name="pushed"
+        push_secret_env="CARGO_PKG_LICENSE"
+    "#
+    ))
+    .unwrap();
+    let config = format!(
+        r#"
+        [agent]
+        data_dir={path:?}
+        [control]
+        enabled=true
+        listen="{a}"
+        token="{token}"
+        tls_cert={ac:?}
+        tls_key={ak:?}
+        client_ca_cert={agent_ca:?}
+        [collect]
+        interval="500ms"
+        [metrics]
+        enabled=true
+        interval="1s"
+        timeout="800ms"
+        secret="{}"
+        url="{server_url}/v1/heartbeat/pushed"
+        tls={push_tls}
+        [[check]]
+        name="probe"
+        kind="http"
+        interval="1s"
+        timeout="800ms"
+        url="{server_url}/health"
+        tls={push_tls}
+    "#,
+        env!("CARGO_PKG_LICENSE")
+    );
+    let cfg = Config::from_toml_str(&config).unwrap();
+    cfg.check_tls().unwrap();
+    let config_path = path.join("agent.toml");
+    std::fs::write(&config_path, &config).unwrap();
+    let client = client_for(
+        &server_url,
+        &fleet_ca,
+        Some((&operator_cert, &operator_key)),
+    );
+    drop(second);
+    let fleet = tokio::spawn(server.run());
+    ready(&client, &format!("{server_url}/health")).await;
+    let nodes = format!("{server_url}/v1/nodes");
+    assert!(
+        client_for(&nodes, &fleet_ca, None)
+            .get(&nodes)
+            .bearer_auth(operator)
+            .send()
+            .await
+            .is_err()
+    );
+    assert!(
+        client_for(&nodes, &fleet_ca, Some((&pull_cert, &pull_key)))
+            .get(&nodes)
+            .bearer_auth(operator)
+            .send()
+            .await
+            .is_err()
+    );
+    assert_eq!(client.get(&nodes).send().await.unwrap().status(), 401);
+    drop(first);
+    let agent = tokio::spawn(runtime::run_with_config(cfg, Some(config_path.clone())));
+    let api = client_for(&agent_url, &agent_ca, Some((&pull_cert, &pull_key)));
+    ready(&api, &format!("{agent_url}/health")).await;
+    let observed = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let rows = client
+                .get(&nodes)
+                .bearer_auth(operator)
+                .send()
+                .await
+                .unwrap()
+                .json::<Vec<Value>>()
+                .await
+                .unwrap();
+            if rows.len() == 4
+                && rows
+                    .iter()
+                    .any(|r| r["name"] == "good" && r["state"] == "online")
+            {
+                break rows;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    })
+    .await
+    .unwrap();
+    for node in observed {
+        match node["name"].as_str().unwrap() {
+            "absent" => assert_eq!(node["state"], "offline"),
+            "bad-token" => assert_eq!(node["error"], "unauthorized"),
+            "pushed" | "good" => assert_eq!(node["state"], "online"),
+            _ => panic!("unexpected node"),
+        }
+    }
+    let run_check = || async {
+        let response = client
+            .post(format!("{server_url}/v1/actions"))
+            .bearer_auth(operator)
+            .json(&json!({"action":"check","target":"probe","nodes":["good"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let id = response.headers()["x-batch-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(response.json::<Value>().await.unwrap()["good"], "queued");
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let review = client
+                    .post(format!("{server_url}/v1/actions/{id}/review"))
+                    .bearer_auth(operator)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<Value>()
+                    .await
+                    .unwrap();
+                let outcome = &review["results"]["good"];
+                if outcome["result"] == "completed" {
+                    assert_eq!(outcome["evidence"]["checks_ok"], true);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+        })
+        .await
+        .unwrap();
+    };
+    run_check().await;
+    // Reject invalid replacement credentials before changing the active probe.
+    std::fs::write(
+        &config_path,
+        config.replace("push-key.pem", "missing-key.pem"),
+    )
+    .unwrap();
+    let resp = api
+        .post(format!("{agent_url}/v1/reload"))
+        .bearer_auth(token)
+        .header("x-track-operation", "true")
+        .send()
+        .await
+        .unwrap();
+    let id = resp.headers()["x-operation-id"].to_str().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let result = api
+                .get(format!("{agent_url}/v1/operations/{id}"))
+                .bearer_auth(token)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap();
+            if result["state"] == "rejected" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+    })
+    .await
+    .unwrap();
+    run_check().await;
+    runtime::request_shutdown();
+    tokio::time::timeout(Duration::from_secs(5), agent)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    fleet.abort();
+}
+
+#[cfg(feature = "updater")]
+#[tokio::test]
+async fn updater_requires_an_authorized_tls_peer_before_exposing_release_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let (root, issuer) = test_ca();
+    let ca = path.join("ca.pem");
+    std::fs::write(&ca, root).unwrap();
+    let (cert, key) = issue_leaf(path, "listener", "127.0.0.1", &issuer);
+    let (client_cert, client_key) = issue_leaf(path, "operator", "operator", &issuer);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let agent = path.join(if cfg!(windows) {
+        "monitor-agent.exe"
+    } else {
+        "monitor-agent"
+    });
+    std::fs::write(&agent, "fixture; never executed").unwrap();
+    let config = path.join("updater.toml");
+    let text = format!(
+        r#"
+        agent={agent:?}
+        agent_config={config:?}
+        control="https://127.0.0.1:9170"
+        listen="{address}"
+        updater_token_env="CARGO_PKG_NAME"
+        tls_cert={cert:?}
+        tls_key={key:?}
+        client_ca_cert={ca:?}
+        control_tls={{ca_cert={ca:?},client_cert={client_cert:?},client_key={client_key:?}}}
+        download_tls={{ca_cert={ca:?}}}
+        [source]
+        kind="direct"
+        url="https://127.0.0.1:1234/package"
+        version="1.0.0"
+        sha256="{}"
+    "#,
+        "0".repeat(64)
+    );
+    std::fs::write(
+        &config,
+        text.replace("https://127.0.0.1:9170", "http://127.0.0.1:9170"),
+    )
+    .unwrap();
+    assert!(monitor_core::updater::Updater::load(&config).is_err());
+    std::fs::write(&config, text).unwrap();
+    let updater = monitor_core::updater::Updater::load(&config).unwrap();
+    drop(listener);
+    let task = tokio::spawn(updater.serve());
+    let url = format!("https://{address}/v1/release");
+    let client = client_for(&url, &ca, Some((&client_cert, &client_key)));
+    let response = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(r) = client
+                .get(&url)
+                .bearer_auth(env!("CARGO_PKG_NAME"))
+                .send()
+                .await
+            {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap(), "1.0.0");
+    assert_eq!(client.get(&url).send().await.unwrap().status(), 401);
+    assert!(
+        client_for(&url, &ca, None)
+            .get(&url)
+            .bearer_auth(env!("CARGO_PKG_NAME"))
+            .send()
+            .await
+            .is_err()
+    );
+    task.abort();
+    let _ = task.await;
+}
+
+#[cfg(feature = "probe-http")]
+#[test]
+fn agent_rejects_tls_without_the_right_transport() {
+    for invalid in [
+        "[[check]]\nname='x'\nkind='http'\nurl='http://localhost'\ntls={ca_cert='root.pem'}",
+        "[[check]]\nname='x'\nkind='tcp'\naddr='127.0.0.1:80'\ntls={ca_cert='root.pem'}",
+        "[alert]\nwebhook_url='https://localhost'\ntls={client_key='key.pem'}",
+        "[alert]\ndeadman_tls={ca_cert='root.pem'}",
+        "[[alert.routes]]\nmatch='*'\nurl='http://localhost'\ntls={ca_cert='root.pem'}",
+        "[metrics]\ntls={ca_cert='root.pem'}",
+        "[[service]]\nname='x'\ncommand='unused'\n[service.activate]\ncommand='unused'\ntls={ca_cert='root.pem'}",
+    ] {
+        assert!(
+            monitor_core::config::Config::from_toml_str(invalid).is_err(),
+            "accepted {invalid}"
+        );
+    }
+}

@@ -344,6 +344,8 @@ pub enum WebhookFormat {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AlertCfg {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<crate::tls::ClientTls>,
     #[serde(default, deserialize_with = "opt_url_from_str")]
     pub webhook_url: Option<url::Url>,
     #[serde(default)]
@@ -364,6 +366,8 @@ pub struct AlertCfg {
     pub flap_threshold: u32,
     #[serde(default, deserialize_with = "opt_url_from_str")]
     pub deadman_url: Option<url::Url>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadman_tls: Option<crate::tls::ClientTls>,
     /// F29:可选 HMAC-SHA256 签名密钥 —— 配置后每次投递附
     /// `X-Service-Watch-Signature: sha256=<hex>` 头，飞书格式使用请求体内签名。
     #[serde(default)]
@@ -379,6 +383,8 @@ pub struct AlertCfg {
 impl Default for AlertCfg {
     fn default() -> Self {
         Self {
+            tls: None,
+            deadman_tls: None,
             webhook_url: None,
             webhook_format: WebhookFormat::default(),
             timeout: dur::default_alert_timeout(),
@@ -400,6 +406,8 @@ impl Default for AlertCfg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AlertRouteCfg {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<crate::tls::ClientTls>,
     pub r#match: String,
     #[serde(deserialize_with = "url_from_str")]
     pub url: url::Url,
@@ -416,6 +424,8 @@ pub struct AlertRouteCfg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetricsCfg {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<crate::tls::ClientTls>,
     #[serde(default)]
     pub enabled: bool,
     #[serde(default, deserialize_with = "opt_url_from_str")]
@@ -438,6 +448,7 @@ pub struct MetricsCfg {
 impl Default for MetricsCfg {
     fn default() -> Self {
         Self {
+            tls: None,
             enabled: false,
             url: None,
             interval: dur::default_metrics_interval(),
@@ -479,6 +490,8 @@ where
 /// (其余顶层/子表全部保持 `deny_unknown_fields`;未知 kind 值仍会被拒绝)。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckCfg {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<crate::tls::ClientTls>,
     pub name: String,
     /// Explicit opt-in for HTTP/TCP recovery. Same-name checks remain alert only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -667,6 +680,8 @@ pub enum HungAction {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActivateCfg {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<crate::tls::ClientTls>,
     #[serde(default)]
     pub command: Option<String>,
     #[serde(default)]
@@ -839,10 +854,103 @@ impl Config {
         cfg
     }
 
+    // Keep TLS validation and client construction on exactly the same endpoint list.
+    pub(crate) fn visit_tls(
+        &self,
+        topology_only: bool,
+        mut visit: impl FnMut(&crate::tls::ClientTls, &url::Url) -> std::result::Result<(), String>,
+    ) -> std::result::Result<(), String> {
+        let mut endpoint = |name: &str,
+                            tls: &Option<crate::tls::ClientTls>,
+                            url: Option<&url::Url>,
+                            enabled: bool|
+         -> std::result::Result<(), String> {
+            if let Some(settings) = tls {
+                if !enabled {
+                    return Err(format!("{name}: TLS transport not enabled in this build"));
+                }
+                let url =
+                    url.ok_or_else(|| format!("{name}: TLS requires an HTTPS destination"))?;
+                visit(settings, url).map_err(|e| format!("{name}: {e}"))?;
+            }
+            Ok(())
+        };
+        for check in &self.checks {
+            let url = if let CheckKindCfg::Http { url, .. } = &check.kind {
+                Some(url)
+            } else {
+                None
+            };
+            endpoint(&check.name, &check.tls, url, cfg!(feature = "probe-http"))?;
+        }
+        for svc in &self.services {
+            if let Some(hook) = &svc.activate {
+                endpoint(
+                    &svc.name,
+                    &hook.tls,
+                    hook.url.as_ref(),
+                    cfg!(feature = "http-client"),
+                )?;
+            }
+        }
+        if !topology_only {
+            endpoint(
+                "metrics",
+                &self.metrics.tls,
+                self.metrics.url.as_ref(),
+                cfg!(feature = "http-client"),
+            )?;
+            endpoint(
+                "alert",
+                &self.alert.tls,
+                self.alert.webhook_url.as_ref(),
+                cfg!(feature = "notify-webhook"),
+            )?;
+            endpoint(
+                "alert.deadman",
+                &self.alert.deadman_tls,
+                self.alert.deadman_url.as_ref(),
+                cfg!(feature = "notify-webhook"),
+            )?;
+            for route in &self.alert.routes {
+                endpoint(
+                    "alert.routes",
+                    &route.tls,
+                    Some(&route.url),
+                    cfg!(feature = "notify-webhook"),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Offline transport preflight for --check-config, including key pairing and trust anchors.
+    pub fn check_tls(&self) -> Result<()> {
+        crate::tls::AgentClients::prepare(self, false)?;
+        if self.control.enabled {
+            #[cfg(feature = "control-http")]
+            crate::tls::server_config(
+                self.control.tls_cert.as_deref(),
+                self.control.tls_key.as_deref(),
+                self.control.client_ca_cert.as_deref(),
+            )?;
+            #[cfg(not(feature = "control-http"))]
+            if self.control.tls_cert.is_some() {
+                return Err(CoreError::Config(
+                    "control TLS requires control-http".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> std::result::Result<(), Vec<String>> {
         let mut errs = Vec::new();
         let say = |errs: &mut Vec<String>, msg: String| errs.push(msg);
 
+        if let Err(err) = self.visit_tls(false, |tls, url| tls.validate(url)) {
+            errs.push(err)
+        }
         // Config can also be built directly by library callers. Validate these
         // durations before any scheduler performs Instant + Duration.
         let now = std::time::Instant::now();

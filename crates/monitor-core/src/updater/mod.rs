@@ -20,6 +20,11 @@ struct Config {
     agent: PathBuf,
     agent_config: PathBuf,
     control: Url,
+    control_tls: Option<crate::tls::ClientTls>,
+    download_tls: Option<crate::tls::ClientTls>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    client_ca_cert: Option<PathBuf>,
     token_env: Option<String>,
     source: package::Source,
     listen: Option<std::net::SocketAddr>,
@@ -27,6 +32,7 @@ struct Config {
 }
 
 pub struct Updater {
+    tls: Option<crate::tls::RustlsConfig>,
     cfg: Config,
     token: Option<String>,
     downloads: Client,
@@ -79,17 +85,46 @@ impl Updater {
         );
         url.set_path("/v1/overview");
         let token = cfg.token_env.as_deref().map(credential).transpose()?;
+        let tls = crate::tls::server_config(
+            cfg.tls_cert.as_deref(),
+            cfg.tls_key.as_deref(),
+            cfg.client_ca_cert.as_deref(),
+        )?;
+        ensure!(
+            tls.is_none() || cfg.listen.is_some(),
+            "updater listener TLS requires listen"
+        );
         let downloads = Client::builder()
             .https_only(true)
             .user_agent(concat!("service-watch-updater/", env!("CARGO_PKG_VERSION")))
-            .redirect(reqwest::redirect::Policy::limited(5))
-            .timeout(Duration::from_secs(120))
-            .build()?;
+            .timeout(Duration::from_secs(120));
+        let downloads = if let Some(settings) = &cfg.download_tls {
+            let url = match &cfg.source {
+                package::Source::Direct { url, .. } | package::Source::Manifest { url } => url,
+                package::Source::Github { .. } => {
+                    bail!("download_tls requires a direct or manifest source")
+                }
+            };
+            settings
+                .client(url, downloads)
+                .map_err(anyhow::Error::msg)?
+        } else {
+            downloads
+                .redirect(reqwest::redirect::Policy::limited(5))
+                .build()?
+        };
         let probes = Client::builder()
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+            .redirect(reqwest::redirect::Policy::none());
+        let probes = if let Some(settings) = &cfg.control_tls {
+            settings
+                .client(&cfg.control, probes)
+                .map_err(anyhow::Error::msg)?
+        } else {
+            probes.build()?
+        };
         Ok(Self {
+            tls,
             cfg,
             token,
             downloads,
@@ -114,8 +149,20 @@ impl Updater {
         file.try_lock().context("another upgrade is running")?;
         Ok(file)
     }
-    pub async fn check(&self) -> Result<String> {
+    async fn resolve_release(&self) -> Result<package::Package> {
         let package = self.cfg.source.resolve(&self.downloads).await?;
+        if self.cfg.download_tls.is_some()
+            && let package::Source::Manifest { url } = &self.cfg.source
+        {
+            ensure!(
+                package.url.origin() == url.origin(),
+                "private manifest and package must use the same HTTPS origin"
+            );
+        }
+        Ok(package)
+    }
+    pub async fn check(&self) -> Result<String> {
+        let package = self.resolve_release().await?;
         Ok(format!(
             "installed={} available={}",
             binary_version(&self.cfg.agent).await?,
@@ -130,7 +177,7 @@ impl Updater {
             !pending(agent).try_exists()?,
             "unfinished upgrade: run recover first"
         );
-        let package = self.cfg.source.resolve(&self.downloads).await?;
+        let package = self.resolve_release().await?;
         if let Some(v) = requested {
             ensure!(
                 v == package.version.to_string(),
@@ -194,7 +241,7 @@ impl Updater {
         Ok(format!("restored {old}"))
     }
 
-    pub async fn serve(self) -> Result<()> {
+    pub async fn serve(mut self) -> Result<()> {
         use axum::{
             Json, Router,
             http::{HeaderMap, StatusCode},
@@ -217,6 +264,7 @@ impl Updater {
         );
         let listener = tokio::net::TcpListener::bind(listen).await?;
         self.recover().await?;
+        let tls = self.tls.take();
         let updater = Arc::new(self);
         let lookup = updater.clone();
         let read_key = key.clone();
@@ -228,9 +276,7 @@ impl Updater {
                 return Err(StatusCode::UNAUTHORIZED);
             }
             lookup
-                .cfg
-                .source
-                .resolve(&lookup.downloads)
+                .resolve_release()
                 .await
                 .map(|p| p.version.to_string())
                 .map_err(|_| StatusCode::BAD_GATEWAY)
@@ -266,7 +312,7 @@ impl Updater {
             )
             .layer(axum::extract::DefaultBodyLimit::max(1024)),
         );
-        axum::serve(listener, app).await?;
+        crate::tls::serve(listener, app, tls).await?;
         Ok(())
     }
 }
@@ -443,7 +489,13 @@ mod tests {
         fs::write(&agent, "original").unwrap();
         fs::write(agent.with_extension("previous"), "unrelated").unwrap();
         let updater = Updater {
+            tls: None,
             cfg: Config {
+                tls_cert: None,
+                tls_key: None,
+                client_ca_cert: None,
+                control_tls: None,
+                download_tls: None,
                 agent: agent.clone(),
                 agent_config: config,
                 control: "http://127.0.0.1:9170".parse().unwrap(),

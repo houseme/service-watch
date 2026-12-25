@@ -3,10 +3,17 @@ agent = "/usr/local/bin/monitor-agent"
 agent_config = "/etc/service-watch/config.toml"
 control = "http://127.0.0.1:9170"
 # token_env = "SW_AGENT_TOKEN"
+# For an HTTPS control URL, optionally trust a private CA and provide an Agent client identity.
+# control_tls = { ca_cert = "/etc/sw/agent-ca.pem", client_cert = "/etc/sw/ready.pem", client_key = "/etc/sw/ready.key" }
+# Private direct/manifest mirror only. The package must stay on the same HTTPS origin.
+# download_tls = { ca_cert = "/etc/sw/mirror-ca.pem" }
 
 # Only needed for the optional 'serve' mode.
 listen = "127.0.0.1:9190"
 updater_token_env = "SW_UPDATER_TOKEN"
+# tls_cert = "/etc/sw/updater.pem"
+# tls_key = "/etc/sw/updater.key"
+# client_ca_cert = "/etc/sw/fleet-client-ca.pem"
 
 [source]
 kind = "github"

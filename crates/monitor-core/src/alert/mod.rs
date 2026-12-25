@@ -236,11 +236,24 @@ const DEADMAN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30)
 /// deadman 心跳任务 (由 runtime 启动**一次**;dispatcher panic 重建不重复 ——
 /// 评审 P2:多次重建会累积并行心跳)。30s 周期 POST `{}`;失败仅 WARN。
 #[cfg(feature = "notify-webhook")]
-pub async fn run_deadman(url: url::Url, mut shutdown: watch::Receiver<bool>) {
-    let client = match reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-    {
+pub async fn run_deadman(url: url::Url, shutdown: watch::Receiver<bool>) {
+    deadman_with_client(url, shutdown, None).await
+}
+
+#[cfg(feature = "notify-webhook")]
+pub(crate) async fn deadman_with_client(
+    url: url::Url,
+    mut shutdown: watch::Receiver<bool>,
+    configured: Option<reqwest::Client>,
+) {
+    let client = match configured.map_or_else(
+        || {
+            reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+        },
+        Ok,
+    ) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(source = %e, "deadman client build failed; heartbeat disabled");
@@ -258,7 +271,7 @@ pub async fn run_deadman(url: url::Url, mut shutdown: watch::Receiver<bool>) {
         }
         tokio::select! {
             _ = interval.tick() => {
-                let result = client.post(url.clone()).json(&serde_json::json!({})).send().await;
+                let result = client.post(url.clone()).timeout(std::time::Duration::from_secs(10)).json(&serde_json::json!({})).send().await;
                 match result.and_then(reqwest::Response::error_for_status) {
                     Ok(_) => {}
                     Err(e) => tracing::warn!(source = %e, "deadman heartbeat failed"),

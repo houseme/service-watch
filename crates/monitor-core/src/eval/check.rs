@@ -125,6 +125,11 @@ async fn run_http(
                     }
                 }
             }
+            Err(e) if crate::tls::handshake_failed(&e) => ProbeResult::Unavailable {
+                reason:
+                    "HTTP probe TLS handshake failed; verify trust, server name and client identity"
+                        .into(),
+            },
             Err(e) => ProbeResult::Fail {
                 reason: format!("request: {e}"),
                 observed: None,

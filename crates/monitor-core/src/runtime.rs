@@ -122,6 +122,7 @@ pub async fn run_with_config(cfg: Config, config_path: Option<PathBuf>) -> Resul
     REQUESTED.store(false, Ordering::SeqCst);
     cfg.validate()
         .map_err(|errors| crate::error::CoreError::Config(errors.join("\n")))?;
+    let tls_clients = crate::tls::AgentClients::prepare(&cfg, false)?;
     let config_path = config_path.unwrap_or_else(|| PathBuf::from(DEFAULT_CONFIG_PATH));
     // 启动前完成所有可能失败的系统订阅/监听，避免已有恢复任务后才发现端口冲突。
     #[cfg(feature = "control-http")]
@@ -243,12 +244,10 @@ pub async fn run_with_config(cfg: Config, config_path: Option<PathBuf>) -> Resul
         // P2(第八轮):JoinHandle 必须保留 —— pusher 持有 journal_tx 克隆且
         // POST 在途不观察 shutdown，停机须显式 abort+await 释放 sender,
         // 否则 journal flush 窗口必然超时、队列内事件丢失。
-        let handle = tokio::spawn(crate::alert::metrics_push::run_metrics_pusher(
+        let handle = tokio::spawn(crate::alert::metrics_push::push_to(
             metrics_url,
-            cfg.metrics.interval,
-            cfg.metrics.timeout,
-            // F34:推送签名密钥 (None = 不签名);密钥值不进日志，只报布尔。
-            cfg.metrics.secret.clone(),
+            cfg.metrics.clone(),
+            tls_clients.get(&cfg.metrics.tls),
             metrics_rx.clone(),
             shutdown_rx.clone(),
             Some(journal_tx.clone()),
@@ -294,11 +293,15 @@ pub async fn run_with_config(cfg: Config, config_path: Option<PathBuf>) -> Resul
     // ---- deadman 心跳 (单次启动，与分发任务解耦)----
     #[cfg(feature = "notify-webhook")]
     let deadman_task = cfg.alert.deadman_url.clone().map(|deadman_url| {
-        tokio::spawn(crate::alert::run_deadman(deadman_url, shutdown_rx.clone()))
+        tokio::spawn(crate::alert::deadman_with_client(
+            deadman_url,
+            shutdown_rx.clone(),
+            tls_clients.get(&cfg.alert.deadman_tls),
+        ))
     });
 
     // ---- alert 分发任务 (panic 监督：最多重建 3 次;正常 shutdown 退出即停)----
-    let notifier = build_notifier(&cfg.alert);
+    let notifier = build_notifier(&cfg.alert, &tls_clients);
     let mut dispatch_supervisor = tokio::spawn({
         let queue = queue.clone();
         let notifier = notifier.clone();
@@ -366,7 +369,7 @@ pub async fn run_with_config(cfg: Config, config_path: Option<PathBuf>) -> Resul
         config_path,
         config_view_tx,
     };
-    let mut eval_task = tokio::spawn(crate::eval::run(cfg.clone(), handles));
+    let mut eval_task = tokio::spawn(crate::eval::run_prepared(cfg.clone(), handles, tls_clients));
 
     // 正常停机取消句柄。
     let eval_abort = eval_task.abort_handle();
@@ -763,8 +766,8 @@ impl Notifier for NoopNotifier {
 /// (路由级覆盖全局;两者皆 None 不签名)。密钥值不进日志。
 /// F37:默认通道传全局 `[alert] headers`,每条 route 用 [`effective_route_headers`]
 /// (全局为底，路由级同名键覆盖)。头值可能是敏感 token，不进日志。
-fn build_notifier(cfg: &AlertCfg) -> Arc<dyn Notifier> {
-    let default = build_default_notifier(cfg);
+fn build_notifier(cfg: &AlertCfg, clients: &crate::tls::AgentClients) -> Arc<dyn Notifier> {
+    let default = build_default_notifier(cfg, clients);
     if cfg.routes.is_empty() {
         return default; // 空 routes = 行为与现状完全一致
     }
@@ -776,12 +779,13 @@ fn build_notifier(cfg: &AlertCfg) -> Arc<dyn Notifier> {
             let secret =
                 effective_route_secret(route.secret.as_deref(), cfg.webhook_secret.as_deref());
             let headers = effective_route_headers(&route.headers, &cfg.headers);
-            match crate::alert::webhook::WebhookNotifier::new(
+            match crate::alert::webhook::WebhookNotifier::with_client(
                 route.url.clone(),
                 route.format,
                 cfg.timeout,
                 secret,
                 headers,
+                clients.get(&route.tls),
             ) {
                 Ok(n) => Some((route.r#match.clone(), Arc::new(n) as Arc<dyn Notifier>)),
                 Err(e) => {
@@ -835,15 +839,19 @@ fn effective_route_headers(
 }
 
 /// 默认 (兜底) 通道装配：既有 `webhook_url` 逻辑，行为不变。
-fn build_default_notifier(cfg: &AlertCfg) -> Arc<dyn Notifier> {
+fn build_default_notifier(
+    cfg: &AlertCfg,
+    _clients: &crate::tls::AgentClients,
+) -> Arc<dyn Notifier> {
     #[cfg(feature = "notify-webhook")]
     if let Some(url) = cfg.webhook_url.clone() {
-        return match crate::alert::webhook::WebhookNotifier::new(
+        return match crate::alert::webhook::WebhookNotifier::with_client(
             url,
             cfg.webhook_format,
             cfg.timeout,
             cfg.webhook_secret.clone(),
             cfg.headers.clone(),
+            _clients.get(&cfg.tls),
         ) {
             Ok(n) => {
                 // F29:signed 只报「是否启用签名」,密钥值不落日志。
@@ -875,6 +883,105 @@ fn build_default_notifier(cfg: &AlertCfg) -> Arc<dyn Notifier> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "control-http", feature = "notify-webhook"))]
+    #[tokio::test]
+    async fn tls_webhook_routes_and_deadman_use_only_their_configured_identity() {
+        use crate::model::alert::{Category, Severity};
+        use axum::{Router, routing::post};
+        let dir = tempfile::tempdir().unwrap();
+        let (cert, key) = (dir.path().join("server.pem"), dir.path().join("server.key"));
+        let (client_cert, client_key) = (dir.path().join("bot.pem"), dir.path().join("bot.key"));
+        let root = dir.path().join("ca.pem");
+        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let signer = rcgen::KeyPair::generate().unwrap();
+        std::fs::write(&root, params.self_signed(&signer).unwrap().pem()).unwrap();
+        let issuer = rcgen::Issuer::new(params, signer);
+        for (name, crt, k) in [
+            ("127.0.0.1", &cert, &key),
+            ("bot", &client_cert, &client_key),
+        ] {
+            let pair = rcgen::KeyPair::generate().unwrap();
+            let leaf = rcgen::CertificateParams::new(vec![name.to_owned()])
+                .unwrap()
+                .signed_by(&pair, &issuer)
+                .unwrap();
+            std::fs::write(crt, leaf.pem()).unwrap();
+            std::fs::write(k, pair.serialize_pem()).unwrap();
+        }
+        let tls = crate::tls::server_config(Some(&cert), Some(&key), Some(&root)).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (sent, mut received) = mpsc::channel(4);
+        let app = Router::new().route(
+            "/{kind}",
+            post(
+                async move |axum::extract::Path(kind): axum::extract::Path<String>| {
+                    sent.send(kind).await.unwrap();
+                    axum::http::StatusCode::NO_CONTENT
+                },
+            ),
+        );
+        let server = tokio::spawn(crate::tls::serve(listener, app, tls));
+        let settings =
+            format!("{{ca_cert={root:?},client_cert={client_cert:?},client_key={client_key:?}}}");
+        let cfg = Config::from_toml_str(&format!(
+            r#"
+          [alert]
+          webhook_url="https://{addr}/bot"
+          tls={settings}
+          deadman_url="https://{addr}/deadman"
+          deadman_tls={settings}
+          [[alert.routes]]
+          match="isolated"
+          url="https://{addr}/other"
+          tls={{ca_cert={root:?}}}
+          [[alert.routes]]
+          match="edge"
+          url="https://{addr}/edge"
+          tls={settings}
+        "#
+        ))
+        .unwrap();
+        let clients = crate::tls::AgentClients::prepare(&cfg, false).unwrap();
+        let notifier = build_notifier(&cfg.alert, &clients);
+        let mut event = AlertEvent {
+            incident: 1,
+            category: Category::Alert,
+            severity: Severity::Warning,
+            target: "default".into(),
+            check: "x".into(),
+            reason: "test".into(),
+            observed: None,
+            first_seen: SystemTime::now(),
+            last_seen: SystemTime::now(),
+            occurrences: 1,
+        };
+        notifier.notify(&event).await.unwrap();
+        event.target = "edge-01".into();
+        notifier.notify(&event).await.unwrap();
+        event.target = "isolated".into();
+        assert!(notifier.notify(&event).await.is_err());
+        let (shutdown, rx) = watch::channel(false);
+        let task = tokio::spawn(crate::alert::deadman_with_client(
+            cfg.alert.deadman_url.unwrap(),
+            rx,
+            clients.get(&cfg.alert.deadman_tls),
+        ));
+        for kind in ["bot", "edge", "deadman"] {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(5), received.recv())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                kind
+            );
+        }
+        shutdown.send(true).unwrap();
+        task.await.unwrap();
+        server.abort();
+    }
 
     // ---- F29:路由级签名密钥解析 ----
 

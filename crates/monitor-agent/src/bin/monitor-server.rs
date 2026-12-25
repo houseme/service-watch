@@ -25,6 +25,15 @@ struct Args {
     #[cfg_attr(feature = "postgres", arg(conflicts_with = "usage_month"))]
     #[arg(long, conflicts_with = "check_config")]
     desktop: bool,
+    #[cfg(feature = "desktop")]
+    #[arg(long, requires = "desktop")]
+    ca_cert: Option<PathBuf>,
+    #[cfg(feature = "desktop")]
+    #[arg(long,requires_all=["desktop","client_key"])]
+    client_cert: Option<PathBuf>,
+    #[cfg(feature = "desktop")]
+    #[arg(long,requires_all=["desktop","client_cert"])]
+    client_key: Option<PathBuf>,
 }
 
 #[cfg(feature = "postgres")]
@@ -107,7 +116,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     #[cfg(feature = "desktop")]
     if args.desktop {
-        return server.run_desktop().await;
+        let tls = (args.ca_cert.is_some() || args.client_cert.is_some()).then_some(
+            monitor_core::tls::ClientTls {
+                ca_cert: args.ca_cert,
+                client_cert: args.client_cert,
+                client_key: args.client_key,
+            },
+        );
+        return server.run_desktop_with_tls(tls).await;
     }
     server.run().await?;
     Ok(())

@@ -1,11 +1,17 @@
 # monitor-server only. Remove all [[nodes]] sections for an empty dashboard.
 listen = "127.0.0.1:9180"
 interval_secs = 10
+# Listener HTTPS: enable the first pair. Add client_ca_cert to require mTLS on all routes.
+# tls_cert = "/etc/sw/server.pem"
+# tls_key = "/etc/sw/server.key"
+# client_ca_cert = "/etc/sw/client-ca.pem"
 # Concurrent pull requests across nodes (1..256). Push expiry is independent.
 max_concurrent_polls = 32
 # Optional top-level settings. See docs/FLEET.md for roles and rollout policy.
 # enroll_from_env = true
 # postgres_env = "SW_DATABASE"
+# postgres_tls = { ca_cert = "/etc/sw/db-ca.pem", client_cert = "/etc/sw/db.pem", client_key = "/etc/sw/db.key" }
+# offline_webhook_tls = { ca_cert = "/etc/sw/alert-ca.pem" }
 # offline_webhook_env = "SW_OFFLINE_URL"  # HTTPS or loopback HTTP, offline/recovered edges
 # offline_spool_dir = "/var/lib/monitor-server/retries" # opt in to persistent retries, separate per destination
 # audit_path = "/var/lib/monitor-server/actions.jsonl"
@@ -27,5 +33,9 @@ url = "http://127.0.0.1:9170"
 # name = "orders-01"
 # url = "https://orders-01.example.org:9170"
 # token_env = "ORDERS_01_AGENT_TOKEN"
+# tls = { ca_cert = "/etc/sw/agent-ca.pem", client_cert = "/etc/sw/pull.pem", client_key = "/etc/sw/pull.key" }
 # managed = true
-# updater = { url = "https://updates-01.example.org", token_env = "ORDERS_01_UPDATER_TOKEN" }
+# [nodes.updater]
+# url = "https://updates-01.example.org"
+# token_env = "ORDERS_01_UPDATER_TOKEN"
+# tls = { ca_cert = "/etc/sw/updater-ca.pem", client_cert = "/etc/sw/ops.pem", client_key = "/etc/sw/ops.key" }

@@ -61,6 +61,7 @@ impl Stub {
 fn http_check_config(url: String, timeout_ms: u64, interval_ms: u64) -> Config {
     Config {
         checks: vec![CheckCfg {
+            tls: None,
             recover_service: None,
             name: "api".into(),
             kind: CheckKindCfg::Http {
@@ -220,6 +221,7 @@ async fn status_range_boundaries() {
     let url = format!("http://{}/hz", stub.addr);
     let client = reqwest::Client::new();
     let check = CheckCfg {
+        tls: None,
         recover_service: None,
         name: "b".into(),
         kind: CheckKindCfg::Http {

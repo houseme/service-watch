@@ -37,11 +37,38 @@ pub async fn run_metrics_pusher(
     shutdown: watch::Receiver<bool>,
     journal_tx: Option<crate::recover::journal::JournalSender>,
 ) {
-    let client = match reqwest::Client::builder()
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-    {
+    let cfg = crate::config::MetricsCfg {
+        interval,
+        timeout,
+        secret,
+        ..Default::default()
+    };
+    push_to(url, cfg, None, metrics_rx, shutdown, journal_tx).await
+}
+
+pub(crate) async fn push_to(
+    url: url::Url,
+    cfg: crate::config::MetricsCfg,
+    configured: Option<reqwest::Client>,
+    metrics_rx: watch::Receiver<Arc<MetricsReport>>,
+    shutdown: watch::Receiver<bool>,
+    journal_tx: Option<crate::recover::journal::JournalSender>,
+) {
+    let crate::config::MetricsCfg {
+        interval,
+        timeout,
+        secret,
+        ..
+    } = cfg;
+    let client = match configured.map_or_else(
+        || {
+            reqwest::Client::builder()
+                .timeout(timeout)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+        },
+        Ok,
+    ) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(source = %e, "metrics push: client build failed; push disabled");
@@ -101,6 +128,7 @@ pub async fn run_metrics_pusher(
         };
         let mut request = client
             .post(url.clone())
+            .timeout(timeout)
             .header(reqwest::header::CONTENT_TYPE, "application/json");
         // F34:签名值与密钥都只进请求头，不进任何 tracing 字段;helper 门控
         // http-client (与 metrics_push 同门控),无 feature 组合回归。

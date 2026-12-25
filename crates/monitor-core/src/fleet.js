@@ -80,6 +80,7 @@ function bytes(n) {
   return n.toFixed(index ? 1 : 0) + ' ' + units[index];
 }
 const errors = {
+  tls_error: 'TLS 握手失败，核对证书、信任链和主机名',
   unreachable: '连接失败',
   unauthorized: '认证失败',
   unsupported: '不支持此接口',
