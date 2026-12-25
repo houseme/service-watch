@@ -192,8 +192,15 @@ pub(super) async fn diagnostics(
     let archive = fleet.database.as_ref().map(|db| db.diagnostics());
     #[cfg(not(feature = "postgres"))]
     let archive = Option::<serde_json::Value>::None;
+    let notifications=fleet.notifications.as_ref().map(|queue|{
+        let m=queue.counters().to_metrics();
+        serde_json::json!({"queued":m.alerts_queued,"sent":m.alerts_sent,"failed":m.alert_delivery_failures,
+          "dropped":m.alerts_dropped,"pending":m.spool_pending,"oldest_age_secs":m.spool_oldest_age_secs,
+          "expired":m.spool_expired_total,"write_errors":m.spool_write_failures_total,"unavailable":m.spool_unavailable})
+    });
     Ok(Json(
-        serde_json::json!({"archive":archive,"poll_permits_available":fleet.polls.available_permits(),"interval_secs":fleet.interval.as_secs()}),
+        serde_json::json!({"archive":archive,"notifications":notifications,
+        "poll_permits_available":fleet.polls.available_permits(),"interval_secs":fleet.interval.as_secs()}),
     ))
 }
 

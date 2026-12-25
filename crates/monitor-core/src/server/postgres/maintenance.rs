@@ -9,6 +9,7 @@ use std::{
 };
 
 type Output<T> = Result<T, Box<dyn std::error::Error>>;
+const NOTIFICATIONS: &str = "connectivity.jsonl";
 const FILES: [&str; 3] = ["server.toml", "actions.jsonl", "samples.jsonl"];
 
 #[derive(Serialize, Deserialize)]
@@ -171,6 +172,20 @@ impl Server {
         for name in FILES {
             files.insert(name, digest(&out.join(name))?);
         }
+        if let Some(root) = server.offline_spool_dir {
+            let path = root
+                .join("connectivity")
+                .join(crate::alert::spool::SPOOL_FILE);
+            let mut output = File::create_new(out.join(NOTIFICATIONS))?;
+            if path.try_exists()? {
+                if !path.symlink_metadata()?.is_file() {
+                    return Err("invalid notification spool".into());
+                }
+                std::io::copy(&mut File::open(path)?, &mut output)?;
+            }
+            output.sync_all()?;
+            files.insert(NOTIFICATIONS, digest(&out.join(NOTIFICATIONS))?);
+        }
         let manifest = json!({"format":1,"files":files,"rows":rows,"postgres":server.database.is_some(),"at":SystemTime::now(),"elapsed_ms":start.elapsed().as_millis()});
         write_local(
             &out.join("manifest.json"),
@@ -192,6 +207,16 @@ impl Server {
             if manifest["files"][name] != digest(&source.join(name))? {
                 return Err(format!("checksum mismatch: {name}").into());
             }
+        }
+        let cfg: toml::Table = fs::read_to_string(source.join(FILES[0]))?
+            .parse()
+            .map_err(|_| "invalid backup configuration")?;
+        if cfg.contains_key("offline_spool_dir") {
+            if manifest["files"][NOTIFICATIONS] != digest(&source.join(NOTIFICATIONS))? {
+                return Err("notification spool checksum mismatch".into());
+            }
+        } else if manifest["files"].get(NOTIFICATIONS).is_some() {
+            return Err("unexpected notification spool".into());
         }
         Ok(manifest)
     }
@@ -222,6 +247,23 @@ impl Server {
             cfg.insert(
                 "audit_path".into(),
                 toml::Value::String(path.join(FILES[1]).to_str().ok_or("invalid path")?.into()),
+            );
+        }
+        if cfg.contains_key("offline_spool_dir") {
+            let root = path.join("retries");
+            private_dir(&root)?;
+            let dir = root.join("connectivity");
+            private_dir(&dir)?;
+            let dest = dir.join(crate::alert::spool::SPOOL_FILE);
+            let mut spool = File::create_new(&dest)?;
+            std::io::copy(&mut File::open(source.join(NOTIFICATIONS))?, &mut spool)?;
+            spool.sync_all()?;
+            if digest(&dest)? != manifest["files"][NOTIFICATIONS] {
+                return Err("notification spool changed during restore".into());
+            }
+            cfg.insert(
+                "offline_spool_dir".into(),
+                toml::Value::String(root.to_str().ok_or("invalid path")?.into()),
             );
         }
         if let Some(key) = destination {
@@ -386,6 +428,47 @@ mod tests {
         );
         fs::remove_dir_all(root).unwrap();
     }
+    #[tokio::test]
+    async fn restored_notifications_use_a_private_copy() {
+        let root = std::env::temp_dir().join(format!(
+            "sw-pending-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        private_dir(&root).unwrap();
+        let original = root.join("connectivity");
+        private_dir(&original).unwrap();
+        let source = original.join("pending.jsonl");
+        fs::write(&source, b"pending\n").unwrap();
+        let config = root.join("source.toml");
+        fs::write(
+            &config,
+            format!(
+                "offline_webhook_env='CARGO_PKG_REPOSITORY'\noffline_spool_dir={}",
+                toml::Value::String(root.to_string_lossy().to_string())
+            ),
+        )
+        .unwrap();
+        let backup = root.join("backup");
+        let dest = root.join("destination");
+        Server::backup(&config, &backup).await.unwrap();
+        Server::restore_backup(&backup, &dest, None).await.unwrap();
+        let restored =
+            Server::from_toml(&fs::read_to_string(dest.join("server.toml")).unwrap()).unwrap();
+        let file = restored
+            .offline_spool_dir
+            .unwrap()
+            .join("connectivity/pending.jsonl");
+        assert!(file.starts_with(dest.canonicalize().unwrap()));
+        assert_eq!(fs::read(file).unwrap(), b"pending\n");
+        fs::write(backup.join(NOTIFICATIONS), b"other").unwrap();
+        assert!(Server::verify_backup(&backup).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn backup_round_trip_refuses_overwrite_and_corruption() {
         let root = std::env::temp_dir().join(format!(

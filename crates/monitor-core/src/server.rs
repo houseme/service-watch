@@ -35,6 +35,7 @@ struct Config {
     interval_secs: Option<u64>,
     max_concurrent_polls: Option<usize>,
     offline_webhook_env: Option<String>,
+    offline_spool_dir: Option<std::path::PathBuf>,
     nodes: Vec<Node>,
     enroll_from_env: bool,
     users: Vec<operations::User>,
@@ -124,9 +125,40 @@ impl Source {
     }
 }
 
+struct ConnectivityHook {
+    url: Url,
+    client: reqwest::Client,
+}
+
+#[async_trait::async_trait]
+impl crate::alert::Notifier for ConnectivityHook {
+    async fn notify(&self, event: &crate::model::alert::AlertEvent) -> crate::error::Result<()> {
+        let body = serde_json::json!({
+            "node":event.target, "at":event.last_seen, "error":event.observed,
+            "event":event.reason, "incident":event.incident
+        });
+        if self
+            .client
+            .post(self.url.clone())
+            .json(&body)
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success())
+        {
+            Ok(())
+        } else {
+            // The destination can contain a credential. Never log the request URL.
+            Err(crate::error::CoreError::Control(
+                "connectivity notification failed".into(),
+            ))
+        }
+    }
+}
+
 pub struct Server {
     offline_webhook: Option<Url>,
-    notifications: Option<tokio::sync::mpsc::Sender<serde_json::Value>>,
+    offline_spool_dir: Option<std::path::PathBuf>,
+    notifications: Option<Arc<crate::alert::AlertQueue>>,
     polls: Arc<tokio::sync::Semaphore>,
     listen: SocketAddr,
     started_at: SystemTime,
@@ -438,7 +470,20 @@ impl Server {
                 Ok(url)
             })
             .transpose()?;
+        if let Some(dir) = &cfg.offline_spool_dir {
+            if offline_webhook.is_none() || !dir.is_absolute() {
+                return Err(
+                    "offline_spool_dir requires an absolute directory and offline_webhook_env"
+                        .into(),
+                );
+            }
+            let spool = dir.join("connectivity");
+            if access.audit.as_ref().is_some_and(|p| p.starts_with(&spool)) {
+                return Err("keep audit_path outside the connectivity spool".into());
+            }
+        }
         Ok(Self {
+            offline_spool_dir: cfg.offline_spool_dir,
             offline_webhook,
             notifications: None,
             polls: Arc::new(tokio::sync::Semaphore::new(limit)),
@@ -476,21 +521,25 @@ impl Server {
     pub(crate) fn start(mut self) -> (Router, tokio::task::JoinSet<()>) {
         let mut workers = tokio::task::JoinSet::new();
         if let Some(url) = self.offline_webhook.take() {
-            let client = self.client.clone();
-            let (tx, mut rx) = tokio::sync::mpsc::channel(256);
-            self.notifications = Some(tx);
+            let hook = Arc::new(ConnectivityHook {
+                url,
+                client: self.client.clone(),
+            });
+            let counters = Arc::new(crate::alert::AlertCounters::default());
+            let queue = crate::alert::AlertQueue::new(counters.clone());
+            self.notifications = Some(queue.clone());
+            let spool = self
+                .offline_spool_dir
+                .take()
+                .map(|root| root.join("connectivity"));
             workers.spawn(async move {
-                while let Some(event) = rx.recv().await {
-                    if !client
-                        .post(url.clone())
-                        .json(&event)
-                        .send()
-                        .await
-                        .is_ok_and(|r| r.status().is_success())
-                    {
-                        eprintln!("Fleet connectivity notification failed");
-                    }
-                }
+                let (_stop, shutdown) = tokio::sync::watch::channel(false);
+                // One immediate attempt; disk retry and expiry use the Agent policy.
+                let cfg = crate::config::AlertCfg {
+                    retries: 0,
+                    ..Default::default()
+                };
+                crate::alert::run_dispatcher(queue, hook, cfg, counters, shutdown, spool).await;
             });
         }
         let fleet = Arc::new(self);
@@ -610,10 +659,27 @@ impl Server {
     fn record(&self, name: &str, r: &mut Reading, previous: Health) {
         let at = SystemTime::now();
         let current = r.health();
-        if current.error.is_some()!=previous.error.is_some()
-            && let Some(tx)=&self.notifications
-            && tx.try_send(serde_json::json!({"node":name,"event":if current.error.is_some(){"offline"}else{"recovered"},"at":at,"error":current.error})).is_err(){
-            eprintln!("Fleet notification queue full");
+        if current.error.is_some() != previous.error.is_some()
+            && let Some(queue) = &self.notifications
+        {
+            use crate::model::alert::{AlertEvent, Category, Severity};
+            let offline = current.error.is_some();
+            queue.push(AlertEvent {
+                incident: AlertEvent::incident_key(name, "connectivity"),
+                target: name.into(),
+                check: "connectivity".into(),
+                first_seen: at,
+                last_seen: at,
+                occurrences: 1,
+                category: if offline {
+                    Category::Alert
+                } else {
+                    Category::Resolve
+                },
+                severity: Severity::Critical,
+                reason: if offline { "offline" } else { "recovered" }.into(),
+                observed: current.error.map(str::to_owned),
+            });
         }
         let (unexpected_exits, spawn_failures) =
             r.observed
@@ -1095,6 +1161,8 @@ mod tests {
             "interval_secs=0",
             "max_concurrent_polls=0",
             "max_concurrent_polls=257",
+            "offline_spool_dir='relative'",
+            "offline_spool_dir='/tmp'",
             "node=[]",
             "[[nodes]]\nname='a'\nurl='http://example.org'",
             "[[nodes]]\nname='a'\nurl='https://example.org'",
@@ -1220,11 +1288,101 @@ mod tests {
         worker.abort();
     }
 
-    #[test]
-    fn connectivity_alerts_fire_only_on_edges() {
-        let mut server = Server::from_toml("").unwrap();
+    #[tokio::test]
+    async fn offline_alert_replays_after_a_failed_delivery_and_server_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "sw-offline-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        server.notifications = Some(tx);
+        let app = Router::new().route(
+            "/notify",
+            post(async move |Json(value): Json<serde_json::Value>| {
+                let offline = value["node"] == "dead";
+                tx.send(value).await.unwrap();
+                if offline {
+                    StatusCode::BAD_GATEWAY
+                } else {
+                    StatusCode::OK
+                }
+            }),
+        );
+        let hook = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let config = format!(
+            "offline_webhook_env='CARGO_PKG_REPOSITORY'\noffline_spool_dir={}\n",
+            toml::Value::String(dir.to_string_lossy().into_owned())
+        );
+        let mut first = Server::from_toml(&format!(
+            "{config}[[nodes]]\nname='dead'\nurl='http://{address}'"
+        ))
+        .unwrap();
+        first.offline_webhook = Some(format!("http://{address}/notify").parse().unwrap());
+        let (_app, mut workers) = first.start();
+        let event = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event["event"], "offline");
+        let file = dir
+            .join("connectivity")
+            .join(crate::alert::spool::SPOOL_FILE);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !std::fs::read_to_string(&file).is_ok_and(|s| s.ends_with('\n')) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        workers.shutdown().await;
+        hook.abort();
+        let success = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (tx, mut received) = tokio::sync::mpsc::channel(1);
+        let mut second = Server::from_toml(&config).unwrap();
+        second.offline_webhook = Some(
+            format!("http://{}/notify", success.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+        );
+        tokio::spawn(async move {
+            let app = Router::new().route(
+                "/notify",
+                post(async move |Json(v): Json<serde_json::Value>| {
+                    tx.send(v).await.unwrap();
+                    StatusCode::NO_CONTENT
+                }),
+            );
+            axum::serve(success, app).await.unwrap();
+        });
+        let (_app, mut workers) = second.start();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), received.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            event
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while file.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await
+            }
+        })
+        .await
+        .unwrap();
+        workers.shutdown().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn connectivity_alerts_fire_only_on_edges() {
+        let mut server = Server::from_toml("").unwrap();
+        let queue = crate::alert::AlertQueue::new(Default::default());
+        server.notifications = Some(queue.clone());
         let mut r = Reading {
             pushed: Some(MetricsReport::default()),
             ..Default::default()
@@ -1241,9 +1399,14 @@ mod tests {
             r.error = error;
             server.record("node", &mut r, old);
         }
-        assert_eq!(rx.try_recv().unwrap()["event"], "offline");
-        assert_eq!(rx.try_recv().unwrap()["event"], "recovered");
-        assert!(rx.try_recv().is_err());
+        assert_eq!(queue.len(), 2);
+        let (_stop, rx) = tokio::sync::watch::channel(true);
+        assert_eq!(
+            queue.clone().pop(rx.clone()).await.unwrap().reason,
+            "offline"
+        );
+        assert_eq!(queue.clone().pop(rx).await.unwrap().reason, "recovered");
+        assert!(queue.is_empty());
         assert!(r.refresh_ms.is_some());
     }
 

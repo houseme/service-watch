@@ -58,8 +58,8 @@ Agent 在执行跟踪命令前同步记录意图，结果确认后再发布终�
 ## 值班诊断
 
 - 单机页和指标显示 `alerts_queued`、`alerts_dropped`、`spool_pending`、`spool_oldest_age_secs`、`spool_expired_total`、`spool_write_failures_total` 和 `spool_unavailable`。按 incident、目标、检查项与时间查重试和解除。渠道接收不能证明有人确认。磁盘确认失败时计数可能滞后，接收端要能处理重复。
-- 节点列表和详情的 `diagnostics` 区分 `queue_ms`、`request_ms`、`since_success_ms`、`refresh_ms` 和上报时的 `sample_age_ms`。推送节点没有拉取耗时。可选的 Server 顶层 `offline_webhook_env` 指向存放 HTTPS 或本机回环 HTTP 地址的环境变量。仅在离线、恢复边沿发送一次 JSON，字段为 node、event、at、error。队列上限 256，投递失败记日志，仍需独立监测 Server 本身。
-- 无分组限制的管理员可查询 `GET /v1/diagnostics`。数据库关闭时 archive 为空。查看队列深度、入队丢弃、写入未确认样本数、读取失败与最后成功时间。超时可能发生在数据库已提交之后，不能据此推断精确丢样数。
+- 节点列表和详情的 `diagnostics` 区分 `queue_ms`、`request_ms`、`since_success_ms`、`refresh_ms` 和上报时的 `sample_age_ms`。推送节点没有拉取耗时。可选的 Server 顶层 `offline_webhook_env` 指向存放 HTTPS 或本机回环 HTTP 地址的环境变量。只在离线、恢复边沿生成事件，字段为 node、event、at、error、incident。内存队列上限 256，满时丢最旧项并计数。默认投递一次。为每个目的地配置独立的绝对路径 `offline_spool_dir` 后，失败事件写入其 `connectivity/pending.jsonl`，启动时及每 60 秒重试一批，7 天过期。接收端按节点、事件和时间去重，延迟通知应按原始时间排序。变更接收端前处理积压并切换目录。重试只覆盖已落盘的失败事件，Server 本身仍需独立探活。
+- 无分组限制的管理员可查询 `GET /v1/diagnostics`。notifications 展示连接通知的排队、失败、过期、丢弃和写盘异常计数。数据库关闭时 archive 为空。查看队列深度、入队丢弃、写入未确认样本数、读取失败与最后成功时间。超时可能发生在数据库已提交之后，不能据此推断精确丢样数。
 - 在 Web 的「操作核对」查看最近批次。普通操作员只能查看自己的授权批次，管理员仍受分组约束。查询 `GET /v1/actions/recent` 最多读取审计尾部 4 MiB、返回 64 批。遇到截断请查完整文件。操作返回头 `X-Batch-Id` 与审计的 batch_id 一致。`POST /v1/actions/{id}/review` 仅查询 Agent 回执并追加核对记录，不会再次派发动作。派发前即将节点操作编号写入批次意图，缺结果行时仍可按该编号查询。旧 Agent 无回执时人工核实。before 和 after 是 Server 最近的观测快照，evidence 才是 Agent 命令执行证据。
 
 ## 节点身份、保留和交接
@@ -77,7 +77,7 @@ monitor-server --config ./restored/server.toml --usage-group east --usage-month 
 monitor-server --config ./restored/server.toml prune --group east --before 1735689600
 ```
 
-- `backup` 按一致的数据库快照分页导出样本。清单记录格式、行数、时间和三个文件的 SHA-256。文件校验只验证完整性，请另外核对备份来源。没有配置数据库时还原省略 `--postgres-env`。配置指向的审计文件需存在且可读。
+- `backup` 按一致的数据库快照分页导出样本。清单记录格式、行数、时间和各文件的 SHA-256。启用连接通知重投时一并保存待投递文件，恢复到新目录内的 `retries` 子目录。文件校验只验证完整性，请另外核对备份来源。没有配置数据库时还原省略 `--postgres-env`。配置指向的审计文件需存在且可读。
 - `restore` 将审计路径改为新目录下的文件。目标数据库由指定的环境变量提供，必须为空且连接回环地址。还原保留原始 ID 和归档时间，校验后提交事务。恢复命令不会启动服务。还原失败时保留现场，核实数据库是否已提交，重新选择空目录。启用前重新配置凭据并检查清单、旧授权、升级适配器和外部通知地址。
 - `prune` 缺省只统计指定组在截止时刻之前的记录。核对授权、保留要求、备份和预览后，显式加 `--apply` 才执行删除。按原参数再次预览核对剩余数量。无归属记录单独处理。
 - 本机 journal 和告警队列不在 Server 备份内。分别为每台 Agent 停写并备份配置和整个数据目录。保留恢复所需的两代文件，失败通知按 7 天规则清理。为审计单独制定离线归档和销毁期，转储按实例和磁盘余量限制，处理完毕按授权销毁。

@@ -7,6 +7,7 @@ max_concurrent_polls = 32
 # enroll_from_env = true
 # postgres_env = "SW_DATABASE"
 # offline_webhook_env = "SW_OFFLINE_URL"  # HTTPS or loopback HTTP, offline/recovered edges
+# offline_spool_dir = "/var/lib/monitor-server/retries" # opt in to persistent retries, separate per destination
 # audit_path = "/var/lib/monitor-server/actions.jsonl"
 # [[users]]
 # name = "observer"

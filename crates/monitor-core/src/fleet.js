@@ -1063,6 +1063,11 @@ async function loadReport(group) {
     if(session?.role==='admin' && !session.groups && group==='*'){
       const diag=await api('diagnostics').catch(()=>null);
       if(request!==reportRequest || !$('#report').open)return;
+      const notifications=diag?.notifications;
+      if(notifications) $('#reportBody').append(el('h3','节点连接通知'),
+        pair('已接收 / 投递失败',notifications.sent+' / '+notifications.failed),
+        pair('队列 / 磁盘重投',notifications.queued+' / '+(notifications.unavailable?'待核查':notifications.pending)),
+        pair('丢弃 / 过期 / 写盘失败',notifications.dropped+' / '+notifications.expired+' / '+notifications.write_errors));
       const a=diag?.archive;
       if(a)$('#reportBody').append(el('h3','归档状态 · 本次运行'),pair('队列深度 / 丢弃',a.queue_depth+' / '+a.dropped),
         pair('写入未确认 / 读取失败',a.unconfirmed+' / '+a.read_failures),pair('最近成功归档',date(a.last_success)));
