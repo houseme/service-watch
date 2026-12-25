@@ -556,6 +556,8 @@ impl Server {
             .route("/v1/nodes/{name}/history", get(history))
             .route("/v1/events", get(events))
             .route("/v1/actions", post(operations::batch))
+            .route("/v1/actions/recent", get(operations::recent))
+            .route("/v1/actions/{id}/review", post(operations::review))
             .route("/v1/versions", get(operations::versions))
             .layer(axum::middleware::from_fn_with_state(
                 fleet.clone(),

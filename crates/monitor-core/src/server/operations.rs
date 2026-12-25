@@ -233,11 +233,20 @@ pub(super) struct Batch {
 
 async fn audit(path: PathBuf, record: serde_json::Value) -> Result<(), StatusCode> {
     tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        use std::io::Write;
+        use std::io::{Read, Seek, SeekFrom, Write};
         let mut file = std::fs::OpenOptions::new()
             .append(true)
+            .read(true)
             .create(true)
             .open(path)?;
+        if file.metadata()?.len() != 0 {
+            file.seek(SeekFrom::End(-1))?;
+            let mut last = [0];
+            file.read_exact(&mut last)?;
+            if last[0] != b'\n' {
+                file.write_all(b"\n")?;
+            }
+        }
         let mut line = serde_json::to_vec(&record)?;
         line.push(b'\n');
         file.write_all(&line)?;
@@ -251,11 +260,195 @@ async fn audit(path: PathBuf, record: serde_json::Value) -> Result<(), StatusCod
 fn stable(s: &str) -> bool {
     semver::Version::parse(s).is_ok_and(|v| v.pre.is_empty() && v.build.is_empty())
 }
+fn observed(source: &Source) -> serde_json::Value {
+    let reading = source.reading.lock().unwrap();
+    serde_json::json!({"last_success":reading.last_success,"state":reading.state(),"ready":reading.health().ready,
+        "version":reading.data.as_ref().and_then(|d|d.agent_version.as_ref())})
+}
+
+#[derive(Serialize)]
+pub(super) struct BatchReview {
+    batch_id: String,
+    actor: String,
+    intent: Batch,
+    results: BTreeMap<String, serde_json::Value>,
+}
+
+// The audit file is the restart-safe source. Never infer success from a missing
+// line. Scope checks cover both the original inventory and its current mapping.
+async fn read_batches(
+    fleet: &Server,
+    actor: &Actor,
+) -> Result<(bool, Vec<BatchReview>), StatusCode> {
+    use std::io::{Read, Seek, SeekFrom};
+    if actor.role == Role::Viewer {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let path = fleet.access.audit.clone().ok_or(StatusCode::FORBIDDEN)?;
+    let (mut truncated, bytes) = tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+        let mut f = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((false, vec![])),
+            Err(e) => return Err(e),
+        };
+        let end = f.metadata()?.len();
+        let start = end.saturating_sub(4 * 1024 * 1024);
+        f.seek(SeekFrom::Start(start))?;
+        let mut data = Vec::new();
+        f.take(end - start).read_to_end(&mut data)?;
+        Ok((start > 0, data))
+    })
+    .await
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut batches = VecDeque::<BatchReview>::new();
+    for line in bytes.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(line) else {
+            truncated = true;
+            continue;
+        };
+        let Some(id) = v["batch_id"].as_str() else {
+            continue;
+        };
+        if let Some(intent) = v.get("intent") {
+            let Ok(intent) = serde_json::from_value::<Batch>(intent.clone()) else {
+                truncated = true;
+                continue;
+            };
+            let owner = v["actor"].as_str().unwrap_or_default();
+            if (actor.role != Role::Admin && actor.name.as_deref() != Some(owner))
+                || !intent.nodes.iter().all(|name| {
+                    fleet.sources.get(name).is_some_and(|s| {
+                        s.managed
+                            && actor.allows(s)
+                            && v["inventory"][name] == serde_json::json!([s.group, s.identity])
+                    })
+                })
+            {
+                continue;
+            }
+            if batches.len() >= 64 {
+                truncated = true;
+                batches.pop_front();
+            }
+            let results = intent
+                .nodes
+                .iter()
+                .map(|n| (n.clone(), serde_json::json!({"result":"unknown"})))
+                .collect();
+            batches.push_back(BatchReview {
+                batch_id: id.into(),
+                actor: owner.into(),
+                intent,
+                results,
+            });
+        } else if let Some(node) = v["node"].as_str()
+            && let Some(result) = batches
+                .iter_mut()
+                .rev()
+                .find(|b| b.batch_id == id)
+                .and_then(|b| b.results.get_mut(node))
+        {
+            *result = v;
+        }
+    }
+    Ok((truncated, batches.into_iter().rev().collect()))
+}
+
+pub(super) async fn recent(
+    State(fleet): State<Fleet>,
+    Extension(actor): Extension<Actor>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let (truncated, batches) = read_batches(&fleet, &actor).await?;
+    Ok(Json(
+        serde_json::json!({"truncated":truncated,"batches":batches}),
+    ))
+}
+
+pub(super) async fn review(
+    State(fleet): State<Fleet>,
+    Extension(actor): Extension<Actor>,
+    Path(id): Path<String>,
+) -> Result<Json<BatchReview>, StatusCode> {
+    let _permit = fleet
+        .access
+        .busy
+        .try_lock()
+        .map_err(|_| StatusCode::CONFLICT)?;
+    let mut batch = read_batches(&fleet, &actor)
+        .await?
+        .1
+        .into_iter()
+        .find(|b| b.batch_id == id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    for (name, result) in &mut batch.results {
+        if !matches!(
+            result["result"].as_str(),
+            Some("running" | "queued" | "unknown")
+        ) {
+            continue;
+        }
+        let Some(op) = result["operation_id"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        if !valid(&op) {
+            continue;
+        }
+        let source = &fleet.sources[name];
+        let mut url = source.url.clone().ok_or(StatusCode::FORBIDDEN)?;
+        url.set_path(&format!("/v1/operations/{op}"));
+        let response = fleet
+            .client
+            .get(url)
+            .bearer_auth(source.token.as_ref().ok_or(StatusCode::FORBIDDEN)?)
+            .send()
+            .await;
+        let receipt = match response {
+            Ok(r) if r.status().is_success() && r.content_length().is_some_and(|n| n <= 16384) => {
+                r.json::<serde_json::Value>().await.ok()
+            }
+            _ => None,
+        };
+        let mut status = "unknown";
+        let action = match batch.intent.action {
+            Action::Check => "check",
+            Action::Reset => "reset",
+            Action::Restart => "restart",
+            Action::Deploy => "reload",
+            Action::Upgrade => continue,
+        };
+        if let Some(r) = receipt.filter(|r| {
+            r["id"] == op
+                && r["action"] == action
+                && r["target"].as_str() == batch.intent.target.as_deref()
+        }) {
+            status = match r["state"].as_str() {
+                Some("completed") => "completed",
+                Some("rejected") => "rejected",
+                Some("failed") => "failed",
+                Some("running" | "queued") => "running",
+                _ => "unknown",
+            };
+            result["evidence"] = serde_json::json!({"before":r["before"],"after":r["after"],"checks_ok":r["checks_ok"]});
+        }
+        result["result"] = serde_json::json!(status);
+        result["reviewed_by"] = serde_json::json!(actor.name);
+        result["reviewed_at"] = serde_json::json!(SystemTime::now());
+        result["after"] = observed(source);
+        audit(
+            fleet.access.audit.clone().ok_or(StatusCode::FORBIDDEN)?,
+            result.clone(),
+        )
+        .await?;
+    }
+    Ok(Json(batch))
+}
+
 pub(super) async fn batch(
     State(fleet): State<Fleet>,
     Extension(actor): Extension<Actor>,
     Json(batch): Json<Batch>,
-) -> Result<Json<BTreeMap<String, String>>, StatusCode> {
+) -> Result<([(&'static str, String); 1], Json<BTreeMap<String, String>>), StatusCode> {
     let policy = &fleet.access;
     if actor.role == Role::Viewer {
         return Err(StatusCode::FORBIDDEN);
@@ -319,7 +512,7 @@ async fn execute_batch(
     actor: Actor,
     mut batch: Batch,
     audit_path: PathBuf,
-) -> Result<Json<BTreeMap<String, String>>, StatusCode> {
+) -> Result<([(&'static str, String); 1], Json<BTreeMap<String, String>>), StatusCode> {
     let policy = &fleet.access;
     let _permit = policy.busy.try_lock().map_err(|_| StatusCode::CONFLICT)?;
     // Resolve once per batch. A later release must not split the fleet.
@@ -346,14 +539,32 @@ async fn execute_batch(
         batch.version = Some(version);
     }
     let started = SystemTime::now();
+    let batch_id = format!(
+        "{:x}-{:x}",
+        started
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        std::process::id()
+    );
+    let inventory = batch
+        .nodes
+        .iter()
+        .map(|n| {
+            let s = &fleet.sources[n];
+            (n.clone(), serde_json::json!([s.group, s.identity]))
+        })
+        .collect::<BTreeMap<_, _>>();
     audit(
         audit_path.clone(),
-        serde_json::json!({"at":started,"actor":actor.name,"intent":batch}),
+        serde_json::json!({"at":started,"batch_id":batch_id,"actor":actor.name,"intent":batch,"inventory":inventory}),
     )
     .await?;
     let mut results = BTreeMap::new();
     for name in &batch.nodes {
         let source = &fleet.sources[name];
+        let before = observed(source);
+        let mut operation_id = None;
         let result = if batch.action == Action::Upgrade {
             let version = batch.version.as_ref().unwrap();
             upgrade(
@@ -380,28 +591,38 @@ async fn execute_batch(
             let mut req = fleet
                 .client
                 .post(url)
+                .header("x-track-operation", "true")
                 .bearer_auth(source.token.as_ref().unwrap());
             if let Some(version) = &batch.version {
                 req = req.json(&serde_json::json!({"path":policy.configs[version]}));
             }
             match req.send().await {
-                Ok(r) if r.status() == StatusCode::ACCEPTED => "queued".into(),
+                Ok(r) if r.status() == StatusCode::ACCEPTED => {
+                    operation_id = r
+                        .headers()
+                        .get("x-operation-id")
+                        .and_then(|v| v.to_str().ok())
+                        .filter(|s| valid(s))
+                        .map(str::to_owned);
+                    "queued".into()
+                }
                 Ok(r) => format!("http_{}", r.status().as_u16()),
                 Err(_) => "unknown".into(),
             }
         };
-        audit(audit_path.clone(),serde_json::json!({"at":SystemTime::now(),"started":started,"actor":actor.name,"node":name,"result":result})).await?;
+        audit(audit_path.clone(),serde_json::json!({"at":SystemTime::now(),"started":started,"batch_id":batch_id,"actor":actor.name,"node":name,"result":result,"before":before,"after":observed(source),"operation_id":operation_id})).await?;
         let stop =
             batch.action == Action::Upgrade && result != "verified" && result != "already_current";
         results.insert(name.clone(), result);
         if stop {
             for pending in &batch.nodes[results.len()..] {
+                audit(audit_path.clone(),serde_json::json!({"at":SystemTime::now(),"batch_id":batch_id,"actor":actor.name,"node":pending,"result":"not_attempted"})).await?;
                 results.insert(pending.clone(), "not_attempted".into());
             }
             break;
         }
     }
-    Ok(Json(results))
+    Ok(([("x-batch-id", batch_id)], Json(results)))
 }
 
 async fn upgrade(
@@ -524,7 +745,7 @@ mod tests {
             version: Some("latest".into()),
             target: None,
         };
-        let Json(results) = batch(
+        let (_, Json(results)) = batch(
             State(Arc::new(server)),
             Extension(Actor {
                 name: Some("owner".into()),
@@ -728,6 +949,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn incomplete_results_and_reassignment_never_replay_or_cross_scope() {
+        let path = std::env::temp_dir().join(format!(
+            "sw-audit-interrupt-{}-{:?}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = "[[nodes]]\nname='one'\ngroup='east'\nurl='http://127.0.0.1'";
+        let mut server = Server::from_toml(cfg).unwrap();
+        let mut admin = Actor::local_viewer();
+        admin.role = Role::Admin;
+        server.access.audit = Some(path.clone());
+        server.sources.get_mut("one").unwrap().managed = true;
+        audit(path.clone(),serde_json::json!({"actor":"alice","batch_id":"test","intent":{"nodes":["one"],"action":"restart","target":"web"},"inventory":{"one":["east",null]}})).await.unwrap();
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"{\"node\":")
+            .unwrap();
+        let (truncated, rows) = read_batches(&server, &admin).await.unwrap();
+        assert!(truncated);
+        assert_eq!(rows[0].results["one"]["result"], "unknown");
+        assert!(read_batches(&server, &Actor::local_viewer()).await.is_err());
+        audit(
+            path.clone(),
+            serde_json::json!({"node":"one","batch_id":"test","result":"queued"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_batches(&server, &admin).await.unwrap().1[0].results["one"]["result"],
+            "queued"
+        );
+        server.sources.get_mut("one").unwrap().group = "west".into();
+        assert!(read_batches(&server, &admin).await.unwrap().1.is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
     async fn authenticated_actions_are_scoped_audited_and_forwarded() {
         let agent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = agent.local_addr().unwrap();
@@ -739,11 +1003,13 @@ mod tests {
                             headers: axum::http::HeaderMap,
                             body: String| {
                     assert_eq!(headers["authorization"], "Bearer node-key");
+                    assert_eq!(headers["x-track-operation"], "true");
                     tx.send((path, body)).await.unwrap();
-                    StatusCode::ACCEPTED
+                    (StatusCode::ACCEPTED, [("x-operation-id", "abc-1")])
                 },
             ),
         );
+        let app=app.route("/v1/operations/abc-1",get(async || Json(serde_json::json!({"id":"abc-1","action":"check","target":"web","state":"completed","checks_ok":false}))));
         tokio::spawn(async move { axum::serve(agent, app).await.unwrap() });
         let mut server =
             Server::from_toml(&format!("[[nodes]]\nname='one'\nurl='http://{addr}'")).unwrap();
@@ -841,6 +1107,30 @@ mod tests {
         assert!(rx.try_recv().is_err());
         let log = std::fs::read_to_string(&path).unwrap();
         assert_eq!(log.lines().count(), 4);
+        let view = client
+            .get(format!("{url}/recent"))
+            .bearer_auth("operator-key")
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        let batches = view["batches"].as_array().unwrap();
+        assert_eq!(batches.len(), 1);
+        let id = batches[0]["batch_id"].as_str().unwrap();
+        let receipt = client
+            .post(format!("{url}/{id}/review"))
+            .bearer_auth("operator-key")
+            .send()
+            .await
+            .unwrap()
+            .json::<serde_json::Value>()
+            .await
+            .unwrap();
+        assert_eq!(receipt["results"]["one"]["result"], "completed");
+        assert_eq!(receipt["results"]["one"]["evidence"]["checks_ok"], false);
+        assert!(rx.try_recv().is_err());
         assert!(!log.contains("-key"));
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
