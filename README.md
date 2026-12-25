@@ -62,6 +62,8 @@ HTTP and TCP checks alert by default. Set `recover_service = "my-app"` explicitl
 
 Open the [local status page](http://127.0.0.1:9170/) in a browser. A Fatal target requires handling the fault first and then a `reset`. `restart`, `check` and `reset` returning 202 means the command was queued; verify the outcome via `status` and the journal.
 
+Use `monitorctl restart my-app --wait 60` to wait for a replacement instance. Inspect the returned operation ID with `monitorctl operation ID`. An unknown result requires a status check before any retry. See [operations and offline recovery](docs/OPERATIONS.md).
+
 Manual restarts wait for termination and start the replacement as soon as dependencies allow.
 Manual and cascading stops do not charge the automatic restart budget. A failed start still counts.
 Enable `immediate_restart = true` under `[service.restart]` for a first automatic retry without backoff.

@@ -5,6 +5,17 @@ Format based on [Keep a Changelog](https://keepachangelog.com/); versioning: 0.x
 
 ## [Unreleased]
 
+### 恢复、操作核对与归档
+
+- journal 轮转携带有效状态检查点。新旧 Agent 的状态格式和配置均须通过升级预检。旧版未声明格式时先手动迁移。
+- HTTP/TCP 用 `recover_service` 显式启用恢复。进程检查存在多个名称候选时拒绝加载，请按预览改为 `service:名称` 或 `watch:名称`。检查名称相同不会自动启用恢复。
+- 增加命令回执、CLI 等待、告警积压指标、Server 离线通知、轮询与归档诊断、批次核对、按组保留及离线备份还原。迁移和命令见[操作指南](docs/OPERATIONS.md)。
+- Rust 调用方使用结构体字面量时需补充 `CheckCfg.recover_service`、`ControlShared.operations` 和新增的指标字段。处理 `ControlCommand` 时覆盖进程内的 `Tracked` 变体。旧 HTTP 调用方不请求回执时仍获得原有入队响应。
+
+- 看板新增可直接访问和收藏的 `/nodes/{name}` 只读详情页，沿用 Server 令牌和分组权限。节点列表行末的箭头保留侧栏预览。
+
+- Web 首页新增节点资源速览，Agent 与 Server 趋势支持同一时刻联动、双向吞吐对照、负载曲线、均值和峰值。
+
 - Windows 新增 Private Bytes 独立进程告警、按实例的 ProcDump 全量转储和 04:30 回收任务脚本。
 
 - 服务与只监控进程新增 RSS 峰值、窗口变化和可选高位取证。Windows 启动器与直接子进程分开记录。

@@ -48,13 +48,13 @@ try {
             Copy-Item -LiteralPath (Join-Path $Bin $exe) $dir
             switch ($member) {
                 'monitor-agent' {
-                    Copy-Item config/config.example.toml,config/agent.observe.toml,docs/DIAGNOSTICS.md $dir
+                    Copy-Item config/config.example.toml,config/agent.observe.toml,docs/DIAGNOSTICS.md,docs/OPERATIONS.md $dir
                     if ($windows) {
                         Copy-Item docs/deploy/windows/install-service.ps1,docs/deploy/windows/private-memory-guard.ps1,docs/deploy/windows/service-dumps.ps1,config/windows.server.example.toml $dir
                     }
                 }
                 'monitor-server' {
-                    Copy-Item config/server.example.toml,docs/FLEET.md,docs/PILOT.md $dir
+                    Copy-Item config/server.example.toml,docs/FLEET.md,docs/PILOT.md,docs/OPERATIONS.md $dir
                     if ($component -eq 'monitor-server') { Copy-Item docs/DIAGNOSTICS.md $dir }
                 }
                 'monitor-updater' { Copy-Item config/updater.example.toml,docs/UPDATER.md $dir }

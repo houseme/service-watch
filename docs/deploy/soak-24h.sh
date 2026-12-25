@@ -7,13 +7,15 @@
 #   1) 生命周期 CPU 均值 < 2%(单核)
 #   2) RSS 稳态增长 (第 2 小时起 → 结束)< 20MB(排除启动分配)
 #   3) /ready 失败采样 = 0
-#   4) 退出码 = 0(SIGTERM 优雅)
+#   4) 退出码为 0 或信号停机的 130
 # 用法：docs/deploy/soak-24h.sh [秒数，默认 86400]
 
 set -uo pipefail
 
 BIN_SRC="${BIN_SRC:-./target/release/monitor-agent}"
 SECONDS_TOTAL="${1:-86400}"
+[[ "$SECONDS_TOTAL" =~ ^[1-9][0-9]{0,7}$ ]] || { echo "Invalid duration" >&2; exit 2; }
+export LC_ALL=C
 PORT=19199
 # 教训 (第一次长跑被 /var/tmp 系统清理器抹掉):默认必须用持久目录
 ROOT="${SOAK_DIR:-$HOME/.local/state/sw-soak-24h}"
@@ -51,7 +53,7 @@ timeout = "2s"
 [[service]]
 name = "sleeper"
 command = "/bin/sleep"
-args = ["172800"]
+args = ["$(( SECONDS_TOTAL + 120 ))"]
 [service.restart]
 startup_grace = "2s"
 min_uptime = "2s"
@@ -67,7 +69,7 @@ AGENT=$!
 # 等 ready
 READY_AT=""
 for _ in $(seq 1 100); do
-  if curl -sf "http://127.0.0.1:$PORT/ready" >/dev/null 2>&1; then
+  if curl -sf --max-time 3 "http://127.0.0.1:$PORT/ready" >/dev/null 2>&1; then
     READY_AT=$(date +%s); break
   fi
   sleep 0.2
@@ -78,13 +80,16 @@ echo "ready at epoch $READY_AT" >> "$LOG"
 END=$(( $(date +%s) + SECONDS_TOTAL ))
 N=0
 READY_FAILS=0
+MISSING=0
 while (( $(date +%s) < END )); do
   N=$((N + 1))
   CPU=$(ps -o %cpu= -p "$AGENT" 2>/dev/null | tr -d ' ' || echo "-")
   RSS=$(ps -o rss= -p "$AGENT" 2>/dev/null | tr -d ' ' || echo "-")
-  if curl -sf "http://127.0.0.1:$PORT/ready" >/dev/null 2>&1; then RF=0; else RF=1; READY_FAILS=$((READY_FAILS+1)); fi
+  if curl -sf --max-time 3 "http://127.0.0.1:$PORT/ready" >/dev/null 2>&1; then RF=0; else RF=1; READY_FAILS=$((READY_FAILS+1)); fi
+  if [[ ! "$CPU" =~ ^[0-9]+([.][0-9]+)?$ || ! "$RSS" =~ ^[1-9][0-9]*$ ]]; then MISSING=$((MISSING+1)); break; fi
   echo "$(date '+%F %T') sample=$N cpu=$CPU rss_kb=$RSS ready_ok=$RF" >> "$LOG"
-  sleep "$INTERVAL"
+  remaining=$((END - $(date +%s)))
+  if (( remaining>0 )); then sleep "$(( remaining < INTERVAL ? remaining : INTERVAL ))"; fi
 done
 
 kill -TERM "$AGENT" 2>/dev/null
@@ -98,13 +103,16 @@ echo "ready_failures: $READY_FAILS" >> "$LOG"
 # CPU:排除首个采样 (含启动尖峰) 后的生命周期均值
 AVG_CPU=$(grep -v "sample=1 " "$LOG" | awk -F'cpu=' '/sample=/{split($2,a," "); s+=a[1]; n++} END {if(n) printf "%.2f", s/n; else print "-"}')
 # RSS 稳态：第 120 采样 (约 2h) 之后
-RSS_BASE=$(awk -F'rss_kb=' '/sample=120/{split($2,a," "); print a[1]; exit}' "$LOG")
+RSS_BASE=$(awk -F'rss_kb=' '/sample=120 /{split($2,a," "); print a[1]; exit}' "$LOG")
 RSS_LAST=$(awk -F'rss_kb=' '/sample=/{split($2,a," "); v=a[1]} END {print v}' "$LOG")
 GROWTH=$(( ${RSS_LAST:-0} - ${RSS_BASE:-0} ))
 
 VERDICT_LINE=0
 awk -v c="$AVG_CPU" 'BEGIN { exit !(c != "-" && c < 2.0) }' || { echo "FAIL: avg cpu $AVG_CPU >= 2%" >> "$VERDICT"; VERDICT_LINE=1; }
-(( ${RSS_BASE:-0} > 0 )) || { echo "SKIP: 样本不足 120,RSS 判定跳过 (短跑？)" >> "$VERDICT"; }
+if (( SECONDS_TOTAL < 86400 || N <= 120 || MISSING > 0 || ${RSS_BASE:-0} <= 0 )); then
+  echo "INCOMPLETE: full 24h run with valid CPU and RSS samples required" >> "$VERDICT"
+  VERDICT_LINE=1
+fi
 (( GROWTH < 20480 )) || { echo "FAIL: rss growth ${GROWTH}KB >= 20MB" >> "$VERDICT"; VERDICT_LINE=1; }
 (( READY_FAILS == 0 )) || { echo "FAIL: ready failures $READY_FAILS" >> "$VERDICT"; VERDICT_LINE=1; }
 (( EXIT_CODE == 0 || EXIT_CODE == 130 )) || { echo "FAIL: exit code $EXIT_CODE" >> "$VERDICT"; VERDICT_LINE=1; }
