@@ -7,6 +7,10 @@ Format based on [Keep a Changelog](https://keepachangelog.com/); versioning: 0.x
 
 ### 恢复、操作核对与归档
 
+- 修复系统 CA 缺失导致本地 HTTP 客户端初始化失败时，健康检查可能误重启受监管服务的问题。此类失败计入跳过次数，30 秒后重试初始化。
+- 恢复协议升级为 `service-watch-jsonl-checkpoint-2`。轮转记录校验前一代日志，必须成对备份恢复。跟踪命令回执支持跨重启查询，批次派发前记录编号，可通过 `Idempotency-Key` 拒绝重复提交。
+- Fleet 可选配置 `offline_spool_dir`，失败通知可重启重投。离线备份还原支持待投递文件，服务令牌撤销后仍可处理交接数据。月报新增 `days_without_samples`。
+
 - journal 轮转携带有效状态检查点。新旧 Agent 的状态格式和配置均须通过升级预检。旧版未声明格式时先手动迁移。
 - HTTP/TCP 用 `recover_service` 显式启用恢复。进程检查存在多个名称候选时拒绝加载，请按预览改为 `service:名称` 或 `watch:名称`。检查名称相同不会自动启用恢复。
 - 增加命令回执、CLI 等待、告警积压指标、Server 离线通知、轮询与归档诊断、批次核对、按组保留及离线备份还原。迁移和命令见[操作指南](docs/OPERATIONS.md)。
