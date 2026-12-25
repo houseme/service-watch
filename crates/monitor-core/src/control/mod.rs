@@ -789,6 +789,12 @@ fn merged_metrics(shared: &ControlShared) -> MetricsReport {
     report.alerts_sent = alerts.alerts_sent;
     report.alert_delivery_failures = alerts.alert_delivery_failures;
     report.alerts_dropped = alerts.alerts_dropped;
+    report.alerts_queued = alerts.alerts_queued;
+    report.spool_pending = alerts.spool_pending;
+    report.spool_oldest_age_secs = alerts.spool_oldest_age_secs;
+    report.spool_expired_total = alerts.spool_expired_total;
+    report.spool_write_failures_total = alerts.spool_write_failures_total;
+    report.spool_unavailable = alerts.spool_unavailable;
     // uptime: prefer the eval-side monotonic source (guards against wall-clock
     // jumps); fall back to the wall clock only while eval has not published
     // yet (startup instant). P3 (round 8): the old max() let the inflated
@@ -821,6 +827,42 @@ fn render_prometheus(m: &MetricsReport) -> String {
     // Single ordered table drives the exposition output (order + HELP text
     // stay byte-stable; recovery_* keeps its historical no-HELP form below).
     for (name, help, kind, val) in [
+        (
+            "alerts_queued",
+            "Notifications queued in memory",
+            "gauge",
+            m.alerts_queued,
+        ),
+        (
+            "spool_pending",
+            "Notifications awaiting disk retry",
+            "gauge",
+            m.spool_pending,
+        ),
+        (
+            "spool_oldest_age_secs",
+            "Oldest pending notification age",
+            "gauge",
+            m.spool_oldest_age_secs.unwrap_or_default(),
+        ),
+        (
+            "spool_expired_total",
+            "Expired notifications removed",
+            "counter",
+            m.spool_expired_total,
+        ),
+        (
+            "spool_write_failures_total",
+            "Failed spool updates",
+            "counter",
+            m.spool_write_failures_total,
+        ),
+        (
+            "spool_unavailable",
+            "Spool status incomplete",
+            "gauge",
+            m.spool_unavailable as u64,
+        ),
         (
             "alerts_sent",
             "Alert events dispatched successfully.",

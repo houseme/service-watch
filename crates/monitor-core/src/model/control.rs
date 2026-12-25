@@ -246,6 +246,12 @@ pub struct MetricsReport {
     pub alerts_sent: u64,
     pub alert_delivery_failures: u64,
     pub alerts_dropped: u64,
+    pub alerts_queued: u64,
+    pub spool_pending: u64,
+    pub spool_oldest_age_secs: Option<u64>,
+    pub spool_expired_total: u64,
+    pub spool_write_failures_total: u64,
+    pub spool_unavailable: bool,
     // ---- journal 持久化 ----
     pub journal_dropped: u64,
     pub journal_write_failures: u64,

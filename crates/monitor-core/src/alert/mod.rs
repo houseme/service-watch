@@ -82,11 +82,32 @@ pub struct AlertCounters {
     pub sent: AtomicU64,
     pub delivery_failures: AtomicU64,
     pub dropped: AtomicU64,
+    queued: AtomicU64,
+    spool: Mutex<SpoolStatus>,
+}
+
+#[derive(Debug, Default)]
+struct SpoolStatus {
+    pending: u64,
+    oldest: Option<std::time::SystemTime>,
+    expired: u64,
+    write_errors: u64,
+    unavailable: bool,
 }
 
 impl AlertCounters {
     pub fn to_metrics(&self) -> MetricsReport {
+        let s = self
+            .spool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         MetricsReport {
+            alerts_queued: self.queued.load(Ordering::Relaxed),
+            spool_pending: s.pending,
+            spool_oldest_age_secs: s.oldest.map(|t| t.elapsed().unwrap_or_default().as_secs()),
+            spool_expired_total: s.expired,
+            spool_write_failures_total: s.write_errors,
+            spool_unavailable: s.unavailable,
             alerts_sent: self.sent.load(Ordering::Relaxed),
             alert_delivery_failures: self.delivery_failures.load(Ordering::Relaxed),
             alerts_dropped: self.dropped.load(Ordering::Relaxed),
@@ -130,11 +151,14 @@ impl AlertQueue {
                 None
             };
             q.push_back(event);
+            self.counters
+                .queued
+                .store(q.len() as u64, Ordering::Relaxed);
             dropped
         };
         if let Some(event) = dropped {
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(target = %event.target, check = %event.check, "alert queue full: dropped oldest");
+            tracing::warn!(incident=event.incident, target = %event.target, check = %event.check, "alert queue full: dropped oldest");
         }
         self.notify.notify_one();
     }
@@ -172,7 +196,11 @@ impl AlertQueue {
                     .inner
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                q.pop_front()
+                let event = q.pop_front();
+                self.counters
+                    .queued
+                    .store(q.len() as u64, Ordering::Relaxed);
+                event
             };
             if let Some(ev) = maybe {
                 return Some(ev);
@@ -300,7 +328,16 @@ pub async fn run_dispatcher(
         // F12 at-least-once:重试耗尽 → spool 落盘，由周期重放/启动重放接力
         if !delivered && let Some(dir) = &spool_dir {
             let spooled = spool::append(dir, &event).await;
-            if !spooled {
+            let mut s = counters
+                .spool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if spooled {
+                s.pending += 1;
+                s.oldest = Some(s.oldest.map_or(event.last_seen, |t| t.min(event.last_seen)));
+            } else {
+                s.write_errors += 1;
+                s.unavailable = true;
                 tracing::error!(
                     incident = event.incident,
                     target = %event.target,
@@ -318,13 +355,24 @@ async fn replay_spool(
     cfg: &AlertCfg,
     counters: &AlertCounters,
 ) {
-    spool::replay_deliver(
+    let stats = spool::replay_deliver(
         directory,
         std::time::SystemTime::now(),
         spool::SPOOL_REQUEUE_BATCH,
         |event| async move { deliver(&event, notifier, cfg, counters).await },
     )
     .await;
+    let mut s = counters
+        .spool
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    s.unavailable = stats.read_error || stats.write_error || stats.corrupt_lines > 0;
+    s.write_errors += u64::from(stats.write_error);
+    if !stats.read_error && !stats.write_error {
+        s.pending = stats.pending as u64;
+        s.oldest = stats.oldest;
+        s.expired += stats.expired as u64;
+    }
 }
 
 /// 单笔投递 (含全部重试)。成功返回 true。
@@ -543,6 +591,8 @@ mod tests {
         // 重建 dispatcher 模拟 agent 重启，启动重放直接投递，成功后确认移除。
         shutdown_tx.send(true).ok();
         let _ = task.await;
+        assert_eq!(counters.to_metrics().spool_pending, 1);
+        assert!(counters.to_metrics().spool_oldest_age_secs.is_some());
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let task = tokio::spawn(run_dispatcher(
             queue.clone(),
@@ -563,6 +613,7 @@ mod tests {
         }
         assert_eq!(counters.sent.load(Ordering::Relaxed), 1);
         assert!(!dir.join(spool::SPOOL_FILE).exists(), "成功投递后确认移除");
+        assert_eq!(counters.to_metrics().spool_pending, 0);
         shutdown_tx.send(true).ok();
         let _ = task.await;
         let _ = std::fs::remove_dir_all(&dir);

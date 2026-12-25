@@ -112,6 +112,10 @@ pub async fn append(spool_dir: &Path, event: &AlertEvent) -> bool {
 /// 重放结果。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ReplayStats {
+    pub pending: usize,
+    pub oldest: Option<SystemTime>,
+    pub read_error: bool,
+    pub write_error: bool,
     /// 成功确认的事件数量 (兼容原回队 helper 的字段名)。
     pub requeued: usize,
     pub attempted: usize,
@@ -155,6 +159,7 @@ where
         Ok(guard) => guard,
         Err(e) => {
             tracing::warn!(source = %e, "spool: 获取目录许可失败");
+            stats.read_error = true;
             return stats;
         }
     };
@@ -164,6 +169,7 @@ where
             Ok(read) => read,
             Err(e) => {
                 tracing::warn!(source = %e, "spool: 读取任务失败");
+                stats.read_error = true;
                 return stats;
             }
         };
@@ -172,6 +178,7 @@ where
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return stats,
         Err(e) => {
             tracing::warn!(path = %path.display(), source = %e, "spool: 读取失败");
+            stats.read_error = true;
             return stats;
         }
     };
@@ -200,6 +207,7 @@ where
                     );
                     continue;
                 }
+                let created = ev.last_seen;
                 if max_events == 0 || stats.attempted < max_events {
                     stats.attempted += 1;
                     if deliver(ev).await {
@@ -207,10 +215,14 @@ where
                         continue;
                     }
                     stats.failed += 1;
+                    stats.pending += 1;
+                    stats.oldest = Some(stats.oldest.map_or(created, |t| t.min(created)));
                     retry.extend_from_slice(line);
                     retry.push(b'\n');
                     continue;
                 }
+                stats.pending += 1;
+                stats.oldest = Some(stats.oldest.map_or(created, |t| t.min(created)));
                 // 未尝试事件留在前面，失败项移到末尾避免永久坏 payload 饿死后续事件。
                 remain.extend_from_slice(line);
                 remain.push(b'\n');
@@ -240,6 +252,7 @@ where
     })
     .await;
     if !matches!(update, Ok(Ok(()))) {
+        stats.write_error = true;
         tracing::warn!(path = %path.display(), result = ?update, "spool: 确认文件更新失败，下轮可能重复投递");
     }
     stats

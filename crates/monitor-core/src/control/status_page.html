@@ -276,7 +276,9 @@
   <div class="grid">
     <div class="cell"><div class="label">已执行探测</div><div class="value" id="m-probe-executed">&mdash;</div></div>
     <div class="cell"><div class="label">跳过探测</div><div class="value" id="m-probe-skipped">&mdash;</div></div>
-    <div class="cell"><div class="label">已投递告警</div><div class="value" id="m-alerts-sent">&mdash;</div></div>
+    <div class="cell"><div class="label">渠道接收（非人工确认）</div><div class="value" id="m-alerts-sent">&mdash;</div></div>
+    <div class="cell"><div class="label">排队 / 磁盘待重投 / 最久等待</div><div class="value" id="m-pending">—</div></div>
+    <div class="cell"><div class="label">队列丢弃 / 过期 / 写盘失败</div><div class="value" id="m-loss">—</div></div>
     <div class="cell"><div class="label">告警投递失败</div><div class="value" id="m-alert-failures">&mdash;</div></div>
     <div class="cell"><div class="label">启动尝试（含首次）</div><div class="value" id="m-restarts">&mdash;</div></div>
     <div class="cell"><div class="label">当前采集降级</div><div class="value" id="m-degraded-now">&mdash;</div></div>
@@ -338,6 +340,8 @@
     el("node-ips").textContent = (m.node_ips || []).join(", ") || "—";
     el("m-probe-executed").textContent = String(num(m.probe_executed));
     el("m-probe-skipped").textContent = String(num(m.probe_skipped));
+    el("m-pending").textContent = [m.alerts_queued, m.spool_unavailable ? "待核查" : m.spool_pending, m.spool_oldest_age_secs == null ? "—" : m.spool_oldest_age_secs+"s"].join(" / ");
+    el("m-loss").textContent = [m.alerts_dropped,m.spool_expired_total,m.spool_write_failures_total].join(" / ");
     el("m-alerts-sent").textContent = String(num(m.alerts_sent));
     el("m-alert-failures").textContent = String(num(m.alert_delivery_failures));
     el("m-restarts").textContent = String(num(m.restarts_total));

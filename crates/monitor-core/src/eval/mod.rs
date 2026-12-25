@@ -1182,10 +1182,7 @@ impl Scheduler {
             degradations_current: snap.hardware.degradations.len() as u64,
             degradations_events: self.degradations_events,
             last_collect_at: Some(snap.hardware.timestamp),
-            alerts_sent: alert_counters.alerts_sent,
-            alert_delivery_failures: alert_counters.alert_delivery_failures,
-            alerts_dropped: alert_counters.alerts_dropped,
-            ..Default::default()
+            ..alert_counters
         };
 
         // 健康分布 (每个 check 计一次;绑定 target 的也计入)
