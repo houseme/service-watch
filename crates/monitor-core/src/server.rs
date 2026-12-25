@@ -374,7 +374,7 @@ impl Server {
             .no_proxy()
             .timeout(Duration::from_secs(5.min(interval - 1)))
             .build()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e|format!("cannot initialize Fleet HTTP client; check the system CA certificate bundle: {e}"))?;
         let access = operations::Access::new(
             cfg.users,
             cfg.audit_path,

@@ -342,6 +342,8 @@ struct Scheduler {
     tracker: IncidentTracker,
     #[cfg(feature = "probe-http")]
     http: Option<reqwest::Client>,
+    #[cfg(feature = "probe-http")]
+    http_retry_at: Option<Instant>,
     started_wall: SystemTime,
     /// 构建时刻 (单调;uptime 计算，不用墙钟)。
     started_mono: Instant,
@@ -605,6 +607,8 @@ impl Scheduler {
             tracker: IncidentTracker::new(cfg.alert.clone()),
             #[cfg(feature = "probe-http")]
             http: None,
+            #[cfg(feature = "probe-http")]
+            http_retry_at: None,
             started_wall: SystemTime::now(),
             started_mono: Instant::now(),
             memory: memory::Tracker::new(&cfg.collect),
@@ -3443,17 +3447,25 @@ impl Scheduler {
         earliest.saturating_duration_since(now)
     }
 
-    /// 惰性构建 http 客户端 (仅构建一次;失败则 http 探测按"client unavailable"诚实失败)。
+    /// 本地客户端不可用时暂停探测，不把客户端初始化故障计入业务失败。
     #[cfg(feature = "probe-http")]
     fn http_for_probe(&mut self) -> Option<reqwest::Client> {
         if self.http.is_none() {
+            if self
+                .http_retry_at
+                .is_some_and(|deadline| Instant::now() < deadline)
+            {
+                return None;
+            }
             match reqwest::Client::builder().build() {
                 Ok(c) => {
                     tracing::info!("http probe client initialized");
+                    self.http_retry_at = None;
                     self.http = Some(c);
                 }
                 Err(e) => {
-                    tracing::warn!(source = %e, "http probe client build failed");
+                    self.http_retry_at = Some(Instant::now() + Duration::from_secs(30));
+                    tracing::warn!(source = %e, "http probe client build failed; check system CA roots; HTTP probes suspended for 30s");
                 }
             }
         }
@@ -5979,6 +5991,46 @@ mod tests {
             )),
             "重定义必须写 Reset(reload) 清旧闩锁/预算，got {evs:?}"
         );
+    }
+
+    #[cfg(feature = "probe-http")]
+    #[tokio::test]
+    async fn missing_http_client_cannot_trigger_a_bound_restart() {
+        let cfg = Config::from_toml_str(
+            r#"
+        [[service]]
+        name="api"
+        command="unused"
+        [[check]]
+        name="health"
+        kind="http"
+        url="http://127.0.0.1:9170/health"
+        recover_service="api"
+        "#,
+        )
+        .unwrap();
+        let (mut h, _jr, _sr, _mr) = reload_handles();
+        let mut sched = Scheduler::build(&cfg);
+        sched.http_retry_at = Some(Instant::now() + Duration::from_secs(30));
+        for _ in 0..10 {
+            let result = ProbeJob {
+                check: cfg.checks[0].clone(),
+                process_data_available: true,
+                snapshot: None,
+                expected: None,
+                http: sched.http_for_probe(),
+            }
+            .run()
+            .await;
+            assert!(matches!(result, ProbeResult::Unavailable { .. }));
+            sched
+                .absorb_probe(0, result, Instant::now(), SystemTime::now(), &mut h)
+                .await;
+        }
+        assert_eq!(sched.checks[0].skipped, 10);
+        assert_eq!(sched.checks[0].state.consecutive_failures(), 0);
+        assert_eq!(sched.svcs[0].fsm.restarts_in_window(Instant::now()), 0);
+        assert!(h.alert.is_empty());
     }
 
     /// 第五轮 P1 锁定:process 检查在快照无进程证据时失败不计入状态机

@@ -22,6 +22,8 @@ sudo dnf install -y gcc make cmake perl
 cmake --version    # 有版本号才能继续
 ```
 
+目标机和容器需要安装发行版的 `ca-certificates` 包，确认运行账户可以读取系统信任库。即使只访问回环 HTTP，客户端也可能在初始化时加载证书。缺失时 Server 报初始化错误，Agent 暂停 HTTP 探测并每 30 秒重试，跳过的探测不触发服务重启。请保留证书验证，补齐信任库后检查探测结果。
+
 ## 第 2 步：构建
 
 在项目根目录：

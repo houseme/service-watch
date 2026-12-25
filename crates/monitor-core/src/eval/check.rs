@@ -76,9 +76,8 @@ pub async fn execute(check: &CheckCfg, ctx: ProbeCtx<'_>) -> ProbeResult {
             #[cfg(not(feature = "probe-http"))]
             {
                 let _ = (url, expected_status, ctx);
-                ProbeResult::Fail {
+                ProbeResult::Unavailable {
                     reason: "probe-http feature disabled".into(),
-                    observed: None,
                 }
             }
         }
@@ -104,9 +103,8 @@ async fn run_http(
     ctx: ProbeCtx<'_>,
 ) -> ProbeResult {
     let Some(client) = ctx.http else {
-        return ProbeResult::Fail {
-            reason: "http client unavailable".into(),
-            observed: None,
+        return ProbeResult::Unavailable {
+            reason: "local HTTP client unavailable".into(),
         };
     };
     let fut = async {
