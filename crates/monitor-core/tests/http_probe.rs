@@ -103,7 +103,9 @@ async fn spawn_scheduler(
             loop {
                 let list = watched.lock().map(|g| g.clone()).unwrap_or_default();
                 let out = collector.collect(&list);
-                let _ = snap_tx.send(Arc::new(out));
+                if snap_tx.send(Arc::new(out)).is_err() {
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(200));
             }
         });
@@ -213,14 +215,15 @@ async fn slow_response_alerts_and_recovers_without_false_critical() {
     assert!(resolve_idx > esc_idx, "Resolve 在升级之后，实际 {cats:?}");
 }
 
-/// 状态码区间闭边界:199/300 拒绝，200/299 接受 (StatusRange "200-299")。
+/// Use final HTTP responses. A lone 199 is informational and can time out
+/// without ever exercising the lower-bound comparison.
 #[cfg(feature = "probe-http")]
 #[tokio::test(flavor = "multi_thread")]
 async fn status_range_boundaries() {
     let stub = Stub::spawn().await;
     let url = format!("http://{}/hz", stub.addr);
-    let client = reqwest::Client::new();
-    let check = CheckCfg {
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let mut check = CheckCfg {
         tls: None,
         recover_service: None,
         name: "b".into(),
@@ -231,7 +234,18 @@ async fn status_range_boundaries() {
         interval: Duration::from_secs(1),
         timeout: Duration::from_secs(1),
     };
-    for (code, ok) in [(199u64, false), (200, true), (299, true), (300, false)] {
+    for (min, code, ok) in [
+        (201, 200u64, false),
+        (200, 200, true),
+        (200, 299, true),
+        (200, 300, false),
+    ] {
+        if let CheckKindCfg::Http {
+            expected_status, ..
+        } = &mut check.kind
+        {
+            expected_status.0 = min;
+        }
         stub.status.store(code, Ordering::Relaxed);
         let ctx = monitor_core::eval::check::ProbeCtx {
             http: Some(&client),
@@ -239,6 +253,12 @@ async fn status_range_boundaries() {
             expected_identity: None,
         };
         let r = monitor_core::eval::check::execute(&check, ctx).await;
+        assert_eq!(
+            r.observed(),
+            Some(format!("status {code}").as_str()),
+            "{}",
+            r.reason()
+        );
         assert_eq!(
             r.is_ok(),
             ok,

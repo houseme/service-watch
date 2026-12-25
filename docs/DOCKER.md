@@ -2,6 +2,8 @@
 
 在仓库根目录运行。使用 Docker Engine 或 Docker Desktop 的 Linux 容器模式、BuildKit、Compose v2.24.4 及以上、Bash 和 OpenSSL。Windows 可在 WSL 中执行。首次源码构建需要访问 Docker Hub、Debian 和 crates.io。无需在宿主机安装 Rust 或 PostgreSQL。
 
+本地交叉编译并隔离验证服务重启、故障恢复与四节点运行，见 [Linux RSI 验证](LINUX-RSI.md)。
+
 ## 选择一种部署方式
 
 | 命令 | 服务 | 宿主机入口 |

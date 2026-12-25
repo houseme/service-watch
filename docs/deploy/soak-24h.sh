@@ -25,9 +25,8 @@ LOG="$RUN_DIR/soak.log"
 VERDICT="$RUN_DIR/verdict.txt"
 INTERVAL=60
 
-mkdir -p "$RUN_DIR"
-cp "$BIN_SRC" "$RUN_DIR/monitor-agent"
-chmod +x "$RUN_DIR/monitor-agent"
+mkdir -p "$ROOT" && mkdir "$RUN_DIR" || exit 2
+cp "$BIN_SRC" "$RUN_DIR/monitor-agent" && chmod +x "$RUN_DIR/monitor-agent" || exit 2
 
 cat > "$RUN_DIR/config.toml" <<EOF
 [agent]
@@ -77,23 +76,39 @@ done
 [[ -n "$READY_AT" ]] || { echo "FAIL: agent never ready" | tee "$VERDICT"; kill $AGENT; exit 2; }
 echo "ready at epoch $READY_AT" >> "$LOG"
 
-END=$(( $(date +%s) + SECONDS_TOTAL ))
+END=$(( READY_AT + SECONDS_TOTAL ))
+EXPECTED=$(( (SECONDS_TOTAL + INTERVAL - 1) / INTERVAL ))
 N=0
 READY_FAILS=0
 MISSING=0
-while (( $(date +%s) < END )); do
+while (( N < EXPECTED )); do
+  # Anchor every slot to readiness. A suspended host must not pass by
+  # collecting a burst of replacement samples after resume.
+  NOW=$(date +%s)
+  DUE=$(( READY_AT + N * INTERVAL ))
+  if (( NOW < DUE || NOW >= DUE + INTERVAL || NOW >= END )); then
+    MISSING=$((EXPECTED - N))
+    break
+  fi
   N=$((N + 1))
   CPU=$(ps -o %cpu= -p "$AGENT" 2>/dev/null | tr -d ' ' || echo "-")
   RSS=$(ps -o rss= -p "$AGENT" 2>/dev/null | tr -d ' ' || echo "-")
   if curl -sf --max-time 3 "http://127.0.0.1:$PORT/ready" >/dev/null 2>&1; then RF=0; else RF=1; READY_FAILS=$((READY_FAILS+1)); fi
   if [[ ! "$CPU" =~ ^[0-9]+([.][0-9]+)?$ || ! "$RSS" =~ ^[1-9][0-9]*$ ]]; then MISSING=$((MISSING+1)); break; fi
-  echo "$(date '+%F %T') sample=$N cpu=$CPU rss_kb=$RSS ready_ok=$RF" >> "$LOG"
-  remaining=$((END - $(date +%s)))
-  if (( remaining>0 )); then sleep "$(( remaining < INTERVAL ? remaining : INTERVAL ))"; fi
+  echo "$(date '+%F %T') sample=$N cpu=$CPU rss_kb=$RSS ready_failure=$RF" >> "$LOG" || { MISSING=1; break; }
+  NEXT=$((READY_AT + N * INTERVAL))
+  if (( NEXT > END )); then NEXT=$END; fi
+  remaining=$((NEXT - $(date +%s)))
+  if (( remaining > 0 )); then sleep "$remaining" || { MISSING=1; break; }; fi
 done
 
+FINISHED=$(date +%s)
 kill -TERM "$AGENT" 2>/dev/null
 for _ in $(seq 1 100); do kill -0 "$AGENT" 2>/dev/null || break; sleep 0.1; done
+if kill -0 "$AGENT" 2>/dev/null; then
+  echo "FAIL: agent did not stop within 10 seconds" | tee "$VERDICT"
+  exit 1
+fi
 wait "$AGENT" 2>/dev/null
 EXIT_CODE=$?
 echo "agent exit code: $EXIT_CODE" >> "$LOG"
@@ -101,6 +116,7 @@ echo "ready_failures: $READY_FAILS" >> "$LOG"
 
 # ---- 判定 ----
 # CPU:排除首个采样 (含启动尖峰) 后的生命周期均值
+RECORDED=$(awk '/ sample=/{n++} END {print n+0}' "$LOG")
 AVG_CPU=$(grep -v "sample=1 " "$LOG" | awk -F'cpu=' '/sample=/{split($2,a," "); s+=a[1]; n++} END {if(n) printf "%.2f", s/n; else print "-"}')
 # RSS 稳态：第 120 采样 (约 2h) 之后
 RSS_BASE=$(awk -F'rss_kb=' '/sample=120 /{split($2,a," "); print a[1]; exit}' "$LOG")
@@ -108,12 +124,19 @@ RSS_LAST=$(awk -F'rss_kb=' '/sample=/{split($2,a," "); v=a[1]} END {print v}' "$
 GROWTH=$(( ${RSS_LAST:-0} - ${RSS_BASE:-0} ))
 
 VERDICT_LINE=0
-awk -v c="$AVG_CPU" 'BEGIN { exit !(c != "-" && c < 2.0) }' || { echo "FAIL: avg cpu $AVG_CPU >= 2%" >> "$VERDICT"; VERDICT_LINE=1; }
-if (( SECONDS_TOTAL < 86400 || N <= 120 || MISSING > 0 || ${RSS_BASE:-0} <= 0 )); then
+if [[ "$AVG_CPU" != "-" ]]; then
+  awk -v c="$AVG_CPU" 'BEGIN { exit !(c < 2.0) }' || { echo "FAIL: avg cpu $AVG_CPU >= 2%" >> "$VERDICT"; VERDICT_LINE=1; }
+fi
+if [[ "$AVG_CPU" == "-" ]] || (( SECONDS_TOTAL < 86400 || N != EXPECTED || RECORDED != EXPECTED || FINISHED < END || FINISHED >= END + INTERVAL || MISSING > 0 || ${RSS_BASE:-0} <= 0 )); then
   echo "INCOMPLETE: full 24h run with valid CPU and RSS samples required" >> "$VERDICT"
   VERDICT_LINE=1
 fi
-(( GROWTH < 20480 )) || { echo "FAIL: rss growth ${GROWTH}KB >= 20MB" >> "$VERDICT"; VERDICT_LINE=1; }
+if [[ -z "$RSS_BASE" || -z "$RSS_LAST" ]]; then
+  GROWTH="-"
+elif (( GROWTH >= 20480 )); then
+  echo "FAIL: rss growth ${GROWTH}KB >= 20MB" >> "$VERDICT"
+  VERDICT_LINE=1
+fi
 (( READY_FAILS == 0 )) || { echo "FAIL: ready failures $READY_FAILS" >> "$VERDICT"; VERDICT_LINE=1; }
 (( EXIT_CODE == 0 || EXIT_CODE == 130 )) || { echo "FAIL: exit code $EXIT_CODE" >> "$VERDICT"; VERDICT_LINE=1; }
 
@@ -121,6 +144,7 @@ fi
   echo "== verdict =="
   echo "avg_cpu(排除首采样)=$AVG_CPU%"
   echo "rss_growth(稳态)= ${GROWTH}KB"
+  echo "samples=$RECORDED expected=$EXPECTED missing=$MISSING"
   echo "ready_failures=$READY_FAILS"
   echo "exit_code=$EXIT_CODE"
   (( VERDICT_LINE == 0 )) && echo "RESULT: PASS" || echo "RESULT: FAIL"

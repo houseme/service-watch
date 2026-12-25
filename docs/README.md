@@ -2,6 +2,8 @@
 
 适用于当前工作区的 Agent、Fleet Server、monitorctl、桌面查看器和 Updater。首次使用建议先选择[仅采集配置](../config/agent.observe.toml)，确认采集时效、权限和告警路径后，再逐个授权服务恢复。
 
+本轮核查见 [路线图完成度与项目评审](REVIEW-2026-12-26.md)。
+
 ## 按任务阅读
 
 | 你要完成的任务 | 从这里开始 | 验收依据 |
