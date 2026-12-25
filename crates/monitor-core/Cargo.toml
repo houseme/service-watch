@@ -79,6 +79,7 @@ windows-sys = { workspace = true, features = [
 windows-service = { workspace = true, optional = true }
 
 [dev-dependencies]
+tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 axum.workspace = true
 libc.workspace = true

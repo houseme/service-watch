@@ -19,20 +19,10 @@ use tokio::sync::{mpsc, watch};
 
 struct Harness {
     status_rx: watch::Receiver<Arc<StatusReport>>,
-    journal_dir: tempfile_guard::TempDir,
+    journal_dir: tempfile::TempDir,
     task: tokio::task::JoinHandle<()>,
     /// 控制命令出口 (F20 级联测试注入 restart;既有测试未用即自然丢弃)。
     cmd_tx: tokio::sync::mpsc::Sender<monitor_core::model::control::ControlCommand>,
-}
-
-mod tempfile_guard {
-    /// 临时目录 RAII(进程退出即清;不引入 tempfile 依赖)。
-    pub struct TempDir(pub std::path::PathBuf);
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 }
 
 fn service_cfg(name: &str, command: &str, args: &[&str], max_restarts: u32) -> ServiceCfg {
@@ -68,11 +58,8 @@ async fn spawn_with_checks(
     services: Vec<ServiceCfg>,
     checks: Vec<monitor_core::config::CheckCfg>,
 ) -> Harness {
-    let tmp = tempfile_guard::TempDir(std::env::temp_dir().join(format!(
-        "sw-supervise-test-{}-{}",
-        std::process::id(),
-        SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().subsec_nanos()
-    )));
+    // Concurrent harnesses must never share a journal, even on the same clock tick.
+    let tmp = tempfile::tempdir().expect("create private test journal directory");
     let cfg = Config {
         services,
         checks,
@@ -106,7 +93,7 @@ async fn spawn_with_checks(
         });
     }
     let (journal_tx, journal_rx) = monitor_core::recover::journal::channel(64);
-    let journal_path = tmp.0.join("journal.jsonl");
+    let journal_path = tmp.path().join("journal.jsonl");
     let journal_file =
         monitor_core::recover::journal::open_writer(&journal_path).expect("open journal");
     tokio::spawn(
@@ -262,7 +249,7 @@ async fn kill9_child_is_restarted() {
         exit.at
     );
     let replay =
-        monitor_core::recover::journal::replay_checked(&h.journal_dir.0.join("journal.jsonl"))
+        monitor_core::recover::journal::replay_checked(&h.journal_dir.path().join("journal.jsonl"))
             .unwrap();
     assert_eq!(
         replay.last_unexpected_exits["sleeper"].identity,
