@@ -6619,6 +6619,91 @@ mod tests {
         replayed
     }
 
+    /// 轮转多次后仍需区分锁定、未决启动和存活旧实例。
+    #[tokio::test]
+    async fn cold_start_respects_all_guards_after_repeated_rotation() {
+        let cfg = Config::from_toml_str(
+            r#"
+            [[service]]
+            name="locked"
+            command="unused"
+            [[service]]
+            name="pending"
+            command="unused"
+            [[service]]
+            name="live"
+            command="unused"
+        "#,
+        )
+        .unwrap();
+        let at = SystemTime::now();
+        let dir = std::env::temp_dir().join(format!(
+            "sw-cold-{}-{}",
+            std::process::id(),
+            at.duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("journal.jsonl");
+        let (tx, rx) = journal::channel(8);
+        let writer = tokio::spawn(journal::run_tracked_writer_with_limit(
+            journal::open_writer(&path).unwrap(),
+            path.clone(),
+            rx,
+            tx.counters().clone(),
+            1024,
+        ));
+        let identity = ProcessIdentity::new(42, 100);
+        for event in [
+            JournalEvent::Fatal {
+                at,
+                target: "locked".into(),
+                reason: "budget".into(),
+            },
+            JournalEvent::SpawnIntent {
+                at,
+                target: "pending".into(),
+                config_digest: journal::config_digest(&cfg.services[1]),
+            },
+            JournalEvent::ProcessIdentity {
+                at,
+                target: "live".into(),
+                identity: Some(identity),
+                verified: true,
+                exit: None,
+            },
+        ] {
+            tx.send(event).await.unwrap();
+        }
+        for _ in 0..5 {
+            tx.send(JournalEvent::Audit {
+                at,
+                message: "x".repeat(1100),
+            })
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        writer.await.unwrap().unwrap();
+        let replayed = journal::replay_checked(&path).unwrap();
+        let mut sched = Scheduler::build(&cfg);
+        let (mut h, _events, _status, _metrics) = reload_handles();
+        let now = Instant::now();
+        for (i, s) in cfg.services.iter().enumerate() {
+            h.pm.register(s.clone());
+            sched.cold_start(i, &replayed, now, at, &mut h).await;
+            assert!(sched.svcs[i].spawn_due.is_none());
+        }
+        assert!(sched.svcs[0].fsm.is_fatal());
+        assert!(sched.svcs[1].orphan_suspected);
+        let candidate = sched.svcs[2].orphan.as_mut().unwrap();
+        let mut snap = snap_of(42, 100);
+        snap.collected_at = now + Duration::from_millis(1);
+        candidate.observe(&snap);
+        assert!(candidate.is_attached());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// intent 无 outcome(未知实例窗口)→ 跳过冷启动 (spawn_due=None)+
     /// ERROR/journal Audit + FSM Suspect(可观测)+ 调度侧 suspected 标记。
     #[tokio::test]

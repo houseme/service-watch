@@ -512,6 +512,7 @@ fn write_events(
                 counters.retention_secs.load(Ordering::Acquire),
             ) {
                 Ok(new_file) => file = new_file,
+                Err(e @ crate::error::CoreError::Recover(_)) => return Err(e),
                 Err(e) => {
                     // 降级 (F24):改名/重建失败保留当前文件继续写 —— 不停机、
                     // 不丢事件，超限文件继续增长直至运维介入 (体积上限是运维
@@ -667,6 +668,66 @@ pub(crate) fn stage_path(path: &Path) -> PathBuf {
     path.with_extension("checkpoint.tmp")
 }
 
+// The active generation names its predecessor by size and content, not
+// just by path. A missing predecessor must never look like a fresh install.
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct ArchiveStamp {
+    bytes: u64,
+    checksum: u64,
+}
+
+fn archive_stamp(path: &Path) -> Result<ArchiveStamp> {
+    use std::hash::Hasher;
+    let mut hash = Fnv64::default();
+    let mut reader = BufReader::new(std::fs::File::open(path)?);
+    let mut bytes = 0;
+    loop {
+        let buf = reader.fill_buf()?;
+        let len = buf.len();
+        if len == 0 {
+            break;
+        }
+        hash.write(buf);
+        bytes += len as u64;
+        reader.consume(len);
+    }
+    Ok(ArchiveStamp {
+        bytes,
+        checksum: hash.finish(),
+    })
+}
+
+fn check_predecessor(path: &Path) -> Result<()> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut reader = BufReader::new(file);
+    // A legacy file, an initial generation or a promoted checkpoint has no
+    // dependency marker. An interrupted checkpoint supersedes the archive.
+    if !reader.fill_buf()?.starts_with(b"{\"previous_archive\"") {
+        return Ok(());
+    }
+    #[derive(Deserialize)]
+    struct Header {
+        previous_archive: ArchiveStamp,
+    }
+    let mut line = Vec::new();
+    reader.read_until(b'\n', &mut line)?;
+    let marker = serde_json::from_slice::<Header>(&line).map_err(|_| {
+        crate::error::CoreError::Recover("invalid journal generation marker".into())
+    })?;
+    let archive = gen1_path(path);
+    if !archive_stamp(&archive).is_ok_and(|v| v == marker.previous_archive) {
+        return Err(crate::error::CoreError::Recover(format!(
+            "missing or damaged journal generation {}, restore the matched pair before recovery",
+            archive.display()
+        )));
+    }
+    Ok(())
+}
+
 fn prepend_checkpoint(path: &Path, at: SystemTime, retention: u64) -> Result<()> {
     let previous = gen1_path(path);
     if !previous.try_exists()? {
@@ -718,7 +779,9 @@ fn rotate_file(
     let gen1 = gen1_path(path);
     file.sync_data()?;
     drop(file);
+    check_predecessor(path)?;
     prepend_checkpoint(path, at, retention)?;
+    let stamp = archive_stamp(path)?;
     std::fs::rename(path, &gen1)?;
     sync_directory(path)?;
     let new_file = open_writer(path)?;
@@ -726,18 +789,30 @@ fn rotate_file(
         at,
         message: format!(
             "journal rotated: {rotated_bytes} bytes -> {} (one generation kept); current file restarted (0 bytes)",
-            gen1.display()
+            gen1.file_name().unwrap_or_default().to_string_lossy()
         ),
     };
-    append_rotation_audit(new_file, path, &audit)
+    let new_file = append_rotation_audit(new_file, path, &audit, stamp)?;
+    sync_directory(path)?;
+    Ok(new_file)
 }
 
 fn append_rotation_audit(
     mut file: std::fs::File,
     path: &Path,
     audit: &JournalEvent,
+    previous_archive: ArchiveStamp,
 ) -> Result<std::fs::File> {
-    let mut line = match serde_json::to_vec(audit) {
+    #[derive(Serialize)]
+    struct Marker<'a> {
+        previous_archive: ArchiveStamp,
+        #[serde(flatten)]
+        event: &'a JournalEvent,
+    }
+    let mut line = match serde_json::to_vec(&Marker {
+        previous_archive,
+        event: audit,
+    }) {
         Ok(line) => line,
         Err(error) => {
             tracing::warn!(path = %path.display(), %error, "journal rotation audit serialization failed");
@@ -765,6 +840,7 @@ fn append_rotation_audit(
 /// `journal_max_size = 0` 时 journal.1 永不产生，NotFound 分支天然兼容;
 /// 单文件不存在路径行为不变。
 pub fn replay_checked(path: &Path) -> Result<JournalState> {
+    check_predecessor(path)?;
     let mut state = JournalState::default();
     let previous = gen1_path(path);
     if previous.is_file()
@@ -1800,7 +1876,16 @@ mod tests {
         // Model a partial write followed by a hard error on the same handle.
         std::fs::write(&path, br#"{"type":"aud"#).unwrap();
         let failed = std::fs::File::open(&path).unwrap();
-        let mut file = append_rotation_audit(failed, &path, &audit("rotate".into())).unwrap();
+        let mut file = append_rotation_audit(
+            failed,
+            &path,
+            &audit("rotate".into()),
+            ArchiveStamp {
+                bytes: 0,
+                checksum: 0,
+            },
+        )
+        .unwrap();
         let fatal = JournalEvent::Fatal {
             at: base(),
             target: "app".into(),
@@ -1890,7 +1975,7 @@ mod tests {
 
     /// 超限触发轮转:journal.1 生成且当前文件续写，轮转 audit 落盘新文件
     /// (含轮转前后字节数;前 = 上一代实际大小)。阈值 500 字节 —— 须显著
-    /// 大于轮转 audit 一行 (~250 字节，含绝对路径),否则 audit 本身会立即
+    /// 大于轮转 audit 一行 (含上一代校验信息),否则 audit 本身会立即
     /// 再次触发轮转 (行为正确但断言的是退化形态，见 rotate_file doc)。
     #[tokio::test]
     async fn size_limit_triggers_rotation_and_current_file_continues() {
@@ -2015,6 +2100,123 @@ mod tests {
                 (round < 3).then_some(1)
             );
         }
+        cleanup(&dir);
+    }
+
+    #[tokio::test]
+    async fn rotation_boundary_detects_a_missing_or_truncated_archive() {
+        let dir = tmp_dir("generation-gap");
+        cleanup(&dir);
+        let path = dir.join("journal.jsonl");
+        let prev = gen1_path(&path);
+        let at = SystemTime::now();
+        let (tx, writer, _) = spawn_writer_with_limit(&path, 1024);
+        tx.send(JournalEvent::Fatal {
+            at,
+            target: "app".into(),
+            reason: "budget".into(),
+        })
+        .await
+        .unwrap();
+        tx.send(audit("pad".repeat(400))).await.unwrap();
+        drop(tx);
+        writer.await.unwrap().unwrap();
+        let bytes = std::fs::read(&prev).unwrap();
+        assert!(replay_checked(&path).unwrap().fatal.contains("app"));
+        std::fs::remove_file(&prev).unwrap();
+        assert!(
+            replay_checked(&path).is_err(),
+            "missing generation must block cold start"
+        );
+        std::fs::write(&prev, &bytes[..bytes.len() - 3]).unwrap();
+        assert!(
+            replay_checked(&path).is_err(),
+            "short generation must block cold start"
+        );
+        std::fs::write(&prev, vec![b'x'; bytes.len()]).unwrap();
+        assert!(
+            replay_checked(&path).is_err(),
+            "replacement of equal size must fail"
+        );
+        std::fs::write(&prev, &bytes).unwrap();
+        assert!(replay_checked(&path).unwrap().fatal.contains("app"));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn checkpoint_promotion_preserves_state_at_every_file_boundary() {
+        let dir = tmp_dir("rotation-phases");
+        cleanup(&dir);
+        let path = dir.join("journal.jsonl");
+        let previous = gen1_path(&path);
+        let at = SystemTime::now();
+        let mut archived = open_writer(&previous).unwrap();
+        for event in [
+            JournalEvent::Fatal {
+                at,
+                target: "locked".into(),
+                reason: "test".into(),
+            },
+            JournalEvent::Restart {
+                at,
+                target: "counted".into(),
+                fast_exit: false,
+            },
+            JournalEvent::ProcessIdentity {
+                at,
+                target: "live".into(),
+                identity: Some(ProcessIdentity::new(101, 123)),
+                verified: true,
+                exit: None,
+            },
+            JournalEvent::SpawnIntent {
+                at,
+                target: "pending".into(),
+                config_digest: "abc".into(),
+            },
+            JournalEvent::Fatal {
+                at,
+                target: "reset".into(),
+                reason: "test".into(),
+            },
+        ] {
+            writeln!(archived, "{}", serde_json::to_string(&event).unwrap()).unwrap();
+        }
+        drop(archived);
+        let mut current = open_writer(&path).unwrap();
+        writeln!(
+            current,
+            "{}",
+            serde_json::to_string(&JournalEvent::Reset {
+                at,
+                target: "reset".into(),
+                source: "manual".into()
+            })
+            .unwrap()
+        )
+        .unwrap();
+        drop(current);
+        let check = || {
+            let state = replay_checked(&path).unwrap();
+            assert!(state.fatal.contains("locked") && !state.fatal.contains("reset"));
+            assert_eq!(
+                state.processes["live"].identity,
+                ProcessIdentity::new(101, 123)
+            );
+            assert_eq!(state.pending_spawns["pending"].config_digest, "abc");
+            assert_eq!(state.restarts["counted"], [at]);
+        };
+        check();
+        std::fs::write(stage_path(&path), b"partial").unwrap();
+        check();
+        prepend_checkpoint(&path, at, 60).unwrap();
+        check();
+        prepend_checkpoint(&path, at, 60).unwrap();
+        check();
+        std::fs::rename(&path, &previous).unwrap();
+        check();
+        drop(open_writer(&path).unwrap());
+        check();
         cleanup(&dir);
     }
 

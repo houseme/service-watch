@@ -362,7 +362,7 @@ days = ["mon", "wed", "fri"]   # 可选;缺省 = 每天 (mon..sun)
 
 append-only JSONL，由独立阻塞写任务处理。Restart、Fatal、Reset、批量 ResetTargets 与进程身份事件等待 sync_data 确认，2 秒内未确认或写入失败会停止当前恢复实例并退出 2。普通 Incident/Audit 队列拥塞时计数丢弃。旧 journal 读取失败会拒绝启动，应保留原件并修复存储或损坏记录。
 
-**内置轮转 (F24)**:`agent.journal_max_size`(默认 10 MiB,`0` = 禁用) 超限时，agent 自行把当前 `journal.jsonl` 改名为 **`journal.1.jsonl`(上一代，只保留一代)** 并重建当前文件继续写，同时在新文件首行落一条 `audit`(`"journal rotated: …"`)。因此磁盘上至多两个 journal 文件;`journal.1.jsonl` 是**已完成的历史代**,可随时归档/压缩/删除，不影响运行中的 agent。重放按 `journal.1 → journal.jsonl` 顺序进行，Fatal 闩锁与未决 SpawnIntent 跨轮转保持。改名失败 (如目标被占用) 时 agent 保留当前文件继续写并记 WARN——不停机、不丢事件。
+**内置轮转与恢复保护（F24、F40）**。默认阈值为 10 MiB，设为 0 可禁用轮转。每次轮转保留上一代 `journal.1.jsonl`，其中可能存有有效检查点、进程身份、锁定和未决启动。当前代的轮转记录保存上一代的长度与校验值。启动和再次轮转前都会校验，缺失、截断或内容不符时中止恢复。旧格式不能证明完整性，首次升级时人工核对历史和在运行的实例。备份或恢复时先停写，成对保留两代，禁止移走、截短或压缩原件。
 
 ```jsonc
 // 1. incident:检查/告警状态机转移(含 flap 抑制摘要)
@@ -702,12 +702,7 @@ journal——安静系统接近零增长。
   后只记 Flap 摘要，事件本身仍入 journal 但不再翻倍)。
 - 量级示例:100 个 check、每天都有 10 个 incident → 约 2–5 MB/日 → 年 < 2 GB。
   **建议无论如何配置轮转**(§6.3),并把 `jq -c .` 校验纳入季度巡检。
-- **内置轮转后的运维口径 (F24)**:默认 `journal_max_size = 10 MiB` 下，当前文件
-  超限即整体改名 `journal.1.jsonl`(上一代，只保留一代) 并从零续写;轮转事件
-  (`audit`,`"journal rotated: <前> bytes -> …"`) 记录在新文件首行。运维侧：
-  `journal.1.jsonl` 是封存的历史代，可随时归档/压缩/删除;外部 copytruncate/
-  logrotate (§6.3) 与内置轮转可共存 (内置轮转按文件实测尺寸判断，外部清零后
-  不会误轮转),两者叠加时注意归档脚本把 `journal.1.jsonl` 一并收走。
+- 恢复日志只用内置轮转。为当前文件、上一代和同目录中的临时合并文件预留空间。检查点大小随有效状态增长，单代可超过软阈值。归档只复制已停写的完整文件对。
 - **metrics 历史文件的增长口径 (F39)**:`[metrics] history_path` 开启后每
   eval tick 落一行 (默认 tick 粒度 1s，单行 ~1 KB) → 满载约 80–90 MB/日,
   内置单代轮转 (10 MiB → `.1`,写后实测尺寸) 是**预期常态**而非异常 ——
@@ -717,12 +712,13 @@ journal——安静系统接近零增长。
 
 ### 6.3 日志轮转
 
+以下外部轮转配方只适用于普通文本日志，不得套用于恢复日志、检查点或待投递队列。
+
 **Linux — logrotate(推荐 copytruncate)**:agent 与被监管写者均以 O_APPEND
 持有 fd,copytruncate 后下一次写入自动回到文件头，无需通知进程。
 
 ```text
 # /etc/logrotate.d/service-watch
-/var/lib/service-watch/journal.jsonl
 /var/log/service-watch/*.log
 {
     daily
@@ -747,10 +743,7 @@ journal——安静系统接近零增长。
 # J = bzip2 压缩;7 份;1024 KB 触发;when=* 表示按 size 与 count 判断
 ```
 
-**注意 (newsyslog 局限，务必知晓)**:newsyslog 默认 rename 式轮转对"进程持有
-fd 持续 append"的文件无效——launchd 代持的 `agent.log` 与 agent 自持的
-`journal.jsonl` 在 rename 后仍写旧 inode，新文件保持为空 (经典 macOS 坑)。
-macOS 上对这三个文件 (journal + 两个日志) 推荐 copy+truncate 定时任务替代：
+若进程持续持有普通日志的写入句柄，可采用下面的定时任务。
 
 ```bash
 #!/bin/zsh
@@ -758,15 +751,14 @@ macOS 上对这三个文件 (journal + 两个日志) 推荐 copy+truncate 定时
 set -euo pipefail
 TS=$(date +%Y%m%d%H%M%S)
 for f in /var/log/service-watch/agent.log \
-         /var/log/service-watch/agent.err.log \
-         /var/lib/service-watch/journal.jsonl; do
+         /var/log/service-watch/agent.err.log; do
   [ -s "$f" ] || continue
   d=$(dirname "$f")/archive; mkdir -p "$d"
   cp "$f" "$d/$(basename "$f").$TS"
   : > "$f"                       # truncate;下一次 append 自动从 0 开始
 done
 # 清理 14 天前的归档
-find /var/log/service-watch/archive /var/lib/service-watch/archive \
+find /var/log/service-watch/archive \
      -type f -mtime +14 -delete
 ```
 
@@ -790,13 +782,7 @@ sudo chown root:wheel /Library/LaunchDaemons/com.houseme.service-watch.rotate.pl
 sudo launchctl bootstrap system /Library/LaunchDaemons/com.houseme.service-watch.rotate.plist
 ```
 
-copy+truncate 同样存在 copy 与 truncate 之间的极小竞态窗口 (同时发生的写入会被
-truncate 吞掉，但通常已在 copy 之前落盘的部分保留);对事件级 journal 可接受，
-要求严格不丢则改为"停 agent → 移动 → 起 agent"窗口式轮转。
-
-**Windows**:journal 与服务模式文件日志 (`<DataDir>\agent.log`) 用计划任务 +
-同款 copy+truncate PowerShell 片段;console 形态 stdout 不落盘 (见
-deploy/windows/README §6),无需轮转。
+普通日志复制与截断之间可能丢失少量输出。需无损备份时先停写。Windows 计划任务也只处理普通日志，保留两代恢复日志原件。
 
 
 ## 7. 孤儿对账与持久化故障

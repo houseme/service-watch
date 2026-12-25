@@ -921,7 +921,7 @@ Post-restart expectations (F25):
 - Memory: the 24h soak gate passed (2026-11-17): RSS steady-state growth 176KB, tens-of-MB residency.
 - The journal records events only — quiet systems barely grow; ~150–300B per line. 100 checks × 10 incidents/day ≈ 2–5 MB/day.
 - Quick acceptance: `bash docs/deploy/perf-check.sh ./target/release/monitor-agent 60` (isolated port 19190 + temp data dir); 24h re-verification: `bash docs/deploy/soak-24h.sh`.
-- Log rotation recipes (logrotate copytruncate / newsyslog limitations and the copy+truncate alternative / Windows scheduled tasks) in [RUNBOOK §6.3](../RUNBOOK.md).
+- Text logs only, never journal files (logrotate copytruncate / newsyslog limitations and the copy+truncate alternative / Windows scheduled tasks) in [RUNBOOK §6.3](../RUNBOOK.md).
 
 ---
 
@@ -1033,7 +1033,7 @@ Uninstall: stop and disable the system service → handle any still-running app 
 | File | Content |
 |---|---|
 | `{data_dir}/journal.jsonl` | event log (append-only JSONL; recovery-domain fact source) |
-| `{data_dir}/journal.1.jsonl` | the previous generation of built-in journal rotation (archive/delete freely) |
+| `{data_dir}/journal.1.jsonl` | required recovery data, back up both generations together and keep the originals |
 | `{data_dir}/spool/pending.jsonl` | failed-delivery replay queue (deleted on confirmed success; 7-day expiry) |
 | the file at `[metrics] history_path` | metrics history JSONL (`.1` = rotated previous generation) |
 

@@ -921,7 +921,7 @@ agent 退出时保留 supervise 子进程;重启后读取 journal 身份记录:�
 - 内存:24h 长跑完成门 PASS(2026-11-17):RSS 稳态增长 176KB,常驻数十 MB 量级。
 - journal 只记事件,安静系统接近零增长;单行约 150–300B。100 check × 10 incident/日 ≈ 2–5 MB/日。
 - 快速验收:`bash docs/deploy/perf-check.sh ./target/release/monitor-agent 60`(独立端口 19190 + 临时数据目录);24h 复验:`bash docs/deploy/soak-24h.sh`。
-- 日志轮转配方(logrotate copytruncate / newsyslog 局限与 copy+truncate 替代 / Windows 计划任务)见 [RUNBOOK §6.3](../RUNBOOK.md)。
+- 仅用于普通日志、禁止用于 journal 的轮转配方(logrotate copytruncate / newsyslog 局限与 copy+truncate 替代 / Windows 计划任务)见 [RUNBOOK §6.3](../RUNBOOK.md)。
 
 ---
 
@@ -1033,7 +1033,7 @@ sudo tar -czf service-watch-backup.tgz -C / var/lib/service-watch etc/service-wa
 | 文件 | 内容 |
 |---|---|
 | `{data_dir}/journal.jsonl` | 事件日志(append-only JSONL;恢复域事实源) |
-| `{data_dir}/journal.1.jsonl` | journal 内置轮转的上一代(可随时归档/删除) |
+| `{data_dir}/journal.1.jsonl` | 必须保留的上一代恢复记录，停写后与本代一起备份 |
 | `{data_dir}/spool/pending.jsonl` | 投递失败事件补投队列(成功确认后删除,7 天过期) |
 | `[metrics] history_path` 指向的文件 | 指标历史 JSONL(`.1` 为轮转上一代) |
 
