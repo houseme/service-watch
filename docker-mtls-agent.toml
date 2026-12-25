@@ -1,0 +1,16 @@
+[agent]
+data_dir = "/var/lib/service-watch"
+
+[control]
+enabled = true
+listen = "0.0.0.0:9170"
+token = "__SW_AGENT_TOKEN__"
+tls_cert = "/run/tls/server.crt"
+tls_key = "/run/tls/server.key"
+client_ca_cert = "/run/tls/ca.crt"
+
+[collect]
+interval = "5s"
+
+[metrics]
+history_path = "/var/lib/service-watch/metrics-history.jsonl"

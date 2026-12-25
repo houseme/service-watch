@@ -4,15 +4,17 @@ cd "$(dirname "$0")"
 
 mode=${1:-server}
 action=${2:-up}
+scheme=http
 case "$mode" in
     server) files=(-f docker-compose.yml) ;;
     agent) files=(-f docker-compose.agent.yml) ;;
-    both|both-ui|multi)
+    both|both-ui|multi|mtls)
         files=(-f docker-compose.yml -f docker-compose.agent.yml -f docker-compose.local.yml)
         if [[ $mode != both ]]; then files+=(-f docker-compose.ui.yml); fi
         if [[ $mode == multi ]]; then files+=(-f docker-compose.multi.yml); fi
+        if [[ $mode == mtls ]]; then files+=(-f docker-compose.mtls.yml); scheme=https; fi
         ;;
-    *) echo "Usage: $0 [server|agent|both|both-ui|multi] [up|down|ps|logs|config]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [server|agent|both|both-ui|multi|mtls] [up|down|ps|logs|config]" >&2; exit 2 ;;
 esac
 case "$action" in
     up|down|ps|logs|config) ;;
@@ -44,13 +46,13 @@ case "$action" in
         "${compose[@]}" config --quiet
         "${compose[@]}" up --build -d --wait --wait-timeout 120
         if [[ $mode != agent ]]; then
-            echo "Dashboard: http://$("${compose[@]}" port server 9180)/"
+            echo "Dashboard: $scheme://$("${compose[@]}" port server 9180)/"
             echo 'Sign in using SW_VIEW_TOKEN from .env.'
         fi
         if [[ $mode != server ]]; then
             service=agent
             if [[ $mode != agent ]]; then service=server; fi
-            echo "Agent: http://$("${compose[@]}" port "$service" 9170)/ui"
+            echo "Agent: $scheme://$("${compose[@]}" port "$service" 9170)/ui"
             echo 'Sign in using SW_AGENT_TOKEN from .env.'
         fi
         ;;

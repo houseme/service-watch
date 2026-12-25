@@ -1,0 +1,22 @@
+listen = "0.0.0.0:9180"
+allow_non_loopback = true
+interval_secs = 5
+tls_cert = "/run/tls/server.crt"
+tls_key = "/run/tls/server.key"
+client_ca_cert = "/run/tls/ca.crt"
+
+[[users]]
+name = "viewer"
+role = "viewer"
+token_env = "SW_VIEW_TOKEN"
+
+[[nodes]]
+name = "local"
+group = "docker"
+url = "https://127.0.0.1:9170"
+token_env = "SW_LOCAL_AGENT_TOKEN"
+
+[nodes.tls]
+ca_cert = "/run/tls/ca.crt"
+client_cert = "/run/tls/agent-client.crt"
+client_key = "/run/tls/agent-client.key"

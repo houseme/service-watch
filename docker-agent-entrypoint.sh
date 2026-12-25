@@ -11,8 +11,14 @@ esac
 # Docker passes the configured environment to each probe. Keep the secret
 # out of the curl command line and health log.
 if [ "${1:-}" = ready ]; then
+    scheme=http
+    set -- curl --noproxy '*' --max-time 2 -fsS -o /dev/null -H @-
+    if [ "${SW_AGENT_MTLS:-}" = 1 ]; then
+        scheme=https
+        set -- "$@" --cacert /run/tls/ca.crt --cert /run/tls/health.crt --key /run/tls/health.key
+    fi
     printf 'Authorization: Bearer %s\n' "$SW_AGENT_TOKEN" |
-        curl --noproxy '*' --max-time 2 -fsS -o /dev/null -H @- "http://127.0.0.1:${SW_DEMO_PORT:-9170}/ready"
+        "$@" "$scheme://127.0.0.1:${SW_DEMO_PORT:-9170}/ready"
     exit 0
 fi
 # Expand the token and optional loopback listener only in [control].
