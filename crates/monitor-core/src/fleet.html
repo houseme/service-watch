@@ -26,6 +26,7 @@
           >Service Watch
         </div>
         <nav>
+          <a id="to-overview" class="link" href="/" hidden><i data-icon="prev"></i>返回节点总览</a>
           <button id="overview" aria-pressed="true"><i data-icon="grid"></i>节点总览</button
           ><button id="log" aria-pressed="false"><i data-icon="pulse"></i>事件记录</button>
         </nav>
@@ -45,6 +46,7 @@
             <option value="60">每分钟刷新</option>
             <option value="0">暂停刷新</option>
           </select>
+          <button id="openReviews" hidden>操作核对</button>
           <button id="openReport" hidden><i data-icon="grid"></i>运营报告</button>
           <button class="primary" id="refresh"><i data-icon="refresh"></i>刷新</button>
         </div>
@@ -106,6 +108,19 @@
             <footer id="eventPages" hidden></footer>
           </section>
         </div>
+        <section id="focus-node" hidden>
+          <div class="panelhead">
+            <div><h2>资源速览</h2><small id="focus-time" role="status"></small></div>
+            <div class="tools">
+              <select id="focus-picker" aria-label="速览节点"></select>
+              <select id="focus-limit" aria-label="速览采样数量">
+                <option value="30">最近 30 次</option><option value="60" selected>最近 60 次</option><option value="120">最近 120 次</option>
+              </select>
+              <button class="link" id="focus-more">全部趋势 →</button>
+            </div>
+          </div>
+          <div class="signals" id="focus-grid"></div>
+        </section>
       </div>
     </main>
     <dialog id="login" aria-labelledby="loginTitle">
@@ -119,26 +134,35 @@
     <dialog id="detail" aria-labelledby="name">
       <div class="panelhead">
         <h2 id="name"></h2>
+        <a id="permalink" class="link">独立查看 <i data-icon="next"></i></a>
         <button class="close" aria-label="关闭详情"><i data-icon="close"></i></button>
       </div>
       <div id="context"></div>
-      <nav id="tabs">
-        <button data-view="summary">概况</button><button data-view="trends">趋势</button><button data-view="targets">监控目标</button
-        ><button data-view="hardware">资源</button><button data-view="raw">原始数据</button>
-      </nav>
-      <div class="tools detail-filter" id="trend-tools" hidden>
-        <select id="series" aria-label="指标分组">
-          <option value="host">主机资源</option><option value="io">磁盘与网络</option><option value="services">服务与告警</option><option value="all">全部指标</option>
-        </select>
-        <select id="window" aria-label="趋势时间范围">
-          <option value="0">整页记录</option><option value="300">最近 5 分钟</option><option value="900">最近 15 分钟</option><option value="3600">最近 1 小时</option>
-        </select>
+      <section id="node-panel" aria-label="节点详情">
+        <nav id="tabs">
+          <button data-view="summary">概况</button><button data-view="trends">趋势</button><button data-view="targets">监控目标</button
+          ><button data-view="hardware">资源</button><button data-view="raw">原始数据</button>
+        </nav>
+        <div class="tools detail-filter" id="trend-tools" hidden>
+          <select id="series" aria-label="指标分组">
+            <option value="host">主机资源</option><option value="io">磁盘与网络</option><option value="services">服务与告警</option><option value="all">全部指标</option>
+          </select>
+          <select id="window" aria-label="趋势时间范围">
+            <option value="0">整页记录</option><option value="300">最近 5 分钟</option><option value="900">最近 15 分钟</option><option value="3600">最近 1 小时</option>
+          </select>
+        </div>
+        <div class="tools detail-filter" id="target-tools" hidden>
+          <input id="target-query" type="search" placeholder="搜索目标或 PID" aria-label="搜索目标或 PID">
+          <select id="target-state" aria-label="筛选监控目标"><option value="all">全部目标</option><option value="issues">需关注</option><option value="supervise">托管</option><option value="attach">只监控</option><option value="check">独立检查</option></select>
+        </div>
+        <div id="content"></div>
+      </section>
+    </dialog>
+    <dialog id="reviews" aria-labelledby="reviewTitle">
+      <div class="panelhead"><h2 id="reviewTitle">操作核对</h2>
+        <button class="close" aria-label="关闭操作核对"><i data-icon="close"></i></button>
       </div>
-      <div class="tools detail-filter" id="target-tools" hidden>
-        <input id="target-query" type="search" placeholder="搜索目标或 PID" aria-label="搜索目标或 PID">
-        <select id="target-state" aria-label="筛选监控目标"><option value="all">全部目标</option><option value="issues">需关注</option><option value="supervise">托管</option><option value="attach">只监控</option><option value="check">独立检查</option></select>
-      </div>
-      <div id="content"></div>
+      <div id="reviewBody" role="status"></div>
     </dialog>
     <dialog id="report" aria-labelledby="reportTitle">
       <div class="panelhead">

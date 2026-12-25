@@ -1,0 +1,17 @@
+.signals { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr)); gap:14px; margin:14px 0 0; }
+.signal { min-width:0; padding:15px 16px; border-radius:12px; border:1px solid var(--edge,var(--border)); background:var(--panel,white); font-variant-numeric:tabular-nums }
+.signal-title,.signal-axis,.signal-stats,.signal-values { display:flex; justify-content:space-between; align-items:baseline; gap:6px; flex-wrap:wrap }
+.signal-title { font-weight:650; font-size:14px }
+.signal-title span,.signal-axis,.signal-stats { color:var(--muted); font-size:12px; font-weight:400 }
+.signal-values { margin:9px 0; justify-content:flex-start; column-gap:16px }
+.signal-key { color:var(--muted); font-size:12px }
+.signal-key:before { content:''; display:inline-block; height:8px; width:8px; border-radius:50%; background:var(--line); margin-right:5px }
+.signal-key strong { display:block; font-size:18px; color:var(--ink,var(--fg)); letter-spacing:-.4px }
+.signal .plot { display:block; width:100%; height:94px; margin:2px 0; cursor:crosshair; touch-action:pan-y }
+.signal-axis { padding:0 0 9px; margin-bottom:8px; border-bottom:1px solid var(--edge,var(--border)) }
+.signal-stats { line-height:1.8 }
+.signal-axis span:nth-child(2) { font-size:11px; order:3; flex-basis:100%; text-align:center }
+@media(max-width:600px){.signals {gap:10px} .signal {padding:12px} }
+.core-meters { display:grid; grid-template-columns:repeat(auto-fill,minmax(94px,1fr)); margin:12px 0; gap:8px }
+.core-meters span { padding:9px 6px; font-size:12px; font-variant-numeric:tabular-nums; border-radius:6px; text-align:center;
+  background:linear-gradient(to right,var(--tone,transparent) var(--usage,0%),transparent 0) bottom left / 100% 4px no-repeat,var(--bg,#f2f6f9); }

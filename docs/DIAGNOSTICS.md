@@ -28,6 +28,10 @@ cargo build --locked --release -p monitor-agent --features server,collect-deep-h
 | Windows 服务 | 以服务账户核对路径和权限。服务版需打开 windows-service。SCM 目标按服务状态判断，缺少进程身份时不推算进程资源。 |
 | Docker | `./docker-deploy.sh both-ui` 提供双端回环入口。容器内的文件系统、进程和网络范围可能不同于宿主机，overlay 可能只有容量信息。 |
 
+## 对照同一时刻的资源
+
+在 Agent 的趋势区或 Server 的「全部趋势」选择时间窗口。移动指针或按住曲线可联动读取同一时刻的数值。先对照 CPU 和 1、5、15 分钟负载，再看可用内存、交换空间和磁盘读写。网络收发与磁盘读写各使用同一纵轴。各卡片独立缩放，跨卡片比较以数字为准。展开硬件明细可逐核查看利用率。
+
 ## 从症状定位
 
 1. **节点离线**。先查 Server 最近成功时间、连接错误和 Agent 的 `/health`。能访问后，再检查带认证的 `/ready` 和 `/v1/overview`。推送节点另查推送间隔、时钟和签名。

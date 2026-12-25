@@ -25,6 +25,7 @@ mod postgres;
 
 const EVENT_CAP: usize = 1024;
 const HISTORY_CAP: usize = 720;
+const DASHBOARD: &str = include_str!("fleet.html");
 
 #[derive(Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -564,13 +565,27 @@ impl Server {
                 operations::authenticate,
             ));
         let app = protected
-            .route("/", get(async || Html(include_str!("fleet.html"))))
+            .route("/", get(async || Html(DASHBOARD)))
+            // Serve the same login shell for every valid name. Only the authenticated
+            // detail and history endpoints check inventory membership and group scope.
+            .route(
+                "/nodes/{name}",
+                get(async |Path(name): Path<String>| {
+                    valid(&name)
+                        .then_some(Html(DASHBOARD))
+                        .ok_or(StatusCode::NOT_FOUND)
+                }),
+            )
             .route(
                 "/fleet.css",
                 get(async || {
                     (
                         [("content-type", "text/css; charset=utf-8")],
-                        include_str!("fleet.css"),
+                        concat!(
+                            include_str!("fleet.css"),
+                            "\n",
+                            include_str!("timeline.css")
+                        ),
                     )
                 }),
             )
@@ -579,7 +594,7 @@ impl Server {
                 get(async || {
                     (
                         [("content-type", "text/javascript; charset=utf-8")],
-                        include_str!("fleet.js"),
+                        concat!(include_str!("timeline.js"), "\n", include_str!("fleet.js")),
                     )
                 }),
             )
@@ -996,6 +1011,69 @@ mod tests {
         assert_eq!(response.status(), 403);
     }
     use super::*;
+
+    #[tokio::test]
+    async fn node_bookmarks_serve_only_the_shell_and_keep_viewer_scope() {
+        let (app, _workers) = Server::from_toml(
+            r#"
+            [[users]]
+            name = "reader"
+            role = "viewer"
+            token_env = "CARGO_PKG_VERSION"
+            groups = ["east"]
+            [[nodes]]
+            name = "web-01.local"
+            group = "east"
+            url = "http://127.0.0.1:1"
+            [[nodes]]
+            name = "private-02"
+            group = "west"
+            url = "http://127.0.0.1:1"
+            "#,
+        )
+        .unwrap()
+        .start();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::new();
+        let shell = client
+            .get(&base)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        for (name, status) in [("web-01.local", 200), ("private-02", 404), ("unknown", 404)] {
+            let url = format!("{base}/nodes/{name}");
+            let page = client.get(&url).send().await.unwrap();
+            assert_eq!(page.status(), 200);
+            assert_eq!(page.text().await.unwrap(), shell);
+            assert!(!shell.contains(name));
+            assert_eq!(client.post(&url).send().await.unwrap().status(), 405);
+            for suffix in ["", "/history"] {
+                let request = || client.get(format!("{base}/v1/nodes/{name}{suffix}"));
+                assert_eq!(request().send().await.unwrap().status(), 401);
+                let response = request()
+                    .bearer_auth(env!("CARGO_PKG_VERSION"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), status);
+                assert_eq!(response.headers()["cache-control"], "no-store");
+            }
+        }
+        for path in ["a%2Fb", "a/history", "invalid%20name"] {
+            let response = client
+                .get(format!("{base}/nodes/{path}"))
+                .bearer_auth(env!("CARGO_PKG_VERSION"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 404);
+        }
+    }
 
     #[test]
     fn standalone_and_source_validation() {

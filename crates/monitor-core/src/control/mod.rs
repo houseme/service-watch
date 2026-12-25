@@ -525,7 +525,11 @@ async fn health() -> StatusCode {
 /// 内嵌只读状态页 (F22):`include_str!` 编译期嵌入，零外部依赖 (内联
 /// CSS/JS,无 CDN/字体/图标);页面自身只读 —— 不提供 reload 等写操作入口。
 #[cfg(feature = "control-http")]
-const STATUS_PAGE_HTML: &str = include_str!("status_page.html");
+static STATUS_PAGE_HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    include_str!("status_page.html")
+        .replace("/* timeline.css */", include_str!("../timeline.css"))
+        .replace("/* timeline.js */", include_str!("../timeline.js"))
+});
 
 /// `GET /`(F22 Web 状态页):`Html` 以 `text/html; charset=utf-8` 返回。
 /// 页内 JS 每 2s fetch `/v1/overview` 渲染 (见 status_page.html)。
@@ -533,7 +537,7 @@ const STATUS_PAGE_HTML: &str = include_str!("status_page.html");
 async fn status_page() -> impl axum::response::IntoResponse {
     (
         [("x-frame-options", "DENY"), ("cache-control", "no-store")],
-        axum::response::Html(STATUS_PAGE_HTML),
+        axum::response::Html(STATUS_PAGE_HTML.as_str()),
     )
 }
 
@@ -1165,6 +1169,16 @@ async fn metrics_history(
         // Copy only the plotted numbers while the producer's ring is locked.
         #[derive(serde::Serialize)]
         struct Plot {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            load_average: Option<[f64; 3]>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            memory_available_bytes: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            swap_used_bytes: Option<u64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            max_temperature_celsius: Option<f32>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            disk_max_used_percent: Option<f64>,
             cpu_percent: Option<f32>,
             memory_used_bytes: Option<u64>,
             net_rx_bytes_per_sec: Option<f64>,
@@ -1174,6 +1188,8 @@ async fn metrics_history(
         }
         #[derive(serde::Serialize)]
         struct Report {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            collection: Option<crate::model::control::CollectionStats>,
             host: Option<Plot>,
             checks_critical: u64,
             recovery_fatal: u64,
@@ -1200,6 +1216,7 @@ async fn metrics_history(
                     Point {
                         at: s.at,
                         report: Report {
+                            collection: m.collection,
                             checks_critical: m.checks_critical,
                             recovery_fatal: m.recovery_fatal,
                             host: m
@@ -1210,6 +1227,11 @@ async fn metrics_history(
                                         .is_none_or(crate::model::control::CollectionStats::healthy)
                                 })
                                 .map(|h| Plot {
+                                    load_average: h.load_average,
+                                    memory_available_bytes: h.memory_available_bytes,
+                                    swap_used_bytes: h.swap_used_bytes,
+                                    max_temperature_celsius: h.max_temperature_celsius,
+                                    disk_max_used_percent: h.disk_max_used_percent,
                                     cpu_percent: h.cpu_percent,
                                     memory_used_bytes: h.memory_used_bytes,
                                     net_rx_bytes_per_sec: h.net_rx_bytes_per_sec,

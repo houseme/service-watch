@@ -97,12 +97,13 @@ let token = '',
   logMode = false,
   page = 0,
   eventPage = 0,
+  pageNode = '',
   current = '',
   view = 'summary';
 let details,
   samples,
   timer,
-  busy = false,
+  busy = null,
   generation = 0;
 const chosen = new Set();
 async function api(path, body) {
@@ -207,8 +208,9 @@ function row(n) {
     };
     name.append(box);
   }
-  const open = () => showDetail(n.name);
-  const node = button(n.name, open, 'node');
+  const node = el('a', n.name, 'node');
+  node.href = '/nodes/' + encodeURIComponent(n.name);
+  node.onclick = navigate;
   node.append(
     el('small', [n.group || '未分组', n.push ? '推送' : n.agent_version].filter(Boolean).join(' · ')),
   );
@@ -251,9 +253,10 @@ function row(n) {
   traffic.title = '所有有效接口的接收 / 发送速率';
   const last = el('span', ago(n.last_success), 'last muted');
   last.title = date(n.last_success);
-  const arrow = button(null, open);
+  const arrow = button(null, () => showDetail(n.name));
   arrow.append(icon('next'));
-  arrow.setAttribute('aria-label', '查看 ' + n.name);
+  arrow.title = '快速预览 ' + n.name;
+  arrow.setAttribute('aria-label', arrow.title);
   line.append(
     name,
     state,
@@ -321,7 +324,7 @@ function paginate(selector, total, index, size, change) {
   return page;
 }
 function render() {
-  if (!session) return;
+  if (!session || pageNode) return;
   const query = $('#search').value.trim().toLowerCase(),
     group = $('#group').value;
   const state = logMode ? '' : $('#state').value;
@@ -364,6 +367,17 @@ function render() {
     }
     $('#rows').replaceChildren(...rows);
   }
+  $('#focus-node').hidden = logMode || !list.length;
+  const picker = $('#focus-picker'), selected = picker.value;
+  if (logMode || !list.length) {
+    focusRequest++;
+    focusKey = '';
+    $('#focus-grid').replaceChildren();
+  } else {
+    picker.replaceChildren(...list.map(n => new Option(n.name,n.name)));
+    picker.value = list.find(n => n.name === selected)?.name ?? (list.find(online) || list[0]).name;
+    if (!current) updateFocus();
+  }
   const names = new Set(list.map((n) => n.name));
   const history = events
     .filter(
@@ -388,68 +402,37 @@ function pair(label, value) {
 }
 const rate = (v) => v == null ? '—' : bytes(v) + '/s';
 const temperature = (v) => v == null ? '—' : v.toFixed(1) + ' °C';
-function chart(samples, field, label, color, fmt = String) {
-  const points = samples.map(s => ({ at: s.at, value: s[field] ?? s.host?.[field] ?? s.services?.[field] ?? s.collection?.[field] }));
-  const panel = el('div');
-  const values = points.filter((s) => s.value != null);
-  if (!values.length) return el('small', label + ' 暂无数据');
-  const start = stamp(samples[0].at),
-    span = Math.max(1, stamp(samples.at(-1).at) - start);
-  const peak = Math.max(...values.map(s => s.value));
-  const min = Math.min(0, ...values.map(s => s.value));
-  const max = fmt === pct ? 100 : Math.max(1, peak);
-  const latest = points.at(-1).value;
-  panel.append(pair(label + ' · 峰值 ' + fmt(peak), '最新 ' + (latest == null ? '—' : fmt(latest))));
-  const graph = svg('svg', {
-    viewBox: '0 0 560 96',
-    class: 'plot',
-    preserveAspectRatio: 'none',
-    role: 'img',
-    'aria-label': label + '趋势',
-  });
-  for (const y of [9, 48, 87]) graph.append(svg('line', { x1: 4, x2: 556, y1: y, y2: y, stroke: '#e5ecef' }));
-  let segment = '',
-    path = '';
-  for (const s of points) {
-    if (s.value == null) {
-      segment = '';
-      continue;
-    }
-    const x = 4 + (552 * (stamp(s.at) - start)) / span,
-      y = 87 - (78 * (s.value - min)) / (max - min);
-    path += (segment ? 'L' : 'M') + x.toFixed(2) + ' ' + y.toFixed(2) + (segment ? ' ' : 'h0.1 ');
-    segment = 'L';
-    if (values.length < 60) {
-      const dot = svg('circle', { cx: x, cy: y, r: 3, fill: color });
-      const title = svg('title', {});
-      title.textContent = date(s.at) + ' · ' + fmt(s.value);
-      dot.append(title);
-      graph.append(dot);
-    }
+const charts = resourceCharts(bytes,pct);
+let focusRequest = 0, focusKey = '';
+function updateFocus() {
+  const picker = $('#focus-picker'), grid = $('#focus-grid'), info = $('#focus-time');
+  const n = nodes.find(node => node.name === picker.value);
+  if (!n || logMode) return;
+  const limit = $('#focus-limit').value;
+  const key = [n.name, stamp(n.last_success), n.state, limit].join('/');
+  if (key === focusKey) return;
+  const id = ++focusRequest;
+  if (!focusKey.startsWith(n.name + '/')) {
+    grid.replaceChildren();
+    info.textContent = '正在读取最近的采样…';
   }
-  graph.append(svg('path', { d: path, stroke: color, 'stroke-width': 2, fill: 'none' }));
-  const cursor = svg('line', { y1: 4, y2: 92, stroke: color, visibility: 'hidden' });
-  graph.append(cursor);
-  const caption = el('small', null, 'muted');
-  const reset = () => {
-    cursor.setAttribute('visibility','hidden');
-    caption.textContent = values.length + ' 个有效点 · ' + date(points.at(-1).at);
-  };
-  graph.onpointermove = e => {
-    const box = graph.getBoundingClientRect();
-    const at = start + span * ((e.clientX - box.left) / box.width * 560 - 4) / 552;
-    const s = points.reduce((best,p) => Math.abs(stamp(p.at)-at) < Math.abs(stamp(best.at)-at) ? p : best);
-    const x = 4 + 552 * (stamp(s.at) - start) / span;
-    cursor.setAttribute('x1', x);
-    cursor.setAttribute('x2', x);
-    cursor.setAttribute('visibility','visible');
-    caption.textContent = date(s.at) + ' · ' + (s.value == null ? '缺测' : fmt(s.value));
-  };
-  graph.onpointerleave = reset;
-  reset();
-  panel.append(graph, caption);
-  return panel;
+  focusKey = key;
+  api('nodes/' + encodeURIComponent(n.name) + '/history?limit=' + limit).then(data => {
+    if (id !== focusRequest) return;
+    grid.replaceChildren();
+    if (!data.length) { info.textContent = '等待首次采样'; focusKey = ''; return; }
+    timeline(grid,data,[charts.cpu,charts.memory,charts.disk,charts.network]);
+    info.textContent = (online(n) ? '' : '节点离线 · 历史数据 · ') + date(data[0].at) + ' — ' +
+      date(data.at(-1).at) + ' · ' + data.length + ' 次采样' + (grid.childElementCount ? '' : ' · 无有效资源读数');
+  }).catch(err => {
+    if (id !== focusRequest) return;
+    focusKey = '';
+    if (err.code === 401) requireLogin();
+    else { grid.replaceChildren(); info.textContent = '历史暂不可用，刷新后重试'; }
+  });
 }
+$('#focus-picker').onchange = $('#focus-limit').onchange = updateFocus;
+$('#focus-more').onclick = () => showDetail($('#focus-picker').value, 'trends');
 const recoveryLabels = {
   starting: '启动验证', running: '运行中', suspect: '待确认', recovering: '恢复中',
   forcekill: '强制停止', restarting: '重新拉起', crashloop: '反复退出或启动失败', fatal: '已锁定',
@@ -482,10 +465,10 @@ function renderDetail() {
   }
   const d = details.overview,
     m = d?.metrics || details.pushed;
-  $('#context').textContent =
-    (details.error ? (errors[details.error] || details.error) + ' · 上次快照' : '最近成功') +
-    '  ' +
-    date(details.last_success);
+  const status = $(pageNode ? '#info' : '#context');
+  const error = errors[details.error] || details.error;
+  status.textContent = error || (details.last_success ? '最近成功' : '等待首次采集');
+  if (details.last_success) status.append((error ? ' · 上次快照 ' : ' ') + date(details.last_success));
   if (view === 'raw') {
     panel.append(el('pre', JSON.stringify(details, null, 2)));
     return;
@@ -529,12 +512,12 @@ function renderDetail() {
       }));
       panel.append(box);
     }
-    panel.append(
-      pair('接入方式', d ? '主动拉取' : '签名推送'),
-      pair('节点 IP', m.node_ips?.join(', ') || '—'),
-      pair('Agent 版本', d?.agent_version),
-      pair('Agent 运行时间', m.uptime_secs == null ? '—' : m.uptime_secs + ' 秒'),
-      pair('采样时间', date(d?.sampled_at || m.last_collect_at)),
+    const summary = el('div', null, 'node-summary');
+    const checks = el('div'), hostInfo = el('div');
+    panel.append(summary);
+    summary.append(checks);
+    checks.append(
+      el('h3', '监控状态'),
       pair('监控目标', m.targets_total),
       pair('RSS 高位进程', m.memory_high_processes),
       pair('服务存活', m.services_running + ' / ' + m.services_total),
@@ -546,13 +529,20 @@ function renderDetail() {
       pair('意外退出 / 启动失败', (m.unexpected_exits_total ?? '—') + ' / ' + (m.spawn_failures_total ?? '—')),
       pair('启动尝试（含首次）', m.restarts_total),
     );
-    if (c) panel.append(
+    if (c) checks.append(
       pair('采集状态', collectionIssue(c) || '正常'),
       pair('采集间隔 / 耗时', c.interval_ms + ' ms / ' + c.duration_ms + ' ms'),
       pair('上报时样本年龄', (c.age_ms / 1000).toFixed(2) + ' 秒'),
     );
+    const diag=details.diagnostics;
+    if (diag) {
+      const ms=v=>v==null?'—':v+' ms';
+      checks.append(pair('距最近接收',ms(diag.since_success_ms)));
+      if (diag.node_id) checks.append(pair('节点标识 / 生效时间',diag.node_id+' / '+date({secs_since_epoch:diag.effective_from,nanos_since_epoch:0})));
+      if (d) checks.append(pair('拉取排队 / 请求耗时',ms(diag.queue_ms)+' / '+ms(diag.request_ms)),pair('两次刷新间隔',ms(diag.refresh_ms)));
+    }
     const h = m.host;
-    if (h) panel.append(
+    if (h) hostInfo.append(
       el('h3', '主机资源'),
       pair('主机运行时间', h.uptime_secs == null ? '—' : h.uptime_secs + ' 秒'),
       pair('负载 · 1 / 5 / 15 分钟', h.load_average?.map(v => v.toFixed(2)).join(' / ')),
@@ -562,6 +552,15 @@ function renderDetail() {
       pair('单盘最大读 / 写', rate(h.disk_max_read_bytes_per_sec) + ' / ' + rate(h.disk_max_write_bytes_per_sec)),
       pair('累计接收 / 发送错误', (h.net_rx_errors_total ?? '—') + ' / ' + (h.net_tx_errors_total ?? '—')),
       pair('网络合计收 / 发', rate(h.net_rx_bytes_per_sec) + ' / ' + rate(h.net_tx_bytes_per_sec)),
+    );
+    if (h) summary.append(hostInfo);
+    panel.append(
+      el('h3', '节点信息'),
+      pair('接入方式', d ? '主动拉取' : '签名推送'),
+      pair('Agent 版本', d?.agent_version),
+      pair('Agent 运行时间', m.uptime_secs == null ? '—' : m.uptime_secs + ' 秒'),
+      pair('采样时间', date(d?.sampled_at || m.last_collect_at)),
+      pair('节点 IP', m.node_ips?.join(', ') || '—'),
     );
     const latest = targets.filter((t) => t.service?.last_unexpected_exit)
       .sort((a, b) => stamp(b.service.last_unexpected_exit.at) - stamp(a.service.last_unexpected_exit.at))[0];
@@ -595,37 +594,26 @@ function renderDetail() {
           );
         panel.append(navigation);
       }
-      const grid = el('div', null, 'charts');
+      const grid = el('div', null, 'signals');
       const group = $('#series').value;
-      for (const [category, field, label, fmt, color] of [
-        ['services', 'critical', '严重检查数', String, '#c44a39'],
-        ['services', 'fatal', '锁定服务', String, '#c44a39'],
-        ['services','memory_high_processes','RSS 高位进程',String,'#c44a39'],
-        ['services', 'services_running', '存活服务', String, '#087b71'],
-        ['services', 'services_total', '服务总数', String, '#4d78c6'],
-        ['services', 'services_pending', '待就绪', String, '#a25d16'],
-        ['services', 'restarts_total', '启动尝试累计（含首次）', String, '#4d78c6'],
-        ['services', 'unexpected_exits_total', '意外退出累计', String, '#c44a39'],
-        ['services', 'spawn_failures_total', '启动失败累计', String, '#c44a39'],
-        ['host', 'duration_ms', '采集耗时', v => v + ' ms', '#4d78c6'],
-        ['host', 'age_ms', '上报时样本年龄', v => v + ' ms', '#087b71'],
-        ['io', 'net_rx_errors_total', '累计接收错误', String, '#c44a39'],
-        ['io', 'net_tx_errors_total', '累计发送错误', String, '#a25d16'],
-        ['host', 'cpu_percent', 'CPU', pct, '#087b71'],
-        ['host', 'memory_used_bytes', '已用内存', bytes, '#4d78c6'],
-        ['host', 'memory_available_bytes', '可用内存', bytes, '#087b71'],
-        ['host', 'swap_used_bytes', '已用 Swap', bytes, '#4d78c6'],
-        ['host', 'disk_max_used_percent', '最高磁盘占用', pct, '#a25d16'],
-        ['io', 'disk_max_read_bytes_per_sec', '单盘最大读取', rate, '#087b71'],
-        ['io', 'disk_max_write_bytes_per_sec', '单盘最大写入', rate, '#4d78c6'],
-        ['io', 'net_rx_bytes_per_sec', '网络接收', rate, '#087b71'],
-        ['io', 'net_tx_bytes_per_sec', '网络发送', rate, '#4d78c6'],
-        ['host', 'max_temperature_celsius', '最高温度', temperature, '#a25d16'],
-      ]) {
-        if (group !== 'all' && group !== category) continue;
-        if (windowSamples.some(s => s[field] != null || s.host?.[field] != null || s.services?.[field] != null || s.collection?.[field] != null))
-          grid.append(chart(windowSamples, field, label, color, fmt));
+      const groups = {
+        host: [charts.cpu,charts.memory,charts.load,charts.disk,charts.swap,charts.temp,charts.sampling],
+        io: [charts.network,charts.io,
+          ['网卡错误累计',String,'#c44a39',[['接收',s=>s.host?.net_rx_errors_total],['发送',s=>s.host?.net_tx_errors_total,'#c17b23']]]],
+        services: [charts.alerts,
+          ['服务状态',String,'#087b71',[['存活',s=>s.services?.services_running],['总数',s=>s.services?.services_total,'#487bd7'],['待就绪',s=>s.services?.services_pending,'#c17b23']]],
+          ['RSS 高位',String,'#c44a39',[['进程数',s=>s.services?.memory_high_processes]]],
+          ['启动尝试累计',String,'#487bd7',[['含首次',s=>s.services?.restarts_total]]],
+          ['故障累计',String,'#c44a39',[['意外退出',s=>s.services?.unexpected_exits_total],['启动失败',s=>s.services?.spawn_failures_total,'#c17b23']]]],
+      };
+      let gaps=0;
+      for (let i=1; i<windowSamples.length; i++) {
+        const delta=stamp(windowSamples[i].at)-stamp(windowSamples[i-1].at);
+        windowSamples[i].gap=delta>1.8*details.interval_secs*1000 || delta<0;
+        if (windowSamples[i].gap) gaps++;
       }
+      if(gaps) panel.append(el('small','发现 '+gaps+' 处采样间隔异常，曲线已断开。'));
+      timeline(grid,windowSamples,group === 'all' ? Object.values(groups).flat() : groups[group]);
       panel.append(grid.childElementCount ? grid : empty('pulse','该时段无此类指标','可尝试切换分组或时间范围。'));
     }
   } else if (!d) panel.append(empty('pulse', '此节点仅推送运行指标', '目标和硬件明细需要拉取式接入。'));
@@ -699,9 +687,13 @@ function renderDetail() {
     );
     panel.append(
       pair('CPU', pct(d.cpu_percent)),
-      pair('逐核 CPU', d.per_core_usage?.map(pct).join(' · ') || '—'),
       pair('内存占用', bytes(d.memory_used_bytes) + ' / ' + bytes(d.memory_total_bytes)),
     );
+    if (d.per_core_usage?.length) {
+      const cores = el('div',null,'core-meters');
+      coreMeters(cores,d.per_core_usage);
+      panel.append(el('h3','逐核 CPU'),cores);
+    }
     if (d.degradations.length) panel.append(pair('采集降级', d.degradations.join('、')));
     for (const [title, items, describe] of [
       ['磁盘 · 可用 / 总量', d.disks, (s) => bytes(s.available_bytes) + ' / ' + bytes(s.total_bytes)],
@@ -762,42 +754,59 @@ async function readDetail() {
     return;
   }
   if (settled[0].status === 'rejected') {
-    $('#context').textContent = '详情更新失败，请稍后重试';
+    $(pageNode ? '#info' : '#context').textContent = settled[0].reason.code === 404
+      ? '节点不存在或无权查看' : '详情更新失败，请稍后重试';
+    $('#node-panel').hidden = true;
     $('#content').replaceChildren();
-    details = null;
+    details = samples = archived = null;
     return;
   }
+  $('#node-panel').hidden = false;
   details = settled[0].value;
   if (view === 'trends') samples = settled[1].value ?? null;
   renderDetail();
 }
-function showDetail(name) {
+function prepareDetail(name, initial) {
   current = name;
-  view = 'summary';
+  view = initial;
   $('#target-query').value = '';
   $('#target-state').value = 'all';
   $('#series').value = 'host';
   $('#window').value = '0';
   samples = undefined;
   details = archived = null;
-  $('#name').textContent = name;
-  $('#context').textContent = '';
+  $('#node-panel').hidden = false;
   renderDetail();
+}
+function showDetail(name, initial = 'summary') {
+  prepareDetail(name, initial);
+  $('#name').textContent = name;
+  $('#permalink').href = '/nodes/' + encodeURIComponent(name);
+  $('#context').textContent = '';
   $('#detail').showModal();
   $('#detail').scrollTop = 0;
   readDetail();
 }
-$('#detail').onclose = () => {
+function clearDetail() {
   current = '';
   detailRequest++;
   details = null;
   samples = archived = null;
+  $('#node-panel').hidden = true;
+  $('#name').textContent = $('#context').textContent = '';
+  $('#permalink').removeAttribute('href');
   $('#content').replaceChildren();
+}
+$('#detail').onclose = () => {
+  if (pageNode || $('#detail').open) return;
+  clearDetail();
+  if (session && !$('#focus-node').hidden) updateFocus();
 };
 function changeView(next) {
   view = next;
   renderDetail();
-  $('#detail').scrollTop = 0;
+  if (pageNode) window.scrollTo(0, 0);
+  else $('#detail').scrollTop = 0;
   if (view === 'trends') readDetail();
 }
 $('#tabs').onclick = e => {
@@ -839,6 +848,7 @@ function selectedNodes() {
   return nodes.filter((n) => chosen.has(n.name));
 }
 $('#batch').onclick = async () => {
+  if (running) return;
   const epoch = generation;
   try {
     versions = await api('versions');
@@ -948,6 +958,7 @@ $('#command').onsubmit = async (e) => {
   }
 };
 $('#actions').onclose = () => {
+  if (running) return;
   pending = null;
   render();
   refresh();
@@ -1001,6 +1012,39 @@ function renderReport(report, scope) {
     el('small', '已接入指本次 Server 启动后至少成功上报一次。等待包含尚无心跳的已配置节点。当前服务与锁定数仅统计在线节点。'),
     el('small', '断连和重连按状态变化计数。意外退出与启动失败取连续在线样本的增量，可能漏记。报告不代表业务可用率或计费用量。'));
 }
+$('#reviews').onclose=()=>$('#reviewBody').replaceChildren();
+$('#openReviews').onclick=async()=>{
+  const dialog=$('#reviews'), body=$('#reviewBody'), epoch=generation;
+  dialog.showModal();
+  body.textContent='正在读取审计记录…';
+  const labels={completed:'已完成',rejected:'已拒绝',queued:'已入队',unknown:'结果未知',running:'执行中',failed:'失败',not_attempted:'未尝试',verified:'版本已确认'};
+  function render(batch,card){
+    card.replaceChildren(el('h3',actions[batch.intent.action]+' · '+batch.actor),el('small',batch.batch_id));
+    for(const [node, r] of Object.entries(batch.results)){
+      const evidence=r.evidence;
+      const change=evidence?.after ? ' · PID '+(evidence.before?.pid??'—')+' → '+evidence.after.pid : '';
+      const probe=evidence?.checks_ok==null?'':evidence.checks_ok?' · 探测正常':' · 探测异常';
+      card.append(pair(node,(labels[r.result]||r.result)+change+probe));
+      if(r.operation_id)card.append(el('small',r.operation_id));
+    }
+    if(Object.values(batch.results).some(r=>r.operation_id && ['queued','running','unknown'].includes(r.result))){
+      const review=button('核对回执',async()=>{
+        review.disabled=true;
+        try{render(await api('actions/'+encodeURIComponent(batch.batch_id)+'/review',{}),card);}
+        catch(e){if(e.code===401)requireLogin();else review.textContent='核对失败，结果未知';}
+        finally{review.disabled=false;}
+      });
+      card.append(review);
+    }
+  }
+  try{
+    const data=await api('actions/recent');
+    if(epoch!==generation||!dialog.open)return;
+    body.textContent=data.truncated?'仅显示最近可见批次，完整记录请查审计文件。':'仅查询已提交的操作，不会重新派发。';
+    if(!data.batches.length)body.append(el('p','暂无可见批次'));
+    for(const batch of data.batches){const card=el('div',null,'target');render(batch,card);body.append(card);}
+  }catch(e){if(e.code===401)requireLogin();else if(epoch===generation)body.textContent='无法读取审计记录';}
+};
 async function loadReport(group) {
   const request = ++reportRequest;
   const select = $('#reportGroup');
@@ -1016,6 +1060,13 @@ async function loadReport(group) {
     }
     select.value = group;
     renderReport(report, group === '*' ? '全部授权分组' : (group || '未分组'));
+    if(session?.role==='admin' && !session.groups && group==='*'){
+      const diag=await api('diagnostics').catch(()=>null);
+      if(request!==reportRequest || !$('#report').open)return;
+      const a=diag?.archive;
+      if(a)$('#reportBody').append(el('h3','归档状态 · 本次运行'),pair('队列深度 / 丢弃',a.queue_depth+' / '+a.dropped),
+        pair('写入未确认 / 读取失败',a.unconfirmed+' / '+a.read_failures),pair('最近成功归档',date(a.last_success)));
+    }
     reportSnapshot = report;
     $('#exportReport').disabled = $('#printReport').disabled = !report.total.configured;
   } catch (err) {
@@ -1056,13 +1107,21 @@ function requireLogin() {
   generation++;
   clearTimeout(timer);
   if ($('#detail').open) $('#detail').close();
+  clearDetail();
   if ($('#report').open) $('#report').close();
   $('#openReport').hidden = true;
+  focusRequest++;
+  focusKey = '';
+  $('#focus-picker').replaceChildren();
+  $('#focus-grid').replaceChildren();
+  $('#focus-time').textContent = '';
   $('#rows').replaceChildren();
   $('#events').replaceChildren();
   $('#group').replaceChildren();
   $('#search').value = '';
   session = null;
+  $('#reviews').close();
+  $('#openReviews').hidden=true;
   token = '';
   nodes = [];
   events = [];
@@ -1080,25 +1139,33 @@ function schedule() {
   if (seconds && session) timer = setTimeout(refresh, seconds * 1000);
 }
 async function refresh() {
-  if (busy || $('#actions').open) return;
+  if (busy === generation || $('#actions').open) return;
   clearTimeout(timer);
   const epoch = generation;
-  busy = true;
+  busy = epoch;
   $('#refresh').disabled = true;
   try {
     const actor = await api('session');
+    if (epoch !== generation || $('#actions').open) return;
+    session = actor;
+    $('#openReviews').hidden = actor.role === 'viewer' || !!pageNode;
+    if ($('#login').open) $('#login').close();
+    $('#logout').hidden = !actor.name;
+    $('#identity').replaceChildren(icon('user'), [actor.name, roles[actor.role], actor.groups && actor.groups.length + ' 个授权分组'].filter(Boolean).join(' · '));
+    if (pageNode) {
+      notice();
+      if (!current) prepareDetail(pageNode, 'summary');
+      await readDetail();
+      return;
+    }
     const [list, recent] = await Promise.allSettled([api('nodes'), api('events')]);
     if (epoch !== generation || $('#actions').open) return;
     if (recent.reason?.code === 401) throw recent.reason;
     if (list.status === 'rejected') throw list.reason;
-    session = actor;
     nodes = list.value;
     events = recent.value ?? [];
-    if ($('#login').open) $('#login').close();
     $('#app').hidden = false;
-    $('#logout').hidden = !actor.name;
     $('#openReport').hidden = false;
-    $('#identity').replaceChildren(icon('user'), [actor.name, roles[actor.role], actor.groups && actor.groups.length + ' 个授权分组'].filter(Boolean).join(' · '));
     notice(recent.status === 'rejected' ? '事件记录加载失败。' : '');
     const group = $('#group'),
       last = group.value;
@@ -1123,9 +1190,11 @@ async function refresh() {
       if ($('#login').open) $('#authError').textContent = '连接失败，请重试。';
     }
   } finally {
-    busy = false;
-    $('#refresh').disabled = false;
-    schedule();
+    if (busy === epoch) {
+      busy = null;
+      $('#refresh').disabled = false;
+      schedule();
+    }
   }
 }
 $('#overview').onclick = () => switchMode(false);
@@ -1137,7 +1206,7 @@ $('#refresh').onclick = refresh;
 $('#interval').onchange = schedule;
 $('#access').onsubmit = (e) => {
   e.preventDefault();
-  if (busy) return;
+  if (busy !== null) return;
   token = $('#token').value.trim();
   $('#token').value = '';
   $('#authError').textContent = '';
@@ -1145,4 +1214,40 @@ $('#access').onsubmit = (e) => {
 };
 $('#login').oncancel = (e) => e.preventDefault();
 $('#logout').onclick = () => location.reload();
-refresh();
+
+// Keep the bearer token in this document only. Modified clicks and bookmarks
+// use the normal login flow at the same URL.
+function navigate(e) {
+  if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  if (e.currentTarget.id === 'to-overview' && logMode) switchMode(false);
+  history.pushState(null, '', e.currentTarget.href);
+  showPage();
+}
+function showPage() {
+  generation++;
+  focusRequest++;
+  focusKey = '';
+  const prefix = '/nodes/';
+  pageNode = location.pathname.startsWith(prefix) ? decodeURIComponent(location.pathname.slice(prefix.length)) : '';
+  if ($('#detail').open) $('#detail').close();
+  if ($('#report').open) $('#report').close();
+  if ($('#actions').open) $('#actions').close();
+  clearDetail();
+  chosen.clear();
+  notice();
+  const single = !!pageNode;
+  document.body.classList.toggle('single', single);
+  $('#overview').hidden = $('#log').hidden = single;
+  $('#to-overview').hidden = !single;
+  $('#openReport').hidden = $('#app').hidden = true;
+  $(single ? 'main' : '#detail').append($('#node-panel'));
+  $('h1').textContent = pageNode || (logMode ? '事件记录' : '节点总览');
+  document.title = $('h1').textContent + ' · Service Watch';
+  $('#info').textContent = '正在连接管理服务…';
+  window.scrollTo(0, 0);
+  refresh();
+}
+$('#permalink').onclick = $('#to-overview').onclick = navigate;
+window.addEventListener('popstate', showPage);
+showPage();

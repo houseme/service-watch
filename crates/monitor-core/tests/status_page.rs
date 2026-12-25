@@ -1,5 +1,5 @@
 //! F30 状态页历史迷你图集成测试 (ROADMAP F30 / DESIGN §9.2):
-//! - `GET /` 返回 200 且包含 SVG 迷你图容器标记 (`id="spark-*"`,内嵌零依赖);
+//! - `GET /` 返回 200 且包含 内嵌的 SVG 时间轴与告警数据源。
 //! - `GET /metrics/history?range=300` 返回的样本与注入环形缓冲的一致
 //!   (页面 JS 的数据源契约：折线点数 = samples 数)。
 //!
@@ -100,7 +100,7 @@ fn shared_with_history(n: usize) -> (Arc<ControlShared>, MetricsHistoryRing) {
 /// `GET /`:200 + text/html + SVG 迷你图容器标记 (F30 验收：状态页 200 且含
 /// SVG 元素)。
 #[tokio::test]
-async fn status_page_contains_svg_sparkline_containers() {
+async fn status_page_embeds_linked_resource_and_alert_charts() {
     let (shared, _ring) = shared_with_history(0);
     let base = spawn_server(shared).await;
 
@@ -117,12 +117,14 @@ async fn status_page_contains_svg_sparkline_containers() {
         "Content-Type 应为 text/html:{ct}"
     );
     let body = resp.text().await.unwrap();
-    // F30:两个迷你图容器 (checks_critical / recovery_fatal)。
+    assert!(!body.contains("/* timeline."));
     for marker in [
-        r#"<svg id="spark-critical""#,
-        r#"<svg id="spark-fatal""#,
-        r#"id="spark-critical-meta""#,
-        r#"id="spark-fatal-meta""#,
+        r#"id="trends""#,
+        "function timeline(",
+        "checks_critical",
+        "recovery_fatal",
+        "load_average",
+        "view=charts",
         "/metrics/history?range=",
     ] {
         assert!(body.contains(marker), "状态页应包含 {marker}");
@@ -171,6 +173,11 @@ async fn chart_projection_preserves_samples_and_reduces_payload() {
     for s in ring.lock().unwrap().iter_mut() {
         s.report.host = Some(monitor_core::model::snapshot::HostMetrics {
             cpu_percent: Some(23.5),
+            load_average: Some([0.5, 1., 1.5]),
+            disk_max_used_percent: Some(81.),
+            max_temperature_celsius: Some(-2.),
+            memory_available_bytes: Some(1024),
+            swap_used_bytes: Some(0),
             ..Default::default()
         });
     }
@@ -201,8 +208,12 @@ async fn chart_projection_preserves_samples_and_reduces_payload() {
     let rows = json["samples"].as_array().unwrap();
     assert_eq!(rows.len(), 600);
     assert!(rows[1]["report"]["host"].is_null());
+    assert_eq!(rows[1]["report"]["collection"]["age_ms"], 3500);
     assert_eq!(rows[599]["report"]["checks_critical"], 599);
     assert_eq!(rows[0]["report"]["host"]["cpu_percent"], 23.5);
+    assert_eq!(rows[0]["report"]["host"]["load_average"][2], 1.5);
+    assert_eq!(rows[0]["report"]["host"]["swap_used_bytes"], 0);
+    assert_eq!(rows[0]["report"]["host"]["max_temperature_celsius"], -2.0);
     assert!(rows[0]["report"]["host"]["net_rx_bytes_per_sec"].is_null());
     assert!(rows[0]["report"].get("alerts_sent").is_none());
 }

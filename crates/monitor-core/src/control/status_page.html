@@ -91,18 +91,7 @@
   td.empty, .dim { color: var(--muted); }
   tr:last-child td { border-bottom: none; }
   tr.row-fatal td { background: rgba(248, 81, 73, .12); }
-  /* F30 历史迷你图：零依赖 SVG 折线 (viewBox 固定，容器宽度自适应)。 */
-  .spark { display: block; width: 100%; height: 48px; margin-top: 4px; }
-  .spark .spark-line {
-    stroke: var(--crit);
-    stroke-width: 1.5;
-    fill: none;
-    stroke-linejoin: round;
-    stroke-linecap: round;
-  }
-  .spark.fatal .spark-line { stroke: var(--fatal-bg); }
-  .spark .spark-baseline { stroke: var(--border); stroke-width: 1; }
-  .spark-meta { font-size: 11px; margin-top: 2px; }
+  /* timeline.css */
   .badge {
     display: inline-block;
     padding: 1px 9px;
@@ -149,6 +138,7 @@
   .exit { padding: 12px 16px; border: 1px solid var(--border); border-radius: 8px; overflow-wrap:anywhere; }
   .exit strong { font-size: 15px; margin-right: 12px; }
   .exit p { margin: 6px 0; }
+  #missing:not(:empty) { margin-top:12px; font-size:12px }
   #sampled { margin: 0 0 10px; font-size: 12px; }
   @media(max-width:960px){ .overview{ grid-template-columns: repeat(3,minmax(0,1fr)); } }
   @media(max-width:540px){ .overview{ grid-template-columns: repeat(2,minmax(0,1fr)); gap:8px; }
@@ -164,22 +154,12 @@
   dialog::backdrop { background:#13233788; backdrop-filter:blur(5px) }
   dialog input, dialog button { width:100%; margin-top:10px }
   .panel { border-radius:12px }
-  .trends { grid-template-columns:repeat(auto-fit,minmax(min(245px,100%),1fr)) }
-  .trends .cell { min-width:0; padding:12px; border-radius:10px }
-  .trends .label { font-size:13px; color:var(--fg); font-weight:600 }
-  .trends .spark { height:68px; margin:8px 0; color:var(--ok) }
-  .trends .spark-line { stroke:currentColor; vector-effect:non-scaling-stroke; stroke-width:2 }
-  .trends .cell:nth-child(even) .spark { color:#5287db }
-  .trends .spark-meta { font-size:12px }
-  .trends #spark-critical,.trends #spark-fatal { color:var(--crit) }
   #devices { display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(min(315px,100%),1fr)); margin-top:12px }
   #devices p { display:flex; justify-content:space-between; gap:14px; overflow-wrap:anywhere; border-bottom:1px solid var(--border); padding:7px 0; margin:0 }
   #devices span { text-align:right; min-width:0; max-width:78% }
-  .cores { display:grid; grid-template-columns:repeat(auto-fit,minmax(82px,1fr)); gap:6px; margin-top:10px }
-  .cores span { background:var(--bg); font-size:12px; padding:6px; border-radius:6px; text-align:center }
   summary { font-size:15px; font-weight:600 }
   body.stale .overview { opacity:.55 }
-  @media(max-width:540px){ .controls{gap:6px} #query{width:140px} .trends{grid-template-columns:1fr 1fr; gap:6px} .trends .cell{padding:8px} .trends .spark{height:48px} }
+  @media(max-width:540px){ .controls{gap:6px} #query{width:140px} }
 </style>
 </head>
 <body>
@@ -232,21 +212,11 @@
   <div class="toolbar"><h2>资源与告警趋势 <span class="sub" id="history-status"></span></h2>
     <select id="range" aria-label="趋势时间范围"><option value="300">最近 5 分钟</option><option value="900">最近 15 分钟</option><option value="3600">最近 1 小时</option><option value="7200">最近 2 小时</option></select>
   </div>
-  <div class="grid trends" id="trends">
-    <div class="cell">
-      <div class="label">严重检查</div>
-      <svg id="spark-critical" class="spark" viewBox="0 0 240 48" preserveAspectRatio="none" role="img" aria-label="checks critical"></svg>
-      <div class="spark-meta dim" id="spark-critical-meta">&mdash;</div>
-    </div>
-    <div class="cell">
-      <div class="label">锁定服务</div>
-      <svg id="spark-fatal" class="spark fatal" viewBox="0 0 240 48" preserveAspectRatio="none" role="img" aria-label="recovery fatal"></svg>
-      <div class="spark-meta dim" id="spark-fatal-meta">&mdash;</div>
-    </div>
-  </div>
+  <div class="signals" id="trends"></div>
+  <div class="dim" id="missing"></div>
 </section>
 <details class="panel" id="hardware">
-<summary>硬件明细 · CPU、磁盘、网络与传感器</summary><p id="platform" class="dim"></p><div id="devices"></div><div class="cores" id="cores"></div></details>
+<summary>硬件明细 · CPU、磁盘、网络与传感器</summary><p id="platform" class="dim"></p><div id="devices"></div><div class="core-meters" id="cores"></div></details>
 <section class="panel">
   <div class="toolbar">
     <h2>监控目标 <span class="sub" id="target-count"></span></h2>
@@ -292,6 +262,7 @@
 <noscript><p class="dim">JavaScript is required for live data.</p></noscript>
 
 <script>
+/* timeline.js */
 (function () {
   "use strict";
 
@@ -299,7 +270,6 @@
   const login = el("login");
   // F30 历史迷你图窗口 (秒):与 /metrics/history 缺省 range 一致。
   var HISTORY_RANGE = 300;
-  var SVG_NS = "http://www.w3.org/2000/svg";
   var ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
 
   // 所有插值 (名称/模式/级别等来自配置，可能含 <>"'&) 必须经此转义，防 XSS。
@@ -505,72 +475,28 @@
       groups.push("采集降级 · " + [...new Set(latest.degradations)].map(k => reasons[k] || k).join("、"));
     }
     el("devices").replaceChildren(...groups);
-    el("cores").replaceChildren(...latest.per_core_usage.map((v,i) => {
-      const cell = document.createElement("span");
-      cell.textContent = "#" + i + " · " + percent(v);
-      if (v >= 90) cell.className = "problem";
-      return cell;
-    }));
+    coreMeters(el("cores"), latest.per_core_usage);
   }
   el("hardware").ontoggle = devices;
   el("query").oninput = el("scope").onchange = () => {
     if (latest) renderTargets(latest.status, latest.processes);
   };
 
-  const series = [
-    ["cpu_percent", "CPU", percent], ["memory_used_bytes", "已用内存", size],
-    ["net_rx_bytes_per_sec", "网络接收", rate], ["net_tx_bytes_per_sec", "网络发送", rate],
-    ["disk_max_read_bytes_per_sec", "单盘最大读取", rate], ["disk_max_write_bytes_per_sec", "单盘最大写入", rate],
-    ["critical", "严重检查", String], ["fatal", "锁定服务", String],
-  ];
-  const before = el("trends").firstElementChild;
-  for (const [field, label] of series) {
-    if (el("spark-" + field)) continue;
-    const cell = document.createElement("div");
-    cell.className = "cell";
-    cell.innerHTML = '<div class="label">' + label + '</div><svg class="spark" viewBox="0 0 240 48" preserveAspectRatio="none" role="img" aria-label="' + label + '" id="spark-' + field + '"></svg><div class="spark-meta dim" id="spark-' + field + '-meta"></div>';
-    el("trends").insertBefore(cell, before);
-  }
+  const charts = resourceCharts(size, percent);
   function renderHistory(history) {
-    const samples = history?.samples || [];
-    el("history-status").textContent = history ? samples.length + " 个样本" : "历史暂不可用";
-    const times = samples.map(s => s.at.secs_since_epoch + s.at.nanos_since_epoch / 1e9);
-    const span = times.at(-1) - times[0];
-    for (const [field, label, format] of series) {
-      const id = "spark-" + field, graph = el(id), meta = el(id + "-meta");
-      const values = samples.map(({report:r}) => field === "critical" ? r.checks_critical :
-        field === "fatal" ? r.recovery_fatal : r.host?.[field]);
-      const valid = values.filter(Number.isFinite);
-      graph.replaceChildren();
-      graph.onpointermove = graph.onpointerleave = null;
-      if (!valid.length) {
-        meta.textContent = field.startsWith("disk_") && latest?.degradations.includes("disk_io_unavailable")
-          ? "磁盘未提供读写计数" : "暂无有效采样";
-        continue;
-      }
-      const peak = Math.max(...valid), max = format === percent ? 100 : Math.max(1, peak);
-      const display = v => Number.isFinite(v) ? format(v) : "—";
-      const caption = "当前 " + display(values.at(-1)) + " · 峰值 " + display(peak);
-      meta.textContent = caption;
-      const line = document.createElementNS(SVG_NS,"path");
-      line.setAttribute("class","spark-line");
-      let path = "", cmd = "M";
-      values.forEach((v,i) => {
-        if (!Number.isFinite(v)) { cmd = "M"; return; }
-        const x = span > 0 ? 2 + 236 * (times[i]-times[0]) / span : 120;
-        path += cmd + x.toFixed(2) + " " + (46 - 44*v/max).toFixed(2) + (cmd === "M" ? "h0.1" : "");
-        cmd = "L";
-      });
-      line.setAttribute("d",path);
-      graph.append(line);
-      graph.onpointermove = e => {
-        const box = graph.getBoundingClientRect();
-        const time = times[0] + span * ((e.clientX-box.left)/box.width * 240 - 2)/236;
-        const i = times.reduce((best,t,k) => Math.abs(t-time)<Math.abs(times[best]-time) ? k : best,0);
-        meta.textContent = new Date(times[i]*1000).toLocaleTimeString() + " · " + display(values[i]);
-      };
-      graph.onpointerleave = () => { meta.textContent = caption; };
-    }
+    const rows = (history?.samples || []).map(s => ({at: s.at, ...s.report}));
+    const grid = el("trends");
+    grid.replaceChildren();
+    el("history-status").textContent = history ? rows.length + " 个样本" : "历史暂不可用";
+    el("missing").textContent = "";
+    if (!rows.length) return;
+    timeline(grid,rows,[charts.cpu,charts.memory,charts.load,charts.network,charts.io,
+      charts.disk,charts.swap,charts.temp,charts.sampling,charts.alerts]);
+    const missing = [];
+    if (!rows.some(s => s.host?.disk_max_read_bytes_per_sec != null || s.host?.disk_max_write_bytes_per_sec != null))
+      missing.push("磁盘 I/O");
+    if (!rows.some(s => s.host?.max_temperature_celsius != null)) missing.push("温度");
+    if (missing.length) el("missing").textContent = missing.join("、") + " 在此时段无有效读数";
   }
 
   let historyId = 0, loadingHistory = false;
