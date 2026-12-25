@@ -34,6 +34,17 @@ use crate::model::alert::{AlertEvent, Category, RECOVER_CHECK, Severity};
 // Only the status code from the bot's JSON acknowledgement is needed.
 const MAX_FEISHU_RESPONSE_BYTES: usize = 64 * 1024;
 
+// Use the event clock even when a spooled message is delivered much later.
+fn feishu_event_time(at: std::time::SystemTime) -> String {
+    let Ok(timestamp) = jiff::Timestamp::try_from(at) else {
+        return "未知".into();
+    };
+    jiff::tz::Offset::constant(8)
+        .to_datetime(timestamp)
+        .strftime("%F %T (UTC+08:00)")
+        .to_string()
+}
+
 #[derive(serde::Deserialize)]
 struct FeishuResponse {
     code: i64,
@@ -156,8 +167,13 @@ impl WebhookNotifier {
                     Severity::Critical => "严重",
                 };
                 let mut message = format!(
-                    "【service-watch】{title}\n目标：{}\n检查：{}\n级别：{severity}\n详情：{}\n累计次数：{}\n事件编号：{}",
-                    event.target, event.check, event.reason, event.occurrences, event.incident
+                    "【service-watch】{title}\n事件时间：{}\n目标：{}\n检查：{}\n级别：{severity}\n详情：{}\n累计次数：{}\n事件编号：{}",
+                    feishu_event_time(event.last_seen),
+                    event.target,
+                    event.check,
+                    event.reason,
+                    event.occurrences,
+                    event.incident
                 );
                 if let Some(observed) = &event.observed {
                     use std::fmt::Write as _;
@@ -177,10 +193,8 @@ impl crate::alert::Notifier for WebhookNotifier {
         let body = if self.format == WebhookFormat::Feishu
             && let Some(secret) = &self.secret
         {
-            let timestamp = std::time::SystemTime::UNIX_EPOCH
-                .elapsed()
+            let timestamp = u64::try_from(jiff::Timestamp::now().as_second())
                 .map_err(|_| CoreError::Alert("Feishu timestamp before Unix epoch".into()))?
-                .as_secs()
                 .to_string();
             let mut body = body;
             body["sign"] = feishu_signature(&timestamp, secret).into();
@@ -329,6 +343,32 @@ mod tests {
 
     #[cfg(feature = "notify-webhook")]
     #[test]
+    fn feishu_displays_event_time_across_midnight_without_signing() {
+        let n = notifier(WebhookFormat::Feishu);
+        for category in [
+            Category::Alert,
+            Category::Escalate,
+            Category::Resolve,
+            Category::Flap,
+        ] {
+            let event = AlertEvent {
+                category,
+                last_seen: SystemTime::UNIX_EPOCH + Duration::from_secs(16 * 3600 + 62),
+                ..sample()
+            };
+            let body = n.render(&event);
+            assert!(
+                body["content"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("事件时间：1970-01-02 00:01:02 (UTC+08:00)")
+            );
+            assert!(body.get("timestamp").is_none());
+        }
+    }
+
+    #[cfg(feature = "notify-webhook")]
+    #[test]
     fn feishu_signature_matches_known_vector() {
         assert_eq!(
             feishu_signature("1599360473", "feishu-test"),
@@ -349,6 +389,7 @@ mod tests {
                 assert_eq!(body["msg_type"], "text");
                 let text = body["content"]["text"].as_str().unwrap();
                 assert!(text.contains("服务恢复"));
+                assert!(text.contains("事件时间：1970-01-01 08:00:00 (UTC+08:00)"));
                 assert!(text.contains("web-1"));
                 let timestamp = body["timestamp"].as_str().unwrap();
                 let now = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();

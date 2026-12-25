@@ -18,6 +18,7 @@ categories.workspace = true
 collect-deep-hardware = ["monitor-core/collect-deep-hardware"]
 
 [dependencies]
+jiff.workspace = true
 monitor-core = { workspace = true, default-features = false, features = ["collect-sysinfo","tls-client"] }
 clap.workspace = true
 reqwest.workspace = true

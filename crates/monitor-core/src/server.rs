@@ -446,7 +446,7 @@ impl Server {
             let identity=match (node_id,effective_from){
                 (None,None)=>None,
                 (Some(id),Some(start)) if valid(&id) && !group.is_empty() && start>0 &&
-                 start<=SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs() &&
+                 start<=jiff::Timestamp::now().as_second().max(0) as u64 &&
                  identities.insert(id.clone())=>Some((id,start)),
                 _=>return Err("node_id must be unique and requires group and effective_from (UTC epoch seconds, not future)".into())
             };

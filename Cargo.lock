@@ -4479,6 +4479,7 @@ dependencies = [
  "flate2",
  "gpui-kit",
  "hmac",
+ "jiff 1.1.1",
  "libc",
  "rcgen",
  "reqwest 0.13.5",
@@ -4508,6 +4509,7 @@ name = "monitorctl"
 version = "0.4.0-rc.1"
 dependencies = [
  "clap",
+ "jiff 1.1.1",
  "monitor-core",
  "reqwest 0.13.5",
  "serde_json",

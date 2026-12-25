@@ -75,6 +75,8 @@ Set-ExecutionPolicy -Scope Process Bypass -Force
 
 ### `C:\server` 七进程配置与飞书告警
 
+飞书正文的“事件时间”取本次告警、升级、抖动或恢复事件的 `last_seen`，按北京时间显示到秒，例如 `2026-12-25 10:30:00 (UTC+08:00)`。重试和暂存重投保留原事件时间，签名时间按实际发送时刻重新计算。
+
 [Windows 配置模板](../../../config/windows.server.example.toml) 为 `acc`、`center`、`dba`、`gs`、`gw`、`ls` 和 `sns` 分别设置了 EXE 绝对路径和工作目录。`gs` 与 `sns` 分别运行各自目录下的 `GameServerD.exe`。
 
 将填好飞书 URL 和签名密钥的 `windows.server.local.toml` 放到 Windows 的 `C:\service-watch\config.toml`，并限制该文件的读取权限。保留构建默认 feature 以启用 `notify-webhook`。用以下命令校验配置格式，然后检查 EXE 文件、启动参数、依赖和服务账号。配置未声明依赖，各目标会独立拉起。接管时先停原启动器和现有实例，避免重复启动。

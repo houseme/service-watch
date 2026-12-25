@@ -338,13 +338,7 @@ impl Server {
         before: i64,
         apply: bool,
     ) -> Output<serde_json::Value> {
-        if !valid(group)
-            || before <= 0
-            || before as u64
-                >= SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)?
-                    .as_secs()
-        {
+        if !valid(group) || before <= 0 || before >= jiff::Timestamp::now().as_second() {
             return Err("expected a group and a UTC cutoff in the past".into());
         }
         let mut connection = self

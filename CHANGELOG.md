@@ -5,6 +5,11 @@ Format based on [Keep a Changelog](https://keepachangelog.com/); versioning: 0.x
 
 ## [Unreleased]
 
+### 时间处理与飞书告警
+
+- 飞书告警、升级、抖动和恢复消息显示北京时间（UTC+08:00）。重投保留事件的 `last_seen`，签名使用实际发送时间。
+- 工作区统一用 Jiff 处理日期、时区和时间格式。维护窗口、月报和 `monitorctl watch` 继续使用 UTC。接口和日志保留原有时间字段格式，超时与退避继续使用单调时钟。
+
 ### TLS 与双向认证
 
 - Fleet 和 Updater 增加 HTTPS 与强制 mTLS 监听，保留原有令牌、分组、签名与回环限制。节点、升级器、告警和推送可分别配置私有 CA 及客户端证书。新增 Docker mTLS 部署模式。

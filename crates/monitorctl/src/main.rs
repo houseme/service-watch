@@ -1241,21 +1241,14 @@ fn render_watch_frame(
 
 /// 当前墙钟 unix 秒 (失败按 0;仅用于展示)。
 fn now_unix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    jiff::Timestamp::now().as_second().max(0) as u64
 }
 
-/// unix 秒 → UTC 当日 `HH:MM:SS`(不引入额外依赖，跨午夜按当日时间循环)。
+/// UTC time of day, including rollover at midnight.
 fn fmt_hms(unix_secs: u64) -> String {
-    let tod = unix_secs % 86_400;
-    format!(
-        "{:02}:{:02}:{:02}",
-        tod / 3_600,
-        (tod % 3_600) / 60,
-        tod % 60
-    )
+    jiff::Timestamp::constant((unix_secs % 86_400) as i64, 0)
+        .strftime("%T")
+        .to_string()
 }
 
 /// 枚举 Debug 形态小写化 (supervise / running / critical ...)。
@@ -1274,11 +1267,13 @@ fn clip(s: &str, width: usize) -> String {
     }
 }
 
-/// 墙钟时间以 unix 秒展示 (不引入额外依赖)。
+/// Keep the existing Unix seconds display for status and exit records.
 fn fmt_time(t: std::time::SystemTime) -> String {
-    t.duration_since(std::time::UNIX_EPOCH)
-        .map(|d| format!("{}s", d.as_secs()))
-        .unwrap_or_else(|_| "-".to_string())
+    jiff::Timestamp::try_from(t)
+        .ok()
+        .filter(|t| t.as_second() >= 0)
+        .map(|t| format!("{}s", t.as_second()))
+        .unwrap_or_else(|| "-".into())
 }
 
 static TLS_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();

@@ -39,6 +39,7 @@ tls-server = ["dep:axum", "dep:axum-server", "dep:rustls-pemfile", "dep:rustls"]
 scm-target = ["dep:windows-service"]
 
 [dependencies]
+jiff.workspace = true
 gpui-kit = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
 semver = { workspace = true, optional = true }

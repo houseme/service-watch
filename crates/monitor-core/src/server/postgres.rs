@@ -33,19 +33,24 @@ impl Server {
                     && y.bytes().chain(m.bytes()).all(|c| c.is_ascii_digit())
             })
             .ok_or("expected UTC month YYYY-MM")?;
-        let year: i32 = year.parse().map_err(|_| "invalid year")?;
-        let month: i32 = month.parse().map_err(|_| "invalid month")?;
-        if year < 1 || !(1..=12).contains(&month) || !valid(group) {
+        let year: i16 = year.parse().map_err(|_| "invalid year")?;
+        let month: i8 = month.parse().map_err(|_| "invalid month")?;
+        let first = jiff::civil::Date::new(year, month, 1)
+            .map_err(|_| "expected named group and valid UTC month YYYY-MM")?;
+        if year < 1 || !valid(group) {
             return Err("expected named group and valid UTC month YYYY-MM".into());
         }
         let db = self
             .database
             .as_ref()
             .ok_or("usage reporting requires postgres_env")?;
-        let rows = tokio::time::timeout(Duration::from_secs(30), db.monthly(group, year, month))
-            .await
-            .map_err(|_| "usage query timed out")?
-            .map_err(|_| "usage query failed; check archive availability and read permissions")?;
+        let rows = tokio::time::timeout(
+            Duration::from_secs(30),
+            db.monthly(group, year.into(), month.into()),
+        )
+        .await
+        .map_err(|_| "usage query timed out")?
+        .map_err(|_| "usage query failed; check archive availability and read permissions")?;
         let mut daily = BTreeMap::<String, i64>::new();
         let mut active_nodes = 0;
         for row in rows {
@@ -56,13 +61,7 @@ impl Server {
                 active_nodes = count;
             }
         }
-        let days = match month {
-            2 if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) => 29,
-            2 => 28,
-            4 | 6 | 9 | 11 => 30,
-            _ => 31,
-        };
-        let missing = (1..=days)
+        let missing = (1..=first.days_in_month())
             .map(|day| format!("{period}-{day:02}"))
             .filter(|day| !daily.contains_key(day))
             .collect::<Vec<_>>();

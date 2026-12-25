@@ -2,12 +2,11 @@
 //!
 //! 判定为**纯函数**,时间一律以 epoch 秒注入 (调用方从注入的 `SystemTime`
 //! 换算，本模块不读钟 —— 与 eval 其余状态机的时间注入纪律一致):
-//! - [`weekday_minute_of_day`]:epoch 秒 → (星期索引，当日分钟),UTC 手工历法;
+//! - [`weekday_minute_of_day`]:epoch 秒 → (星期索引，当日分钟),Jiff UTC 历法;
 //! - `MaintenanceWindow::contains`:窗口匹配，含跨 midnight (start + duration
 //!   越日界) 与 `days` 子集过滤。
 //!
-//! 全部时刻按 **UTC** 计算 (std 无时区库，如实限定;不支持 DST —— 固定 UTC
-//! 偏移下 DST 切换只会让窗口相对本地钟平移 1h，语义仍是确定的)。窗口表为
+//! 全部时刻按 **UTC** 计算，不使用夏令时。窗口表为
 //! eval **构建时快照** (来自 `cfg.maintenance`;该段不热应用，变更要求重启),
 //! 判定无任何持久状态：按 UTC 时钟自然重入，agent 重启后自动生效 (§7.3)。
 
@@ -18,44 +17,25 @@ use crate::config::MaintenanceCfg;
 /// 星期索引 → 配置用小写缩写 (Mon=0..Sun=6;与 config.rs 校验合法值一致)。
 pub const WEEKDAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
 
-/// UTC 手工历法换算 (纯函数):epoch 秒 → `(星期索引，当日分钟)`。
-///
-/// 星期索引 Mon=0..Sun=6;锚点:epoch 0 = 1970-01-01 是**周四** (索引 3),
-/// 此后按天循环 —— 无需完整历法表，`days = epoch / 86400` 即绝对日序
-/// (1970-01-01 起),`(days + 3) % 7` 恒为星期索引。分钟同样只做整除：
-/// 秒级粒度对窗口判定足够 (配置校验要求 duration ≥ 60s)。
+/// UTC weekly recurrence, Monday = 0. Reduce before converting so every
+/// possible u64 input remains within Jiff's supported range.
 pub fn weekday_minute_of_day(epoch_secs: u64) -> (usize, u32) {
-    let days = epoch_secs / 86_400;
-    let minute_of_day = (epoch_secs % 86_400) / 60;
-    (weekday_of_day(days), minute_of_day as u32)
+    let timestamp = jiff::Timestamp::constant((epoch_secs % (7 * 86_400)) as i64, 0);
+    let dt = jiff::tz::Offset::UTC.to_datetime(timestamp);
+    (
+        dt.weekday().to_monday_zero_offset() as usize,
+        dt.hour() as u32 * 60 + dt.minute() as u32,
+    )
 }
 
-/// 绝对日序 (自 1970-01-01) 的星期索引 (Mon=0..Sun=6)。
-fn weekday_of_day(days: u64) -> usize {
-    ((days + 3) % 7) as usize
-}
-
-/// 解析 `"HH:MM"` (UTC) → 当日分钟 0..=1439 (纯函数)。两位数字、HH < 24、
-/// MM < 60;其余一律拒绝 (与 config.rs 校验同一口径，此处兜底防御绕过
-/// 校验直构的配置)。
+/// Keep the configuration contract strictly HH:MM.
 pub fn parse_hhmm(s: &str) -> Result<u32, String> {
-    let parts: Vec<&str> = s.split(':').collect();
-    let ok = parts.len() == 2
-        && parts
-            .iter()
-            .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_digit()))
-        && parts[0].parse::<u32>().map(|h| h < 24).unwrap_or(false)
-        && parts[1].parse::<u32>().map(|m| m < 60).unwrap_or(false);
-    if !ok {
-        return Err(format!(
-            "start_utc {s:?} must be UTC \"HH:MM\" (two digits, HH < 24, MM < 60)"
-        ));
+    let invalid = || format!("start_utc {s:?} must be UTC HH:MM");
+    if s.len() != 5 || s.as_bytes()[2] != b':' {
+        return Err(invalid());
     }
-    let (h, m) = (
-        parts[0].parse::<u32>().unwrap_or(0),
-        parts[1].parse::<u32>().unwrap_or(0),
-    );
-    Ok(h * 60 + m)
+    let time = s.parse::<jiff::civil::Time>().map_err(|_| invalid())?;
+    Ok(time.hour() as u32 * 60 + time.minute() as u32)
 }
 
 /// 单条维护窗口的 eval 侧判定形态 (构建时从 [`MaintenanceCfg`] 解析一次，
@@ -133,28 +113,18 @@ impl MaintenanceWindow {
         self.days.is_none_or(|d| d[weekday])
     }
 
-    /// 当前 epoch 秒是否落在窗口内 (纯函数，含跨 midnight)。
-    ///
-    /// 算法取「**开启时刻起的 elapsed**」法：对每个候选开启日 `d`(星期命中),
-    /// 窗口区间为 `[d×86400 + start, d×86400 + start + duration)`,当前时刻
-    /// 落入任一区间即在窗口内。相比按 minute_of_day 拆「当日 / 次日」两段
-    /// 区间的做法，本方法对**任意** duration(跨 1 个或多个日界，甚至 ≥ 24h)
-    /// 统一精确，且「次日零点后仍在窗口内」的部分天然归属**开启日**的星期 ——
-    /// days 过滤无歧义 (两段法需要额外约定越界部分按开启日还是当日判定)。
-    /// 候选日只需回看 `⌊duration/86400⌋ + 1` 天：更早的开启日窗口必然已结束。
+    /// Only the latest opening for each weekday can affect this instant.
     pub fn contains(&self, epoch_secs: u64) -> bool {
-        let dur = self.duration.as_secs();
-        let days = epoch_secs / 86_400;
-        let reach = dur / 86_400 + 1;
-        (0..=reach).any(|j| {
-            let Some(d) = days.checked_sub(j) else {
-                return false; // epoch 之前的日序不存在 (现网时钟必 ≥ epoch;防御)
-            };
-            if !self.day_matches(weekday_of_day(d)) {
-                return false;
-            }
-            let open = d * 86_400 + self.start_minute as u64 * 60;
-            epoch_secs >= open && epoch_secs < open + dur
+        let (weekday, minute) = weekday_minute_of_day(epoch_secs);
+        let today = minute as i64 * 60 + (epoch_secs % 60) as i64;
+        let start = i64::from(self.start_minute) * 60;
+        let reach = (self.duration.as_secs() / 86_400 + 1).min(7);
+        (0..=reach).any(|back| {
+            let elapsed = today + back as i64 * 86_400 - start;
+            elapsed >= 0
+                && elapsed as u64 <= epoch_secs
+                && (elapsed as u64) < self.duration.as_secs()
+                && self.day_matches((weekday + 7 - back as usize) % 7)
         })
     }
 
@@ -227,6 +197,14 @@ mod tests {
     /// 以绝对日序 + 当日秒偏移构造 epoch (避免测试里写长数字)。
     fn at(days: u64, hhmm: u32, secs: u64) -> u64 {
         days * 86_400 + hhmm as u64 * 60 + secs
+    }
+
+    #[test]
+    fn weekly_window_handles_epoch_and_large_durations() {
+        let w = window("23:00", u64::MAX, &["thu"]);
+        assert!(!w.contains(0));
+        assert!(w.contains(at(7, 0, 0)));
+        assert!(w.contains(u64::MAX));
     }
 
     #[test]

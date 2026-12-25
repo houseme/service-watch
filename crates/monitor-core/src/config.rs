@@ -1468,14 +1468,7 @@ impl Config {
                     ),
                 );
             }
-            let parts: Vec<&str> = m.start_utc.split(':').collect();
-            let hhmm_ok = parts.len() == 2
-                && parts
-                    .iter()
-                    .all(|p| p.len() == 2 && p.chars().all(|c| c.is_ascii_digit()))
-                && parts[0].parse::<u8>().map(|h| h < 24).unwrap_or(false)
-                && parts[1].parse::<u8>().map(|mi| mi < 60).unwrap_or(false);
-            if !hhmm_ok {
+            if crate::eval::maintenance::parse_hhmm(&m.start_utc).is_err() {
                 say(
                     &mut errs,
                     format!("maintenance {:?}: start_utc must be UTC \"HH:MM\"", m.name),
