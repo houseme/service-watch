@@ -7,11 +7,12 @@ action=${2:-up}
 case "$mode" in
     server) files=(-f docker-compose.yml) ;;
     agent) files=(-f docker-compose.agent.yml) ;;
-    both|both-ui)
+    both|both-ui|multi)
         files=(-f docker-compose.yml -f docker-compose.agent.yml -f docker-compose.local.yml)
-        if [[ $mode == both-ui ]]; then files+=(-f docker-compose.ui.yml); fi
+        if [[ $mode != both ]]; then files+=(-f docker-compose.ui.yml); fi
+        if [[ $mode == multi ]]; then files+=(-f docker-compose.multi.yml); fi
         ;;
-    *) echo "Usage: $0 [server|agent|both|both-ui] [up|down|ps|logs|config]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [server|agent|both|both-ui|multi] [up|down|ps|logs|config]" >&2; exit 2 ;;
 esac
 case "$action" in
     up|down|ps|logs|config) ;;
@@ -46,9 +47,9 @@ case "$action" in
             echo "Dashboard: http://$("${compose[@]}" port server 9180)/"
             echo 'Sign in using SW_VIEW_TOKEN from .env.'
         fi
-        if [[ $mode == agent || $mode == both-ui ]]; then
+        if [[ $mode != server ]]; then
             service=agent
-            if [[ $mode == both-ui ]]; then service=server; fi
+            if [[ $mode != agent ]]; then service=server; fi
             echo "Agent: http://$("${compose[@]}" port "$service" 9170)/ui"
             echo 'Sign in using SW_AGENT_TOKEN from .env.'
         fi

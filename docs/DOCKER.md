@@ -10,8 +10,11 @@
 | `./docker-deploy.sh agent` | 只运行 Agent，默认不托管业务进程 | http://127.0.0.1:9170/ui |
 | `./docker-deploy.sh both` | 同机启动 Server 和 Agent，自动连接 local 节点 | http://127.0.0.1:9180 |
 | `./docker-deploy.sh both-ui` | 同机启动并额外开放 Agent 回环端口 | http://127.0.0.1:9180 和 http://127.0.0.1:9170/ui |
+| `./docker-deploy.sh multi` | 4 个 Agent 和 1 个 Server | http://127.0.0.1:9180 和 http://127.0.0.1:9170/ui |
 
-both-ui 与 both 共用 Compose 项目、配置和数据卷。切换模式会重新创建容器，回到 both 后取消 Agent 端口映射。Server 和双服务模式共用默认宿主机端口，切换前先停止原模式，或修改 SW_SERVER_PORT。首次启动或运行 config 时，脚本先在项目根目录生成权限为 0600 的临时文件，再用硬链接一次性创建 .env。并发启动只保留先写好的凭据，不覆盖已有文件。若文件系统不支持硬链接，请手动准备 .env。已有 .env 时请按 [.env.example](../.env.example) 补全变量。可使用 `openssl rand -hex 32` 分别生成不同令牌。请勿公开 .env、异常断电后遗留的 .env.tmp.* 或包含插值值的完整 Compose 配置。
+多节点演示包含 local、api-01、api-02、worker-01。新增节点仅在共享网络命名空间的回环端口 9171 至 9173 监听，复用本机 Agent 令牌，每个容器使用独立数据卷。节点共享底层 CPU、内存和网络视图，适合验证节点切换与分组。用 `./docker-deploy.sh multi ps` 查看状态。回到单节点前先执行 `./docker-deploy.sh multi down`，再启动 both-ui。
+
+multi、both-ui 与 both 共用 Compose 项目、配置和数据卷。切换模式会重新创建容器，回到 both 后取消 Agent 端口映射。Server 和双服务模式共用默认宿主机端口，切换前先停止原模式，或修改 SW_SERVER_PORT。首次启动或运行 config 时，脚本先在项目根目录生成权限为 0600 的临时文件，再用硬链接一次性创建 .env。并发启动只保留先写好的凭据，不覆盖已有文件。若文件系统不支持硬链接，请手动准备 .env。已有 .env 时请按 [.env.example](../.env.example) 补全变量。可使用 `openssl rand -hex 32` 分别生成不同令牌。请勿公开 .env、异常断电后遗留的 .env.tmp.* 或包含插值值的完整 Compose 配置。
 
 - 登录 Server 网页或 GPUI 查看器时使用 SW_VIEW_TOKEN。默认角色为 viewer。
 - 直接调用 Agent 时使用 SW_AGENT_TOKEN，与 Server 用户令牌分开。浏览器打开 /ui，输入 SW_AGENT_TOKEN。登录页只有静态资源，令牌仅存于当前页面内存。GET /health 与 GET /ui 无需认证，根路径及所有数据接口仍需 Bearer 令牌。

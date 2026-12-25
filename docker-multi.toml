@@ -1,0 +1,32 @@
+listen = "0.0.0.0:9180"
+allow_non_loopback = true
+interval_secs = 5
+# Concurrent pull requests across nodes (1..256). Push expiry is independent.
+max_concurrent_polls = 32
+[[users]]
+name = "viewer"
+role = "viewer"
+token_env = "SW_VIEW_TOKEN"
+[[nodes]]
+name = "local"
+group = "docker"
+url = "http://127.0.0.1:9170"
+token_env = "SW_LOCAL_AGENT_TOKEN"
+
+[[nodes]]
+name = "api-01"
+group = "api"
+url = "http://127.0.0.1:9171"
+token_env = "SW_LOCAL_AGENT_TOKEN"
+
+[[nodes]]
+name = "api-02"
+group = "api"
+url = "http://127.0.0.1:9172"
+token_env = "SW_LOCAL_AGENT_TOKEN"
+
+[[nodes]]
+name = "worker-01"
+group = "worker"
+url = "http://127.0.0.1:9173"
+token_env = "SW_LOCAL_AGENT_TOKEN"

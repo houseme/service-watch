@@ -1,0 +1,28 @@
+# Four local nodes, one network namespace. Only the original two UI ports are published.
+x-extra: &extra
+  extends: { file: docker-compose.agent.yml, service: agent }
+  build: !reset null
+  network_mode: service:server
+  ports: !reset []
+  depends_on:
+    server: { condition: service_healthy, restart: true }
+services:
+  server:
+    volumes:
+      - ./docker-multi.toml:/etc/service-watch/config.toml:ro
+  api-01:
+    <<: *extra
+    environment: { SW_DEMO_PORT: "9171" }
+    volumes: [api-01-data:/var/lib/service-watch]
+  api-02:
+    <<: *extra
+    environment: { SW_DEMO_PORT: "9172" }
+    volumes: [api-02-data:/var/lib/service-watch]
+  worker-01:
+    <<: *extra
+    environment: { SW_DEMO_PORT: "9173" }
+    volumes: [worker-01-data:/var/lib/service-watch]
+volumes:
+  api-01-data:
+  api-02-data:
+  worker-01-data:
