@@ -1180,6 +1180,10 @@ impl Config {
             let spool = spool_dir.join(crate::alert::spool::SPOOL_FILE);
             let spool_temp = spool_dir.join(crate::alert::spool::SPOOL_TEMP_FILE);
             for (label, reserved) in [
+                (
+                    "journal.checkpoint.tmp",
+                    crate::recover::journal::stage_path(&journal),
+                ),
                 ("journal.jsonl", journal),
                 ("journal.1.jsonl", journal_gen1),
                 ("spool/pending.jsonl", spool),

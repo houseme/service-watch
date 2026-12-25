@@ -31,6 +31,9 @@ const DEFAULT_SERVICE_NAME: &str = "service-watch";
     about = "service-watch monitoring agent"
 )]
 struct Cli {
+    /// Print the on-disk recovery protocol supported for upgrade and rollback.
+    #[arg(long)]
+    state_format: bool,
     /// 配置文件路径 (TOML;默认读 ./service-watch.toml，不存在则用内置默认配置)
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
@@ -63,6 +66,10 @@ struct Cli {
 
 fn main() {
     let cli = Cli::parse();
+    if cli.state_format {
+        println!("{}", monitor_core::recover::journal::STATE_FORMAT);
+        return;
+    }
 
     // F15 服务模式：分派到 service 模块 (不返回 —— 所有出口均 process::exit)。
     // 服务进程的 CWD 是 System32，默认路径 ./service-watch.toml 无意义 → 必须显式 --config。

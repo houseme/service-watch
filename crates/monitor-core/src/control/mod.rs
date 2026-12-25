@@ -1309,6 +1309,9 @@ fn journal_tail_lines(
             let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue; // 坏行/半行跳过 (与重放侧隔离语义一致)
             };
+            if v.get("checkpoint_v1").is_some() || v["checkpoint_record"] == true {
+                continue;
+            }
             if let Some(t) = target
                 && v.get("target").and_then(|x| x.as_str()) != Some(t)
             {

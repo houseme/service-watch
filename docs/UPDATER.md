@@ -6,6 +6,8 @@
 
 ## 1. 安装前确认
 
+切换前升级器对新旧 Agent 都运行 `--state-format` 和 `--check-config`。只有双方声明兼容当前恢复协议且均接受配置时才停旧服务。旧版缺少声明时先备份数据，隔离验证配置、状态重放和回退，首次过渡使用手动安装。不要通过删除 journal 或未完成事务强行升级。
+
 | 平台 | 发行目标 | 升级器管理的固定服务 |
 | --- | --- | --- |
 | Linux | x86_64-unknown-linux-gnu、aarch64-unknown-linux-gnu | systemd 的 service-watch.service，使用 /usr/bin/systemctl |

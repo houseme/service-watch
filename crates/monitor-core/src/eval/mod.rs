@@ -142,6 +142,7 @@ pub struct SchedulerHandles {
 /// 主循环。本任务由 runtime abort 停机;control/snapshot 通道关闭不算停机信号
 /// (见模块 doc「停机语义」)。
 pub async fn run(cfg: Config, mut h: SchedulerHandles) -> Result<()> {
+    h.journal_tx.counters().retain_budgets(&cfg.services);
     let mut sched = Scheduler::build(&cfg);
     drop(cfg);
 
@@ -2968,6 +2969,7 @@ impl Scheduler {
 
         // 生效新配置 (下次 diff 的 old 侧)。tracker 阈值与 collect_interval 保持
         // 旧值 (alert/collect 段不热应用 —— 上方已审计)。
+        h.journal_tx.counters().retain_budgets(&new.services);
         self.active_cfg = new;
 
         // F33:生效配置视图随 reload 刷新 —— **合并视图**:拓扑段 (check/

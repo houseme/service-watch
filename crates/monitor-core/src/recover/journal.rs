@@ -48,6 +48,9 @@ use crate::error::Result;
 use crate::model::alert::{Category, Severity};
 use crate::model::ids::ProcessIdentity;
 
+/// Bump on incompatible changes to journal, checkpoint or spool replay.
+pub const STATE_FORMAT: &str = "service-watch-jsonl-checkpoint-1";
+
 /// 关键事件入队及落盘确认的总等待上限。超时后停止当前运行实例的恢复动作。
 const CRITICAL_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -61,6 +64,8 @@ pub struct JournalCounters {
     /// F24:轮转失败降级次数 (rename/重建失败，保留当前文件继续写)。
     /// 仅周期化 WARN + 此计数;/metrics 未暴露 (轮转降级非持久化故障)。
     pub rotation_failures: AtomicU64,
+    // Zero for standalone writers without a configured policy.
+    retention_secs: AtomicU64,
     failed: AtomicBool,
     failure_notify: tokio::sync::Notify,
 }
@@ -74,6 +79,14 @@ pub struct JournalStats {
 }
 
 impl JournalCounters {
+    pub(crate) fn retain_budgets(&self, services: &[ServiceCfg]) {
+        let seconds = services
+            .iter()
+            .map(|s| s.restart.restart_window.as_secs().saturating_add(1))
+            .max()
+            .unwrap_or(1);
+        self.retention_secs.store(seconds, Ordering::Release);
+    }
     pub fn has_failed(&self) -> bool {
         self.failed.load(Ordering::Acquire)
     }
@@ -491,7 +504,13 @@ fn write_events(
             && let Ok(meta) = file.metadata()
             && meta.len() > max_size
         {
-            match rotate_file(file, &path, meta.len(), SystemTime::now()) {
+            match rotate_file(
+                file,
+                &path,
+                meta.len(),
+                SystemTime::now(),
+                counters.retention_secs.load(Ordering::Acquire),
+            ) {
                 Ok(new_file) => file = new_file,
                 Err(e) => {
                     // 降级 (F24):改名/重建失败保留当前文件继续写 —— 不停机、
@@ -522,31 +541,186 @@ fn write_events(
     Ok(())
 }
 
-/// F24:单代轮转。步骤：释放当前句柄 →
-/// 当前文件原子改名 `journal.1.jsonl` → 立即重建当前文件 → 向**新文件**写
-/// 一条 Audit(含轮转前后字节数，边界一次性 sync_data 落盘;轮转低频，sync
-/// 成本可忽略)。
-///
-/// Windows 语义：打开中的文件不能 rename，必须先释放句柄再改名 (先 drop 后
-/// rename)。`std::fs::File` 无用户态缓冲，数据已直接进入内核，无需显式 flush。
-/// rename 同目录原子完成，不产生交错行;任何一步失败由调用方降级处理。
-///
-/// 改名成功后，审计记录失败本身不计入轮转失败。
-/// 写入失败可能留下残行，必须重开定界后才可继续确认后续关键事件。
-///
-/// 注：阈值应显著大于单行长度 (一行 ~数百字节)。阈值小于轮转 audit 一行时
-/// 会退化为逐事件轮转 (每写一条就轮转一次，行为仍正确 —— 一代保留语义不变，
-/// 但历史事件只存活一代),配置层/运维应避免。慢盘环境下轮转与下一关键事件
-/// 共享单写线程的 2s 确认预算 (本地 fs 轮转为毫秒级，理论边缘;见 RUNBOOK)。
+// A checkpoint is a prefix of ordinary JSONL events, so an older reader can
+// reconstruct the same active state. The header covers only the prefix. When
+// promotion is interrupted the current file already supersedes the old archive.
+#[derive(Serialize, Deserialize)]
+struct Checkpoint {
+    checkpoint_v1: usize,
+    checksum: u64,
+}
+
+fn checksum(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut hash = Fnv64::default();
+    hash.write(bytes);
+    hash.finish()
+}
+
+fn compact(state: JournalState, at: SystemTime, retention: u64) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut emit = |event: JournalEvent| -> Result<()> {
+        #[derive(Serialize)]
+        struct Record {
+            checkpoint_record: bool,
+            #[serde(flatten)]
+            event: JournalEvent,
+        }
+        serde_json::to_writer(
+            &mut data,
+            &Record {
+                checkpoint_record: true,
+                event,
+            },
+        )?;
+        data.push(b'\n');
+        Ok(())
+    };
+    for (target, time) in state.last_reset {
+        emit(JournalEvent::Reset {
+            at: time,
+            target,
+            source: "checkpoint".into(),
+        })?;
+    }
+    for target in state.fatal {
+        emit(JournalEvent::Fatal {
+            at,
+            target,
+            reason: "checkpoint".into(),
+        })?;
+    }
+    for (target, times) in state.restarts {
+        for time in times {
+            if retention == 0 || at.duration_since(time).unwrap_or_default().as_secs() <= retention
+            {
+                emit(JournalEvent::Restart {
+                    at: time,
+                    target: target.clone(),
+                    fast_exit: false,
+                })?;
+            }
+        }
+    }
+    for (target, exit) in state.last_unexpected_exits {
+        emit(JournalEvent::ProcessIdentity {
+            at,
+            target,
+            identity: None,
+            verified: false,
+            exit: Some(exit),
+        })?;
+    }
+    for (target, error) in state.spawn_errors {
+        emit(JournalEvent::SpawnOutcome {
+            at,
+            target,
+            identity: None,
+            pid_confirmed: false,
+            error_kind: Some(error),
+        })?;
+    }
+    for (target, p) in state.processes {
+        emit(JournalEvent::ProcessIdentity {
+            at,
+            target,
+            identity: Some(p.identity),
+            verified: p.verified,
+            exit: None,
+        })?;
+    }
+    for (target, p) in state.pending_spawns {
+        emit(JournalEvent::SpawnIntent {
+            at: p.at,
+            target,
+            config_digest: p.config_digest,
+        })?;
+    }
+    for (_, i) in state.open_incidents {
+        emit(JournalEvent::Incident {
+            at: i.last_event_at,
+            target: i.target,
+            check: i.check,
+            incident: i.incident_key,
+            category: Category::Alert,
+            severity: i.severity,
+            reason: i.reason,
+        })?;
+    }
+    Ok(data)
+}
+
+fn sync_directory(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(
+        path.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new(".")),
+    )?
+    .sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+pub(crate) fn stage_path(path: &Path) -> PathBuf {
+    path.with_extension("checkpoint.tmp")
+}
+
+fn prepend_checkpoint(path: &Path, at: SystemTime, retention: u64) -> Result<()> {
+    let previous = gen1_path(path);
+    if !previous.try_exists()? {
+        return Ok(());
+    }
+    let mut source = BufReader::new(std::fs::File::open(path)?);
+    if source.fill_buf()?.starts_with(b"{\"checkpoint_v1\"") {
+        // A previous attempt already published the complete combined file.
+        replay_file(path, &mut JournalState::default())?;
+        return Ok(());
+    }
+    let mut state = JournalState::default();
+    replay_file(&previous, &mut state)?;
+    let data = compact(state, at, retention)?;
+    // No active events need carrying forward when the archive contained only diagnostics.
+    if data.is_empty() {
+        return Ok(());
+    }
+    let tmp = stage_path(path);
+    if tmp.try_exists()? {
+        std::fs::remove_file(&tmp)?;
+    }
+    let mut out = std::fs::File::create_new(&tmp)?;
+    out.set_permissions(source.get_ref().metadata()?.permissions())?;
+    serde_json::to_writer(
+        &mut out,
+        &Checkpoint {
+            checkpoint_v1: data.len(),
+            checksum: checksum(&data),
+        },
+    )?;
+    out.write_all(b"\n")?;
+    out.write_all(&data)?;
+    std::io::copy(&mut source, &mut out)?;
+    out.sync_all()?;
+    drop(out);
+    drop(source);
+    std::fs::rename(tmp, path)?;
+    sync_directory(path)
+}
+
 fn rotate_file(
     file: std::fs::File,
     path: &Path,
     rotated_bytes: u64,
     at: SystemTime,
+    retention: u64,
 ) -> Result<std::fs::File> {
     let gen1 = gen1_path(path);
+    file.sync_data()?;
     drop(file);
+    prepend_checkpoint(path, at, retention)?;
     std::fs::rename(path, &gen1)?;
+    sync_directory(path)?;
     let new_file = open_writer(path)?;
     let audit = JournalEvent::Audit {
         at,
@@ -592,7 +766,17 @@ fn append_rotation_audit(
 /// 单文件不存在路径行为不变。
 pub fn replay_checked(path: &Path) -> Result<JournalState> {
     let mut state = JournalState::default();
-    replay_file(&gen1_path(path), &mut state)?;
+    let previous = gen1_path(path);
+    if previous.is_file()
+        && !BufReader::new(std::fs::File::open(&previous)?)
+            .fill_buf()?
+            .starts_with(b"{\"checkpoint")
+    {
+        tracing::warn!(
+            "journal without checkpoint: older generations may be missing; verify prior service identities and lockouts"
+        );
+    }
+    replay_file(&previous, &mut state)?;
     replay_file(path, &mut state)?;
     Ok(state)
 }
@@ -615,6 +799,31 @@ fn replay_file(path: &Path, state: &mut JournalState) -> Result<()> {
         bytes.clear();
         if reader.read_until(b'\n', &mut bytes)? == 0 {
             break;
+        }
+        if no == 1 && bytes.starts_with(b"{\"checkpoint") {
+            let header: Checkpoint = serde_json::from_slice(&bytes)?;
+            let mut payload = Vec::new();
+            std::io::Read::by_ref(&mut reader)
+                .take(header.checkpoint_v1 as u64)
+                .read_to_end(&mut payload)?;
+            if payload.len() != header.checkpoint_v1
+                || !payload.ends_with(b"\n")
+                || checksum(&payload) != header.checksum
+            {
+                return Err(crate::error::CoreError::Recover(
+                    "journal checkpoint damaged; inspect before recovery".into(),
+                ));
+            }
+            *state = JournalState::default();
+            for entry in payload.split(|b| *b == b'\n').filter(|r| !r.is_empty()) {
+                apply(&serde_json::from_slice(entry)?, state);
+            }
+            continue;
+        }
+        if bytes.starts_with(b"{\"checkpoint_record\"") {
+            return Err(crate::error::CoreError::Recover(
+                "checkpoint header missing; inspect before recovery".into(),
+            ));
         }
         let content = String::from_utf8_lossy(&bytes);
         let line = content.trim();
@@ -1613,7 +1822,7 @@ mod tests {
         std::fs::write(&previous, b"previous").unwrap();
         let file = open_writer(&path).unwrap();
         std::fs::rename(&path, dir.join("moved")).unwrap();
-        assert!(rotate_file(file, &path, 0, base()).is_err());
+        assert!(rotate_file(file, &path, 0, base(), 0).is_err());
         assert_eq!(std::fs::read(previous).unwrap(), b"previous");
         cleanup(&dir);
     }
@@ -1731,6 +1940,139 @@ mod tests {
             _ => panic!("新文件首行必须是轮转 audit"),
         }
         assert!(cur.contains(&filler(4)), "当前文件续写轮转后的事件");
+        cleanup(&dir);
+    }
+
+    #[tokio::test]
+    async fn roadmap_multiple_rotations_preserve_live_state_exactly_once() {
+        let dir = tmp_dir("many-rotations");
+        cleanup(&dir);
+        let path = dir.join("journal.jsonl");
+        let at = SystemTime::now();
+        for round in 0..5 {
+            let (tx, writer, _) = spawn_writer_with_limit(&path, 4096);
+            if round == 0 {
+                for ev in [
+                    JournalEvent::Fatal {
+                        at,
+                        target: "a".into(),
+                        reason: "budget".into(),
+                    },
+                    JournalEvent::SpawnIntent {
+                        at,
+                        target: "b".into(),
+                        config_digest: "pending".into(),
+                    },
+                    JournalEvent::ProcessIdentity {
+                        at,
+                        target: "c".into(),
+                        identity: Some(ProcessIdentity::new(42, 12)),
+                        verified: true,
+                        exit: None,
+                    },
+                    JournalEvent::Restart {
+                        at,
+                        target: "d".into(),
+                        fast_exit: false,
+                    },
+                ] {
+                    tx.send(ev).await.unwrap();
+                }
+            }
+            if round == 3 {
+                for target in ["a", "b", "d"] {
+                    tx.send(JournalEvent::Reset {
+                        at,
+                        target: target.into(),
+                        source: "control".into(),
+                    })
+                    .await
+                    .unwrap();
+                }
+                tx.send(JournalEvent::ProcessIdentity {
+                    at,
+                    target: "c".into(),
+                    identity: None,
+                    verified: false,
+                    exit: None,
+                })
+                .await
+                .unwrap();
+            }
+            for i in 0..14 {
+                tx.send(audit(format!("{round}-{i}-{}", "x".repeat(256))))
+                    .await
+                    .unwrap();
+            }
+            drop(tx);
+            writer.await.unwrap().unwrap();
+            let state = replay_checked(&path).unwrap();
+            assert_eq!(state.fatal.contains("a"), round < 3, "round {round}");
+            assert_eq!(state.pending_spawns.contains_key("b"), round < 3);
+            assert_eq!(state.processes.contains_key("c"), round < 3);
+            assert_eq!(
+                state.restarts.get("d").map(Vec::len),
+                (round < 3).then_some(1)
+            );
+        }
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn checkpoint_retains_open_incident_and_drops_expired_budget() {
+        let at = base();
+        let mut state = JournalState::default();
+        state
+            .restarts
+            .insert("svc".into(), vec![at - Duration::from_secs(91), at]);
+        let mut event = JournalEvent::Incident {
+            at,
+            incident: 12,
+            target: "svc".into(),
+            check: "cpu".into(),
+            category: Category::Alert,
+            severity: Severity::Critical,
+            reason: "high".into(),
+        };
+        apply(&event, &mut state);
+        let mut restored = JournalState::default();
+        for line in compact(state, at, 90)
+            .unwrap()
+            .split(|b| *b == b'\n')
+            .filter(|v| !v.is_empty())
+        {
+            apply(&serde_json::from_slice(line).unwrap(), &mut restored);
+        }
+        assert_eq!(restored.restarts["svc"], [at]);
+        assert_eq!(restored.open_incidents.len(), 1);
+        if let JournalEvent::Incident { category, .. } = &mut event {
+            *category = Category::Resolve;
+        }
+        apply(&event, &mut restored);
+        assert!(restored.open_incidents.is_empty());
+    }
+
+    #[test]
+    fn interrupted_checkpoint_promotion_does_not_double_charge_and_corruption_stops_replay() {
+        let dir = tmp_dir("checkpoint-crash");
+        cleanup(&dir);
+        let path = dir.join("journal.jsonl");
+        let at = base();
+        let event = JournalEvent::Restart {
+            at,
+            target: "worker".into(),
+            fast_exit: false,
+        };
+        let mut prev = open_writer(&gen1_path(&path)).unwrap();
+        writeln!(prev, "{}", serde_json::to_string(&event).unwrap()).unwrap();
+        drop(prev);
+        drop(open_writer(&path).unwrap());
+        prepend_checkpoint(&path, at, 0).unwrap();
+        assert_eq!(replay_checked(&path).unwrap().restarts["worker"], [at]);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.pop();
+        std::fs::write(&path, bytes).unwrap();
+        assert!(replay_checked(&path).is_err());
         cleanup(&dir);
     }
 

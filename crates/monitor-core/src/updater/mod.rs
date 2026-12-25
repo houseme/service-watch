@@ -151,18 +151,34 @@ impl Updater {
             binary_version(&staged).await? == package.version,
             "candidate version mismatch"
         );
-        let check = tokio::process::Command::new(&staged)
-            .arg("--check-config")
-            .arg(&self.cfg.agent_config)
-            .kill_on_drop(true)
-            .output();
-        ensure!(
-            tokio::time::timeout(Duration::from_secs(15), check)
-                .await??
-                .status
-                .success(),
-            "candidate rejected Agent configuration"
-        );
+        for binary in [agent.as_path(), staged.as_ref()] {
+            let output = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::process::Command::new(binary)
+                    .arg("--state-format")
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await??;
+            ensure!(
+                output.status.success()
+                    && std::str::from_utf8(&output.stdout)?.trim()
+                        == crate::recover::journal::STATE_FORMAT,
+                "unconfirmed rollback compatibility; back up data and perform a supervised manual migration"
+            );
+            let check = tokio::process::Command::new(binary)
+                .arg("--check-config")
+                .arg(&self.cfg.agent_config)
+                .kill_on_drop(true)
+                .output();
+            ensure!(
+                tokio::time::timeout(Duration::from_secs(15), check)
+                    .await??
+                    .status
+                    .success(),
+                "Agent configuration must be accepted by both versions"
+            );
+        }
         local.ready(&old).await?;
         switch(&local, agent, staged, &old, &package.version).await?;
         Ok(package.version.to_string())
