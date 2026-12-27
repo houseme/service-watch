@@ -19,7 +19,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
       - run: cargo fmt --check --all
@@ -31,7 +31,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       # 硬约束:工作区成员不得声明 rust-version;edition 2024;Apache-2.0(AGENT.md §5)
       - name: Validate workspace package metadata
         shell: bash
@@ -53,7 +53,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - if: runner.os == 'Windows'
         name: Prepare Windows build tools
         shell: pwsh
@@ -82,7 +82,7 @@ jobs:
         run: |
           id=$(docker run --rm -d -p 127.0.0.1::5432 \
             -e POSTGRES_HOST_AUTH_METHOD=trust \
-            postgres:17.12-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325)
+            postgres:19.0-alpine@sha256:6b82e2d3451fb17269ec8993e3aaad8e02f8d729c8c207a0a3cb83a3e938b6b8)
           trap 'docker stop "$id" >/dev/null || true' EXIT
           address=$(docker port "$id" 5432/tcp)
           for attempt in {1..30}; do
@@ -116,7 +116,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc,aarch64-unknown-linux-gnu,aarch64-apple-darwin,x86_64-apple-darwin
       - run: cargo check --locked -p monitor-agent --target x86_64-pc-windows-msvc --no-default-features --features collect-sysinfo,collect-deep-hardware,windows-service
@@ -144,7 +144,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - if: runner.os == 'Linux'
         run: bash .github/scripts/desktop-deps.sh
       - if: runner.os == 'Windows'

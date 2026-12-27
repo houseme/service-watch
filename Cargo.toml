@@ -21,16 +21,16 @@ categories = ["development-tools", "command-line-utilities", "os", "network-prog
 jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
 anyhow = "1.0.105"
-flate2 = "1.1.11"
+flate2 = "1.2.0"
 tar = { version = "0.4.47", default-features = false }
-zip = { version = "9.10.0", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
 tempfile = "3.27.0"
 semver = "1.0.28"
 monitor-core = { path = "crates/monitor-core", version = "0.4.0-rc.1" }
 tokio-postgres = "0.7.19"
 # PostgreSQL TLS connector, checked against Cargo.lock on 2026-12-25.
 tokio-postgres-rustls = "0.14.0"
-tokio = { version = "1.55.0", features = [
+tokio = { version = "1.55.1", features = [
     "rt-multi-thread",
     "time",
     "sync",
@@ -44,10 +44,10 @@ tokio = { version = "1.55.0", features = [
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = "1.2.3"
-thiserror = "2.0.21"
+thiserror = "2.0.24"
 tracing = "0.1.45"
 url = { version = "2.5.9", features = ["serde"] }
-async-trait = "0.1.92"
+async-trait = "0.1.95"
 sysinfo = "0.40.5"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
 axum = "0.8.9"
