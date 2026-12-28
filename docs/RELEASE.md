@@ -15,7 +15,7 @@
 | bundle | 一个包含五个程序的统一包 |
 | both | 统一包和五个独立包，默认选择 |
 
-每个包附带 LICENSE。Linux 按组件附带 systemd 模板，macOS 的 Agent 附带 launchd 模板，Windows 的 Agent 附带安装脚本。Server 可在没有本机 Agent 和 PostgreSQL 时启动。Windows Server 是前台进程，Agent 的 SCM 安装脚本只适用于 Agent。
+每个包附带 LICENSE。Linux 按组件附带 systemd 模板，macOS 的 Agent 附带 launchd 模板，Windows 的 Agent 和统一包附带双击启动脚本 `start-service.cmd` 和安装脚本 `install-service.ps1`。Server 可在没有本机 Agent 和 PostgreSQL 时启动。Windows Server 是前台进程，Agent 的 SCM 安装脚本只适用于 Agent。
 
 | 目标系统 | x86_64 | ARM64 | 压缩格式 |
 | --- | --- | --- | --- |
@@ -74,6 +74,6 @@ cargo build --release --locked -p monitor-agent --bin monitor-server --no-defaul
 
 ## 候选版发布
 
-当前候选版本为 [0.4.0-rc.1](releases/0.4.0-rc.1.md)。先用手动工作流选择 both 和 all，检查六个目标的包与校验值。手动构建不会创建 GitHub Release。
+2026-12-28 核对的候选版本为 [0.4.0-rc.2](releases/0.4.0-rc.2.md)。先用手动工作流选择 both 和 all，检查六个目标的包与校验值。手动构建不会创建 GitHub Release。
 
-正式授权发布候选版后，推送与工作区版本一致的标签 `v0.4.0-rc.1` 将触发预发布。工作流将其标为 Pre-release，禁止设为 Latest，也不生成稳定版升级清单。重跑时若已有同名正式 Release，上传会停止。候选版应手动安装，回退前保留原二进制及配置和数据备份。
+正式授权发布候选版后，推送与工作区版本一致的标签 `v0.4.0-rc.2` 将触发预发布。工作流将其标为 Pre-release，禁止设为 Latest，也不生成稳定版升级清单。重跑时若已有同名正式 Release，上传会停止。候选版应手动安装，回退前保留原二进制及配置和数据备份。

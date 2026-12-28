@@ -18,6 +18,8 @@ Track per-process RSS peaks and recent changes, including direct Windows command
 
 Use [agent.observe.toml](config/agent.observe.toml) to collect local history without supervising services. The [diagnostic guide](docs/DIAGNOSTICS.md) covers Linux, macOS, Windows, Docker, stale data, network errors and process exit evidence. Configure Server pull concurrency with `max_concurrent_polls` (default 32).
 
+**Windows quick start** — Extract the Windows Agent or unified ZIP into a writable directory and double-click [start-service.cmd](docs/deploy/windows/start-service.cmd). It starts the registered `service-watch` service if present. Otherwise it runs the Agent in the foreground with `config.toml` or, on a fresh install, the local observation profile. Open [the Agent dashboard](http://127.0.0.1:9170/ui) and use Ctrl+C to stop the foreground Agent. See [Windows deployment](docs/DEPLOY-WINDOWS.md) for automatic startup.
+
 ## Docker
 
 Use `./docker-deploy.sh both-ui` for both browser views on loopback. Open the [Agent](http://127.0.0.1:9170/ui) with `SW_AGENT_TOKEN` and the [Server](http://127.0.0.1:9180/) with `SW_VIEW_TOKEN`.

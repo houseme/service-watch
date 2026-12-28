@@ -43,4 +43,4 @@ flowchart LR
 
 配置模板见 [Agent](../config/config.example.toml)、[Fleet](../config/server.example.toml) 和 [Updater](../config/updater.example.toml)。代码约束见 [AGENT.md](../AGENT.md)，实现语义见 [DESIGN.md](../DESIGN.md)，当前范围与未完成验收见 [ROADMAP.md](../ROADMAP.md)。
 
-[历史路线图](ROADMAP-2026-11-18.md)、[历史版本手册](v1/README.md) 和 [候选版说明](releases/0.4.0-rc.1.md)用于追溯。版本与功能核对日期为 2026-12-25。工作区可能包含候选标签之后的改动。部署前检查实际二进制的 `--help`、Agent 的 `--state-format` 和配置预检结果。
+[历史路线图](ROADMAP-2026-11-18.md)、[历史版本手册](v1/README.md) 和 [候选版说明](releases/0.4.0-rc.2.md)用于追溯。版本与功能核对日期为 2026-12-28。工作区可能包含候选标签之后的改动。部署前检查实际二进制的 `--help`、Agent 的 `--state-format` 和配置预检结果。

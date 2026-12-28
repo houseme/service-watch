@@ -50,6 +50,7 @@ try {
                 'monitor-agent' {
                     Copy-Item config/config.example.toml,config/agent.observe.toml,docs/DIAGNOSTICS.md,docs/OPERATIONS.md $dir
                     if ($windows) {
+                        Copy-Item docs/deploy/windows/start-service.cmd $dir
                         Copy-Item docs/deploy/windows/install-service.ps1,docs/deploy/windows/private-memory-guard.ps1,docs/deploy/windows/service-dumps.ps1,config/windows.server.example.toml $dir
                     }
                 }
@@ -81,12 +82,17 @@ try {
             New-Item -ItemType Directory -Path "$($stage.FullName)/check-$component" | Out-Null
             tar -xzf $archive -C "$($stage.FullName)/check-$component"
         }
+        $unpacked = "$($stage.FullName)/check-$component/$name"
+        if ($windows -and ($members -contains 'monitor-agent')) {
+            if ((Get-FileHash "$unpacked/start-service.cmd").Hash -ne (Get-FileHash 'docs/deploy/windows/start-service.cmd').Hash) {
+                throw "Windows launcher mismatch in $component"
+            }
+        }
         foreach ($member in $components) {
             $relative = "$member$ext"
             if ($mac -and $member -eq 'monitor-desktop') {
                 $relative = 'Service Watch.app/Contents/MacOS/monitor-desktop'
             }
-            $unpacked = "$($stage.FullName)/check-$component/$name"
             if ($member -eq 'monitor-server' -and ($members -contains $member) -and
                 !(Test-Path -LiteralPath "$unpacked/PILOT.md" -PathType Leaf)) {
                 throw "Missing pilot guide in $component"

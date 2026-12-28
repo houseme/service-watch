@@ -1,6 +1,7 @@
 # service-watch Windows 部署 (SCM / sc.exe)
 
-> 脚本：[install-service.ps1](install-service.ps1)(`#Requires -RunAsAdministrator`)。
+> 双击 [start-service.cmd](start-service.cmd) 启动已注册的服务，或在未安装时运行前台 Agent。详见[一键启动](../../DEPLOY-WINDOWS.md#解压后一键启动)。
+> 注册开机自启服务请用 [install-service.ps1](install-service.ps1)(`#Requires -RunAsAdministrator`)。
 > 总览/升级/卸载见 [../README.md](../README.md),日常处置见 [../../RUNBOOK.md](../../RUNBOOK.md)。
 
 ## 1. 构建 (先读:NASM + CMake)

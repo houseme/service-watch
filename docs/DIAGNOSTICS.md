@@ -4,6 +4,8 @@
 
 Linux、macOS 和 Windows 可用同一份 `agent.observe.toml`。该配置每 5 秒采集一次，监听本机回环，记录本地历史，不托管或重启业务进程，不向外推送。请在独立、可写的目录运行，避免与其他实例共用 data 目录。多人共用的机器应在启动前为控制面配置独立令牌。
 
+Windows 统一包和 Agent 包解压后可双击 `start-service.cmd`。脚本优先启动已注册的 `service-watch` 服务。未安装时，在前台运行同目录的 `monitor-agent.exe`，优先校验并使用 `config.toml`，缺少该文件时使用 `agent.observe.toml`。按 Ctrl+C 停止前台采集。
+
 源码目录中构建和检查配置：
 
 ```sh

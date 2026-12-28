@@ -76,6 +76,30 @@ jobs:
         shell: pwsh
         run: cargo build --locked --release -p monitor-agent --bin monitor-server --no-default-features --features postgres
 
+      - name: Launch the uninstalled Agent from a directory with spaces
+        shell: pwsh
+        run: |
+          $dir = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/quick start"
+          Copy-Item target/release/monitor-agent.exe,config/agent.observe.toml,docs/deploy/windows/start-service.cmd $dir
+          $launcher = Start-Process -FilePath $env:ComSpec -WorkingDirectory $env:RUNNER_TEMP -PassThru `
+            -ArgumentList '/d /c call "quick start\start-service.cmd"'
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              if ($launcher.HasExited) { throw "Launcher exited with code $($launcher.ExitCode)" }
+              try { $ready = (Invoke-RestMethod 'http://127.0.0.1:9170/ready' -TimeoutSec 2).ready } catch { }
+              if ($ready) { break }
+              Start-Sleep -Seconds 1
+            }
+            if (!$ready -or !(Test-Path "$dir/data")) { throw 'Observation Agent did not start in its own directory' }
+            Set-Content "$dir/config.toml" 'invalid = ['
+            $output = & "$dir/start-service.cmd" 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0 -or $output -notmatch 'config error') { throw 'Invalid config.toml was ignored' }
+          } finally {
+            if (!$launcher.HasExited) { $launcher.Kill($true); $launcher.WaitForExit() }
+          }
+          exit 0
+
       - name: stage binary + write minimal config.toml
         shell: pwsh
         run: |
@@ -293,13 +317,21 @@ jobs:
             Start-Sleep -Seconds 1
           }
           if (-not $gone) { throw 'service still queryable 30s after sc delete' }
-          # 3) 文档化重装路径:install 成功 → RUNNING(≤30s)→ /health 200
+          # 3) 只注册服务，再通过双击脚本启动。重复执行时应保持原实例。
           #    (同时证明首次 stop 后 9170 端口可重绑)
           $out = & pwsh -NoProfile -File docs/deploy/windows/install-service.ps1 `
             -InstallDir $env:SW_DIR -ConfigPath $env:SW_CONFIG -DataDir $env:SW_DATA `
-            -ServiceName $env:SW_SERVICE *>&1 | Out-String
+            -ServiceName $env:SW_SERVICE -NoStart *>&1 | Out-String
           $out | ForEach-Object { Write-Host $_ }
           if ($LASTEXITCODE -ne 0) { throw "documented reinstall path (delete then install) failed (exit $LASTEXITCODE)" }
+          $filter = "Name='$env:SW_SERVICE'"
+          & ./docs/deploy/windows/start-service.cmd
+          if ($LASTEXITCODE -ne 0) { throw 'Launcher failed to start the registered service' }
+          $first = (Get-CimInstance Win32_Service -Filter $filter).ProcessId
+          & ./docs/deploy/windows/start-service.cmd
+          if ($LASTEXITCODE -ne 0 -or !$first -or (Get-CimInstance Win32_Service -Filter $filter).ProcessId -ne $first) {
+            throw 'Repeated launch failed or replaced the running Agent'
+          }
           $q = ''
           $deadline = (Get-Date).AddSeconds(30)
           while ((Get-Date) -lt $deadline) {

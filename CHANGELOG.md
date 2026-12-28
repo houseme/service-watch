@@ -5,6 +5,14 @@ Format based on [Keep a Changelog](https://keepachangelog.com/); versioning: 0.x
 
 ## [Unreleased]
 
+## [0.4.0-rc.2] — 2026-12-28
+
+本版需手动安装。升级前请阅读[候选版说明](docs/releases/0.4.0-rc.2.md)，核对检查项的恢复对象并备份两代恢复日志。
+
+### Windows 一键启动
+
+- Windows 统一包和 Agent 独立包新增 `start-service.cmd`。双击可启动已注册的 Windows 服务。未安装服务时在前台运行 Agent，优先校验并加载 `config.toml`，首次解压使用仅采集本机信息的 `agent.observe.toml`。
+
 ### 时间处理与飞书告警
 
 - 飞书告警、升级、抖动和恢复消息显示北京时间（UTC+08:00）。重投保留事件的 `last_seen`，签名使用实际发送时间。

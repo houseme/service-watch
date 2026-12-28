@@ -2,7 +2,7 @@
 
 仅做本机采集时，可先用 [agent.observe.toml](../config/agent.observe.toml) 验证，不启动业务程序。采集时效、历史和双端检查见[诊断指南](DIAGNOSTICS.md)。
 
-> 适用版本:main 分支 (0.4.0-rc.1)。语义以 [DESIGN.md](../DESIGN.md) 为准 (§7 检查/告警、
+> 适用版本为 0.4.0-rc.2（2026-12-28 核对）。语义以 [DESIGN.md](../DESIGN.md) 为准 (§7 检查/告警、
 > §8 恢复、§9 CLI/控制平面、§10 可观测性);部署入口见
 > [docs/deploy/README.md](deploy/README.md)。
 >
