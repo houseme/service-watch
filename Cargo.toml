@@ -19,7 +19,7 @@ categories = ["development-tools", "command-line-utilities", "os", "network-prog
 [workspace.dependencies]
 # Calendar and wall-clock handling. Cargo.lock checked 2026-12-25.
 jiff = { version = "1.1.1", default-features = false, features = ["std"] }
-gpui-kit = { version = "1.1.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
+gpui-kit = { version = "1.2.0", default-features = false, features = ["gpui-pre", "component", "assets", "x11"] }
 anyhow = "1.0.105"
 flate2 = "1.2.0"
 tar = { version = "0.4.47", default-features = false }
@@ -44,7 +44,7 @@ tokio = { version = "1.55.1", features = [
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = "1.2.3"
-thiserror = "2.0.24"
+thiserror = "2.0.27"
 tracing = "0.1.45"
 url = { version = "2.5.9", features = ["serde"] }
 async-trait = "0.1.95"
